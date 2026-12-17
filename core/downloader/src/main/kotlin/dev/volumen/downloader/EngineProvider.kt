@@ -52,6 +52,8 @@ class EngineProvider : ContentProvider() {
                     putString(KEY_EJS_VERSION, result.ejsVersion)
                     putBoolean(KEY_QUICKJS, result.quickJsAvailable)
                     putBoolean(KEY_FFMPEG, result.ffmpegAvailable)
+                    putBoolean(KEY_GALLERY_DL, result.galleryDlAvailable)
+                    putString(KEY_GALLERY_DL_VERSION, result.galleryDlVersion)
                 }
             }
             else -> throw IllegalArgumentException("Unknown engine method")
@@ -76,6 +78,8 @@ class EngineProvider : ContentProvider() {
         const val KEY_EJS_VERSION = "ejs_version"
         const val KEY_QUICKJS = "quickjs"
         const val KEY_FFMPEG = "ffmpeg"
+        const val KEY_GALLERY_DL = "gallery_dl"
+        const val KEY_GALLERY_DL_VERSION = "gallery_dl_version"
         const val AUTHORITY_SUFFIX = ".engine"
     }
 }

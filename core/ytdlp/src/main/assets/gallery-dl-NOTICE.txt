@@ -1,0 +1,12 @@
+gallery-dl 1.32.22
+Copyright (C) 2014-2026 Mike Fährmann
+Copyright (C) 2016-2019 Leonardo Taccari
+
+Licensed under the GNU General Public License version 2 only.
+The full license text is in gallery-dl-LICENSE.txt.
+
+Upstream source:
+https://github.com/mikf/gallery-dl/tree/v1.32.22
+
+The source code corresponding to this version is available from the upstream
+repository and from the Volumen source repository's build configuration.

@@ -22,13 +22,16 @@
 
 ## Android 仪器测试
 
-`./gradlew :app:connectedDebugAndroidTest` 包含三项自包含测试：
+`./gradlew :app:connectedDebugAndroidTest` 包含以下自包含测试：
 
 - `AppSmokeTest`：启动 Compose 界面并验证主导航。
 - `RuntimeSmokeTest`：安装内置运行时，验证 yt-dlp/EJS 版本、QuickJS 与 FFmpeg
   可执行性。
 - `DownloadFlowTest`：在设备回环地址启动本地 HTTP 服务器，使用真实 yt-dlp
   完成 MP4 解析、下载、FFmpeg 后处理和 MediaStore 导出，不依赖外网。
+- `ImageFlowTest`：验证直接 PNG 的识别、下载、MediaStore MIME 与导出。
+- `ImageFlowTest` 的图集用例：验证 yt-dlp 失败后回退 gallery-dl、两项图片下载与
+  多输出记录。
 
 ## 手动矩阵
 

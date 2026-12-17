@@ -153,6 +153,7 @@ fun SettingsScreen(viewModel: SettingsViewModel = hiltViewModel()) {
                     LinkRow("Chaquopy（MIT）", "https://chaquo.com/chaquopy/license/", uriHandler::openUri)
                     LinkRow("QuickJS（MIT）", "https://bellard.org/quickjs/", uriHandler::openUri)
                     LinkRow("FFmpeg（LGPL）", "https://ffmpeg.org/legal.html", uriHandler::openUri)
+                    LinkRow("gallery-dl（GPL-2.0）", "https://github.com/mikf/gallery-dl", uriHandler::openUri)
                     Text(
                         "应用不绕过 DRM，不提供 cookies 浏览器导入，也不会在运行时下载并执行原生代码。",
                         style = MaterialTheme.typography.bodySmall,

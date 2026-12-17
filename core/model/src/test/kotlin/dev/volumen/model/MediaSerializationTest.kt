@@ -16,6 +16,24 @@ class MediaSerializationTest {
         assertNull(format.sizeBytes)
     }
 
+    @Test
+    fun `decodes direct GIF metadata`() {
+        val info = Json.decodeFromString(MediaInfo.serializer(), DIRECT_GIF_JSON)
+        assertEquals(MediaKind.GIF, info.kind)
+        assertEquals("https://example.com/animation.gif", info.directUrl)
+        assertEquals("gif", info.extension)
+        assertEquals("animation.gif", info.items.single().url.substringAfterLast('/'))
+    }
+
+    @Test
+    fun `decodes gallery-dl items`() {
+        val info = Json.decodeFromString(MediaInfo.serializer(), GALLERY_JSON)
+        assertEquals(MediaKind.GALLERY, info.kind)
+        assertEquals("gallery-dl", info.engine)
+        assertEquals(2, info.items.size)
+        assertEquals("png", info.items[1].extension)
+    }
+
     private companion object {
         val MEDIA_JSON = """
             {
@@ -40,6 +58,40 @@ class MediaSerializationTest {
                 "note": null,
                 "protocol": "m3u8_native"
               }]
+            }
+        """.trimIndent()
+
+        val DIRECT_GIF_JSON = """
+            {
+              "id": "gif",
+              "title": "Animation",
+              "webpage_url": "https://example.com/animation.gif",
+              "kind": "GIF",
+              "direct_url": "https://example.com/animation.gif",
+              "extension": "gif",
+              "engine": "yt-dlp",
+              "items": [{
+                "id": "gif",
+                "url": "https://example.com/animation.gif",
+                "extension": "gif",
+                "size_bytes": 1234
+              }],
+              "formats": []
+            }
+        """.trimIndent()
+
+        val GALLERY_JSON = """
+            {
+              "id": "1",
+              "title": "Gallery",
+              "webpage_url": "https://example.com/gallery",
+              "kind": "GALLERY",
+              "engine": "gallery-dl",
+              "items": [
+                {"id": "1", "url": "https://example.com/a.png", "extension": "png"},
+                {"id": "2", "url": "https://example.com/b.png", "extension": "png"}
+              ],
+              "formats": []
             }
         """.trimIndent()
     }

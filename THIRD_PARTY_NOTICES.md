@@ -9,6 +9,7 @@ constraints.
 | --- | --- | --- |
 | yt-dlp 2026.12.12 | Media extraction/download engine | Unlicense; `core/ytdlp/src/main/assets/yt-dlp-LICENSE.txt` |
 | yt-dlp-ejs | JavaScript challenge solver bundled in the official yt-dlp ZIP | Unlicense, distributed with yt-dlp |
+| gallery-dl 1.32.22 | Image platform and gallery extraction/download | GPL-2.0-only; `core/ytdlp/src/main/assets/gallery-dl-LICENSE.txt` |
 | Chaquopy 17.2.0 | Embedded CPython 3.13 for Android | MIT; https://chaquo.com/chaquopy/license/ |
 | CPython 3.11 | Python runtime | PSF License Agreement; https://docs.python.org/3/license.html |
 | QuickJS 2026-06-04 | Offline JavaScript runtime for EJS | MIT; `core/native/licenses/QuickJS-LICENSE.txt` |

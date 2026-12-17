@@ -24,5 +24,7 @@ class RuntimeSmokeTest {
         assertTrue(probe.ejsVersion?.isNotBlank() == true)
         assertTrue(probe.quickJsAvailable)
         assertTrue(probe.ffmpegAvailable)
+        assertTrue(probe.galleryDlAvailable)
+        assertTrue(probe.galleryDlVersion?.isNotBlank() == true)
     }
 }

@@ -32,6 +32,16 @@ Main process
 引擎调用使用同步 `ContentProvider.call`，Binder 负责请求生命周期，避免异步
 `Message` 被 Handler 回收导致的数据丢失。
 
+## 媒体路由与图片
+
+`inspect_media` 先调用 yt-dlp；如果结果包含音视频格式或直接图片/GIF，则直接返回。
+否则回退到 gallery-dl 的 `DataJob`，支持专用图片 extractor 与显式 `generic:` 网页
+回退。图片和图集下载使用 gallery-dl 的 `DownloadJob` 与自定义输出 sink，获得逐文件
+进度和完成路径；文件头检测会规范化 GIF/JPEG/PNG/WebP 扩展名与 MIME。
+
+图片发布到 `MediaStore.Images` 的 `Pictures/Volumen`，其他媒体继续发布到
+`Downloads/Volumen`。一个图集任务在 Room 中保存多个 `DownloadOutput`。
+
 ## 3. 下载状态机
 
 ```text
@@ -57,8 +67,8 @@ QUEUED → RUNNING → COMPLETED
 - active 指针：`noBackupFilesDir/yt-dlp-runtime/active`，临时文件 fsync 后 rename。
 - 下载暂存：`getExternalFilesDir(DOWNLOADS)/Volumen/<taskId>`。
 - 日志：应用专属外部目录 `logs/<taskId>.log`，单文件上限 512 KB，URL 查询串脱敏。
-- 最终媒体：API 29+ 写入 `MediaStore.Downloads` 的 `Download/Volumen`；API 26–28
-  写入公共 Downloads 并触发媒体扫描。
+- 最终媒体：图片写入 `MediaStore.Images` 的 `Pictures/Volumen`，其他媒体写入
+  `MediaStore.Downloads` 的 `Download/Volumen`；API 26–28 写入对应公共目录并触发媒体扫描。
 
 ## 5. 网络与安全
 

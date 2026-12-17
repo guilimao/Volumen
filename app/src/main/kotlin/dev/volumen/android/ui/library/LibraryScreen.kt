@@ -55,7 +55,7 @@ fun LibraryScreen(viewModel: LibraryViewModel = hiltViewModel()) {
     ) {
         item {
             Text(
-                "已完成下载会导出到系统的 Download/Volumen 目录。",
+                "图片导出到 Pictures/Volumen，视频和音频导出到 Download/Volumen。",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -106,6 +106,33 @@ fun LibraryScreen(viewModel: LibraryViewModel = hiltViewModel()) {
                                     Text("分享")
                                 }
                             }
+                            if (task.outputs.size > 1) {
+                                Text("共 ${task.outputs.size} 个文件", style = MaterialTheme.typography.labelMedium)
+                                task.outputs.forEach { output ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            output.name,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        IconButton(onClick = {
+                                            openDownload(context, task.copy(outputName = output.name, outputUri = output.uri))
+                                        }) {
+                                            Icon(Icons.Default.FolderOpen, contentDescription = "打开 ${output.name}", modifier = Modifier.size(16.dp))
+                                        }
+                                        IconButton(onClick = {
+                                            shareDownload(context, task.copy(outputName = output.name, outputUri = output.uri))
+                                        }) {
+                                            Icon(Icons.Default.Share, contentDescription = "分享 ${output.name}", modifier = Modifier.size(16.dp))
+                                        }
+                                    }
+                                }
+                            }
                         }
                         IconButton(onClick = { deleteTarget = task }) {
                             Icon(Icons.Default.Delete, contentDescription = "删除记录")
@@ -120,7 +147,7 @@ fun LibraryScreen(viewModel: LibraryViewModel = hiltViewModel()) {
         AlertDialog(
             onDismissRequest = { deleteTarget = null },
             title = { Text("删除下载记录") },
-            text = { Text("只会删除应用内的记录，不会删除系统 Downloads 中已导出的文件。") },
+            text = { Text("只会删除应用内的记录，不会删除系统相册或 Downloads 中已导出的文件。") },
             confirmButton = {
                 TextButton(onClick = {
                     viewModel.delete(task.id)

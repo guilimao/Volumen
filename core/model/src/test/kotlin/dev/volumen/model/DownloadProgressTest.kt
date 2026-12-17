@@ -12,4 +12,10 @@ class DownloadProgressTest {
         assertNull(DownloadProgress("id", 50, null).fraction)
         assertNull(DownloadProgress("id", 50, 0).fraction)
     }
+
+    @Test
+    fun `gallery progress falls back to completed item count`() {
+        assertEquals(0.5f, DownloadProgress("id", fragmentIndex = 1, fragmentCount = 2).fraction!!, 0.001f)
+        assertEquals(1f, DownloadProgress("id", fragmentIndex = 3, fragmentCount = 3).fraction!!, 0.001f)
+    }
 }

@@ -49,6 +49,8 @@ class EngineProbeClient @Inject constructor(
             ejsVersion = response.getString(EngineProvider.KEY_EJS_VERSION),
             quickJsAvailable = response.getBoolean(EngineProvider.KEY_QUICKJS),
             ffmpegAvailable = response.getBoolean(EngineProvider.KEY_FFMPEG),
+            galleryDlAvailable = response.getBoolean(EngineProvider.KEY_GALLERY_DL),
+            galleryDlVersion = response.getString(EngineProvider.KEY_GALLERY_DL_VERSION),
         )
     }
 }

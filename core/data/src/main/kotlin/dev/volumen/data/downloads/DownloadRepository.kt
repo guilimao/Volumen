@@ -1,5 +1,6 @@
 package dev.volumen.data.downloads
 
+import dev.volumen.model.DownloadOutput
 import dev.volumen.model.DownloadProgress
 import dev.volumen.model.DownloadRequest
 import dev.volumen.model.DownloadStatus
@@ -62,8 +63,16 @@ class DownloadRepository @Inject constructor(
         dao.updateStatus(id, status.name, error)
     }
 
-    suspend fun complete(id: String, outputName: String, outputUri: String?) {
-        dao.updateCompletion(id, outputName, outputUri, System.currentTimeMillis())
+    suspend fun complete(id: String, outputs: List<DownloadOutput>) {
+        val first = outputs.firstOrNull()
+        val name = first?.name ?: "${outputs.size} 个文件"
+        val encoded = outputs.takeIf { it.isNotEmpty() }?.let {
+            kotlinx.serialization.json.Json.encodeToString(
+                kotlinx.serialization.builtins.ListSerializer(DownloadOutput.serializer()),
+                it,
+            )
+        }
+        dao.updateCompletion(id, name, first?.uri, encoded, System.currentTimeMillis())
         dao.updateStatus(id, DownloadStatus.COMPLETED.name, null)
     }
 

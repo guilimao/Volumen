@@ -10,12 +10,14 @@ yt-dlp 应用内独立更新。
 ## 功能
 
 - 粘贴链接或从系统分享菜单导入 URL，读取标题、封面、时长与可用格式。
+- 支持直接图片/GIF 链接，以及通过 gallery-dl 解析图片平台和图集。
 - 兼容 MP4、最佳画质 MKV、原始音频、M4A 音频四种质量策略。
 - 单任务前台服务队列，支持暂停、继续、取消、重试与完成后导出。
 - Room 持久化任务；重新打开应用可恢复未完成队列。
 - yt-dlp 稳定版检查、官方 GPG 签名验证、SHA-256 校验、原子安装与健康检查。
 - 内置 QuickJS，为 YouTube EJS 提供离线 JavaScript 运行时。
 - 内置精简 FFmpeg，用于本地合并、重封装和 M4A 提取。
+- 图片导出到 `Pictures/Volumen`，视频和音频导出到 `Download/Volumen`。
 - 支持 arm64-v8a 与 x86_64，最低 Android 8.0（API 26）。
 
 ## 架构
@@ -70,12 +72,14 @@ bash tools/build-native-runtimes.sh
 **可以独立更新：** 官方 `yt-dlp` ZIP 中的纯 Python `yt_dlp` 与 `yt_dlp_ejs`。
 
 **随 APK 更新：** CPython、Chaquopy、QuickJS、FFmpeg 和原生 Python wheels。
+gallery-dl 当前随 APK 固定为 1.32.22，不单独在线更新。
 Android 10 起禁止 targetSdk 29+ 应用从可写目录执行文件，因此“下载 exe/so 再
 chmod”不是可接受的更新方案。
 
 ## 当前限制
 
 - 仅使用 stable 通道；不支持 nightly 选择、cookies 导入、浏览器 cookies 或插件。
+- gallery-dl 为 GPL-2.0-only，分发前需评估应用的 GPL 兼容义务。
 - 每个任务只处理单个媒体，不递归下载播放列表。
 - 进程被系统杀死后，重新打开应用会恢复队列；不会在后台强行重启前台服务。
 - FFmpeg 为精简构建，不包含 MP3 编码器、网络协议或 GPL/nonfree 组件；M4A 使用

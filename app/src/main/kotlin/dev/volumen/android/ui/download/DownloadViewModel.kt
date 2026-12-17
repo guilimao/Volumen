@@ -12,7 +12,9 @@ import dev.volumen.model.DownloadRequest
 import dev.volumen.model.DownloadStatus
 import dev.volumen.model.DownloadTask
 import dev.volumen.model.MediaInfo
+import dev.volumen.model.MediaKind
 import dev.volumen.model.QualityMode
+import dev.volumen.model.isImage
 import java.net.URI
 import javax.inject.Inject
 import kotlinx.coroutines.CancellationException
@@ -107,19 +109,28 @@ class DownloadViewModel @Inject constructor(
         viewModelScope.launch {
             try {
                 val (_, label) = DownloadFormats.forMode(mutableQuality.value, ffmpegAvailable = true)
+                val imageMode = info.isImage
                 val request = DownloadRequest(
                     url = info.webpageUrl.ifBlank { mutableUrl.value },
                     webpageUrl = info.webpageUrl,
                     title = info.title,
                     thumbnail = info.thumbnail,
                     extractor = info.extractor,
-                    formatSelector = when (mutableQuality.value) {
-                        QualityMode.COMPATIBLE -> DownloadFormats.MANAGED_COMPATIBLE
-                        QualityMode.BEST -> DownloadFormats.MANAGED_BEST
-                        QualityMode.AUDIO_ORIGINAL -> DownloadFormats.MANAGED_AUDIO_ORIGINAL
-                        QualityMode.AUDIO_M4A -> DownloadFormats.MANAGED_AUDIO_M4A
+                    formatSelector = if (imageMode) {
+                        if (info.kind == MediaKind.GALLERY) "gallery" else "direct"
+                    } else {
+                        when (mutableQuality.value) {
+                            QualityMode.COMPATIBLE -> DownloadFormats.MANAGED_COMPATIBLE
+                            QualityMode.BEST -> DownloadFormats.MANAGED_BEST
+                            QualityMode.AUDIO_ORIGINAL -> DownloadFormats.MANAGED_AUDIO_ORIGINAL
+                            QualityMode.AUDIO_M4A -> DownloadFormats.MANAGED_AUDIO_M4A
+                        }
                     },
-                    formatLabel = label,
+                    formatLabel = if (imageMode) imageLabel(info) else label,
+                    engine = info.engine,
+                    mediaKind = info.kind,
+                    directUrl = info.directUrl,
+                    directExtension = info.extension,
                 )
                 val task = repository.enqueue(request)
                 DownloadService.start(context, DownloadService.ACTION_ENQUEUE, task.id)
@@ -161,5 +172,12 @@ class DownloadViewModel @Inject constructor(
             val uri = URI(value.trim())
             (uri.scheme == "https" || uri.scheme == "http") && !uri.host.isNullOrBlank()
         }.getOrDefault(false)
+
+        private fun imageLabel(info: MediaInfo): String = when (info.kind) {
+            MediaKind.GALLERY -> "图集 · ${info.items.size} 项"
+            MediaKind.GIF -> "GIF 动图"
+            MediaKind.IMAGE -> "原始图片 · ${info.extension?.uppercase() ?: "IMAGE"}"
+            else -> info.extension?.uppercase() ?: "媒体"
+        }
     }
 }

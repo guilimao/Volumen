@@ -3,6 +3,27 @@ package dev.volumen.model
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerialName
 
+enum class MediaKind {
+    VIDEO,
+    AUDIO,
+    IMAGE,
+    GIF,
+    GALLERY,
+}
+
+@Serializable
+data class MediaItem(
+    val id: String,
+    val url: String,
+    val extension: String,
+    val title: String? = null,
+    val thumbnail: String? = null,
+    val width: Int? = null,
+    val height: Int? = null,
+    @SerialName("size_bytes")
+    val sizeBytes: Long? = null,
+)
+
 @Serializable
 data class MediaFormat(
     @SerialName("format_id")
@@ -39,8 +60,17 @@ data class MediaInfo(
     val durationSeconds: Double? = null,
     @SerialName("is_live")
     val isLive: Boolean = false,
+    val kind: MediaKind = MediaKind.VIDEO,
+    @SerialName("direct_url")
+    val directUrl: String? = null,
+    val extension: String? = null,
+    val engine: String = "yt-dlp",
+    val items: List<MediaItem> = emptyList(),
     val formats: List<MediaFormat> = emptyList(),
 ) {
     val bestProgressiveFormat: MediaFormat?
         get() = formats.filter { it.isProgressive }.maxByOrNull { it.height ?: 0 }
 }
+
+val MediaInfo.isImage: Boolean
+    get() = kind == MediaKind.IMAGE || kind == MediaKind.GIF || kind == MediaKind.GALLERY

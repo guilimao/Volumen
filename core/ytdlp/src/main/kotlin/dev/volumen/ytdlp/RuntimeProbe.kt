@@ -12,4 +12,6 @@ data class RuntimeProbeResult(
     val ejsVersion: String?,
     val quickJsAvailable: Boolean,
     val ffmpegAvailable: Boolean,
+    val galleryDlAvailable: Boolean,
+    val galleryDlVersion: String?,
 )

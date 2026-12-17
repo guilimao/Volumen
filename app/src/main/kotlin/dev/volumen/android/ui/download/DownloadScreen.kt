@@ -23,6 +23,7 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.outlined.VideoLibrary
+import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -60,7 +61,9 @@ import dev.volumen.model.DownloadStatus
 import dev.volumen.model.DownloadTask
 import dev.volumen.model.MediaFormat
 import dev.volumen.model.MediaInfo
+import dev.volumen.model.MediaKind
 import dev.volumen.model.QualityMode
+import dev.volumen.model.isImage
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -180,6 +183,12 @@ private fun MediaPreviewCard(
     onDownload: () -> Unit,
 ) {
     var showFormats by remember { mutableStateOf(false) }
+    val imageMode = info.isImage
+    val previewModel = if (imageMode) {
+        info.directUrl ?: info.items.firstOrNull()?.url ?: info.thumbnail
+    } else {
+        info.thumbnail
+    }
     ElevatedCard {
         Column(
             modifier = Modifier.padding(16.dp),
@@ -193,17 +202,17 @@ private fun MediaPreviewCard(
                         .let { it },
                     contentAlignment = Alignment.Center,
                 ) {
-                    if (info.thumbnail != null) {
+                    if (previewModel != null) {
                         AsyncImage(
-                            model = info.thumbnail,
+                            model = previewModel,
                             contentDescription = null,
                             modifier = Modifier.fillMaxWidth().aspectRatio(16f / 9f),
-                            contentScale = ContentScale.Crop,
+                            contentScale = if (imageMode) ContentScale.Fit else ContentScale.Crop,
                         )
                     } else {
                         Surface(color = MaterialTheme.colorScheme.surfaceVariant) {
                             Icon(
-                                Icons.Outlined.VideoLibrary,
+                                if (imageMode) Icons.Outlined.Image else Icons.Outlined.VideoLibrary,
                                 contentDescription = null,
                                 modifier = Modifier.padding(24.dp),
                             )
@@ -213,26 +222,45 @@ private fun MediaPreviewCard(
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(info.title, style = MaterialTheme.typography.titleMedium, maxLines = 3, overflow = TextOverflow.Ellipsis)
                     Text(
-                        listOfNotNull(info.extractor, info.uploader, info.durationSeconds?.let(::formatDuration)).joinToString(" · "),
+                        listOfNotNull(
+                            info.engine,
+                            info.extractor,
+                            info.uploader,
+                            info.durationSeconds?.let(::formatDuration),
+                            if (imageMode) mediaKindLabel(info) else null,
+                        ).joinToString(" · "),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
-            Text("下载质量", style = MaterialTheme.typography.labelLarge)
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                QualityMode.entries.forEach { mode ->
-                    FilterChip(
-                        selected = quality == mode,
-                        onClick = { onQuality(mode) },
-                        label = { Text(qualityLabel(mode)) },
-                    )
+            if (imageMode) {
+                Text(
+                    when (info.kind) {
+                        MediaKind.GALLERY -> "图集共 ${info.items.size} 项，将按原始顺序下载"
+                        MediaKind.GIF -> "GIF 动图 · 保留原始动画"
+                        else -> "原始图片 · ${info.extension?.uppercase() ?: "IMAGE"}"
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            } else {
+                Text("下载质量", style = MaterialTheme.typography.labelLarge)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    QualityMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = quality == mode,
+                            onClick = { onQuality(mode) },
+                            label = { Text(qualityLabel(mode)) },
+                        )
+                    }
                 }
             }
-            TextButton(onClick = { showFormats = !showFormats }) {
-                Text(if (showFormats) "收起可用格式" else "查看可用格式（${info.formats.size}）")
+            if (!imageMode && info.formats.isNotEmpty()) {
+                TextButton(onClick = { showFormats = !showFormats }) {
+                    Text(if (showFormats) "收起可用格式" else "查看可用格式（${info.formats.size}）")
+                }
             }
-            if (showFormats) {
+            if (showFormats && !imageMode) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     info.formats.take(12).forEach { format -> FormatRow(format) }
                 }
@@ -243,7 +271,14 @@ private fun MediaPreviewCard(
                 } else {
                     Icon(Icons.Default.Download, contentDescription = null)
                 }
-                Text("加入下载队列")
+                Text(
+                    when {
+                        info.kind == MediaKind.GALLERY -> "下载全部 ${info.items.size} 项"
+                        info.kind == MediaKind.GIF -> "下载 GIF"
+                        imageMode -> "下载原图"
+                        else -> "加入下载队列"
+                    },
+                )
             }
         }
     }
@@ -319,6 +354,10 @@ private fun DownloadTaskCard(
                             append(" · ${formatBytes(it.toLong())}/s")
                         }
                         task.progress.etaSeconds?.takeIf { it > 0 }?.let { append(" · ${formatEta(it)}") }
+                        val itemCount = task.progress.fragmentCount
+                        if (itemCount != null && itemCount > 1) {
+                            append(" · ${task.progress.fragmentIndex ?: 0}/$itemCount 个文件")
+                        }
                     },
                     style = MaterialTheme.typography.bodySmall,
                 )
@@ -388,6 +427,14 @@ private fun qualityLabel(mode: QualityMode): String = when (mode) {
     QualityMode.BEST -> "最佳画质"
     QualityMode.AUDIO_ORIGINAL -> "原始音频"
     QualityMode.AUDIO_M4A -> "音频 M4A"
+}
+
+private fun mediaKindLabel(info: MediaInfo): String = when (info.kind) {
+    MediaKind.GALLERY -> "${info.items.size} 项"
+    MediaKind.GIF -> "GIF"
+    MediaKind.IMAGE -> "图片"
+    MediaKind.AUDIO -> "音频"
+    MediaKind.VIDEO -> "视频"
 }
 
 private fun formatDuration(seconds: Double): String {

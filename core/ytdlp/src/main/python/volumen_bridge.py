@@ -8,10 +8,13 @@ import importlib
 import json
 import math
 import os
+import re
 import subprocess
 import sys
+from urllib.parse import urlparse
 
 _ACTIVE_ARCHIVE = None
+IMAGE_EXTENSIONS = {"jpg", "jpeg", "jpe", "jfif", "png", "webp", "gif", "bmp"}
 
 
 def _emit(event):
@@ -103,6 +106,35 @@ def _number(value):
         return value
     return None
 
+def _int(value):
+    number = _number(value)
+    return int(number) if number is not None else None
+
+
+def _detect_image_extension(url):
+    import requests
+    mime_extensions = {
+        "image/gif": "gif",
+        "image/jpeg": "jpg",
+        "image/png": "png",
+        "image/webp": "webp",
+        "image/bmp": "bmp",
+    }
+    for method in ("HEAD", "GET"):
+        try:
+            response = requests.request(
+                method, url, allow_redirects=True, timeout=10,
+                stream=True, headers={"User-Agent": "Volumen-Android/1.0"},
+            )
+            try:
+                content_type = response.headers.get("content-type", "").split(";", 1)[0].lower()
+                return mime_extensions.get(content_type)
+            finally:
+                response.close()
+        except Exception:
+            continue
+    return None
+
 
 def _text(value):
     return value if isinstance(value, str) else None
@@ -110,22 +142,59 @@ def _text(value):
 
 def _media_info(info):
     formats = []
+    images = []
     for item in info.get("formats") or []:
+        extension = str(item.get("ext") or "").lower()
+        if extension in IMAGE_EXTENSIONS:
+            images.append({
+                "id": str(item.get("format_id") or "image"),
+                "url": _text(item.get("url")) or "",
+                "extension": extension,
+                "title": _text(item.get("format_note")),
+                "thumbnail": None,
+                "width": _int(item.get("width")),
+                "height": _int(item.get("height")),
+                "size_bytes": _int(item.get("filesize") or item.get("filesize_approx")),
+            })
+            continue
         if item.get("vcodec") == "none" and item.get("acodec") == "none":
             continue
         formats.append({
             "format_id": str(item.get("format_id", "")),
-            "extension": str(item.get("ext", "")),
-            "width": _number(item.get("width")),
-            "height": _number(item.get("height")),
+            "extension": extension,
+            "width": _int(item.get("width")),
+            "height": _int(item.get("height")),
             "fps": _number(item.get("fps")),
             "video_codec": _text(item.get("vcodec")),
             "audio_codec": _text(item.get("acodec")),
-            "size_bytes": _number(item.get("filesize") or item.get("filesize_approx")),
+            "size_bytes": _int(item.get("filesize") or item.get("filesize_approx")),
             "bitrate": _number(item.get("tbr")),
             "note": _text(item.get("format_note")),
             "protocol": _text(item.get("protocol")),
         })
+    extension = str(info.get("ext") or "").lower()
+    direct_url = _text(info.get("url"))
+    if direct_url and not formats and extension not in IMAGE_EXTENSIONS:
+        extension = _detect_image_extension(direct_url) or extension
+    if extension in IMAGE_EXTENSIONS and direct_url:
+        images.insert(0, {
+            "id": str(info.get("id") or "direct"),
+            "url": direct_url,
+            "extension": extension,
+            "title": _text(info.get("title")),
+            "thumbnail": _text(info.get("thumbnail")),
+            "width": _int(info.get("width")),
+            "height": _int(info.get("height")),
+            "size_bytes": _int(info.get("filesize") or info.get("filesize_approx")),
+        })
+    if extension == "gif" and direct_url:
+        kind = "GIF"
+    elif extension in IMAGE_EXTENSIONS and direct_url:
+        kind = "IMAGE"
+    elif formats and not any(f["video_codec"] not in (None, "none") for f in formats):
+        kind = "AUDIO"
+    else:
+        kind = "VIDEO"
     return {
         "id": str(info.get("id", "")),
         "title": str(info.get("title") or "Untitled media"),
@@ -135,6 +204,11 @@ def _media_info(info):
         "thumbnail": _text(info.get("thumbnail")),
         "duration": _number(info.get("duration")),
         "is_live": bool(info.get("is_live")),
+        "kind": kind,
+        "direct_url": direct_url if kind in ("IMAGE", "GIF") else None,
+        "extension": extension or None,
+        "engine": "yt-dlp",
+        "items": images,
         "formats": formats,
     }
 
@@ -157,6 +231,118 @@ def inspect(options_json):
     except Exception as error:
         _emit({"type": "log", "task_id": task_id, "level": "error", "message": str(error)[:4000]})
         raise
+
+
+def inspect_media(options_json):
+    options = json.loads(options_json)
+    yt_error = None
+    try:
+        payload = inspect(options_json)
+        parsed = json.loads(payload)
+        if parsed.get("formats") or parsed.get("direct_url") or parsed.get("items"):
+            return payload
+        yt_error = "no downloadable media"
+    except Exception as error:
+        yt_error = str(error)
+        _emit({"type": "log", "task_id": "inspect", "level": "warning", "message": f"yt-dlp: {yt_error}"[:4000]})
+    try:
+        return json.dumps(_gallery_info(options["url"]), ensure_ascii=False)
+    except Exception as gallery_error:
+        raise RuntimeError(f"yt-dlp: {yt_error}; gallery-dl: {gallery_error}") from None
+
+
+def _gallery_discover(url, token=None, private=False):
+    from gallery_dl import config, extractor
+    from gallery_dl.extractor.message import Message
+    from gallery_dl.job import DataJob
+
+    config.clear()
+    config.set(("extractor",), "input", False)
+    config.set(("extractor",), "postprocessors", [])
+    config.set(("extractor",), "sleep-request", 0)
+    config.set(("extractor",), "retries", 2)
+    config.set(("extractor",), "timeout", 30)
+    config.set(("extractor",), "proxy-env", False)
+    config.set(("output",), "private", private)
+    config.set(("output",), "mode", "null")
+
+    extr = _find_gallery_extractor(url)
+    if not extr:
+        raise RuntimeError("no gallery-dl extractor")
+    job = DataJob(extr, file=None, resolve=True)
+    job.run()
+    if job.exception is not None:
+        raise job.exception
+    items = []
+    directory = {}
+    for record in job.data:
+        if token and _cancelled(token):
+            raise RuntimeError("__VOLUMEN_CANCELLED__")
+        if record[0] == -1:
+            raise RuntimeError(str(record[1]))
+        if record[0] == Message.Directory:
+            directory.update(record[1] or {})
+        elif record[0] == Message.Url:
+            items.append((record[1], dict(record[2] or {})))
+    return items, directory, extr
+
+
+def _extension_from_url(url):
+    extension = os.path.splitext(urlparse(url).path)[1].lstrip(".").lower()
+    return extension if extension in IMAGE_EXTENSIONS else "jpg"
+
+
+def _find_gallery_extractor(url):
+    from gallery_dl import extractor
+    extr = extractor.find(url)
+    if extr:
+        return extr
+    extr = extractor.find("generic:" + url)
+    if extr:
+        # gallery-dl's generic pattern does not retain explicit ports. Restore
+        # the original URL so local development servers and non-default ports work.
+        extr.url = url
+        parsed = urlparse(url)
+        extr.root = f"{parsed.scheme}://{parsed.netloc}"
+        extr.path = parsed.path
+    return extr
+
+
+def _gallery_info(url):
+    discovered, directory, extr = _gallery_discover(url, private=False)
+    if not discovered:
+        raise RuntimeError("no images found")
+    items = []
+    for index, (file_url, meta) in enumerate(discovered, 1):
+        extension = str(meta.get("extension") or _extension_from_url(file_url)).lower()
+        items.append({
+            "id": str(meta.get("id") or index),
+            "url": file_url,
+            "extension": extension,
+            "title": _text(meta.get("title") or meta.get("content") or meta.get("description") or meta.get("filename")),
+            "thumbnail": _text(meta.get("thumbnail") or meta.get("preview_file_url")),
+            "width": _int(meta.get("width") or meta.get("image_width")),
+            "height": _int(meta.get("height") or meta.get("image_height")),
+            "size_bytes": _int(meta.get("size") or meta.get("filesize")),
+        })
+    first = items[0]
+    kind = "GALLERY" if len(items) > 1 else ("GIF" if first["extension"] == "gif" else "IMAGE")
+    return {
+        "id": first["id"],
+        "title": _text(directory.get("title")) or first["title"] or "Image gallery",
+        "webpage_url": url,
+        "extractor": _text(extr.category),
+        "uploader": _text(directory.get("uploader") or directory.get("username")),
+        "thumbnail": first["thumbnail"],
+        "duration": None,
+        "is_live": False,
+        "kind": kind,
+        "direct_url": first["url"] if len(items) == 1 else None,
+        "extension": first["extension"],
+        "engine": "gallery-dl",
+        "items": items,
+        "formats": [],
+    }
 
 
 def _progress_hook(task_id, token):
@@ -241,6 +427,140 @@ def download(options_json, token):
         raise
 
 
+def download_media(options_json, token):
+    options = json.loads(options_json)
+    kind = options.get("media_kind", "VIDEO")
+    if options.get("engine") == "gallery-dl" or kind in ("IMAGE", "GIF", "GALLERY"):
+        url = options.get("direct_url") if kind in ("IMAGE", "GIF") else None
+        return _download_images(options, token, url or options["url"])
+    return download(options_json, token)
+
+
+def _sniff_image(path):
+    with open(path, "rb") as file:
+        header = file.read(12)
+    if header.startswith((b"GIF87a", b"GIF89a")):
+        return "gif"
+    if header.startswith(b"\xff\xd8\xff"):
+        return "jpg"
+    if header.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if len(header) >= 12 and header[:4] == b"RIFF" and header[8:12] == b"WEBP":
+        return "webp"
+    if header.startswith(b"BM"):
+        return "bmp"
+    return None
+
+
+def _canonicalize_image(path):
+    extension = _sniff_image(path)
+    if not extension:
+        return path
+    current = os.path.splitext(path)[1].lstrip(".").lower()
+    if current == extension or current in ("jpeg", "jpe", "jfif") and extension == "jpg":
+        return path
+    target = os.path.splitext(path)[0] + "." + extension
+    if os.path.exists(target):
+        target = os.path.splitext(path)[0] + " (1)." + extension
+    os.rename(path, target)
+    return target
+
+
+def _download_images(options, token, url):
+    from gallery_dl import config, version
+    from gallery_dl.job import DownloadJob
+    from gallery_dl.output import NullOutput
+
+    task_id = options["task_id"]
+    output_directory = os.path.abspath(options["output_directory"])
+    os.makedirs(output_directory, exist_ok=True)
+    kind = options.get("media_kind", "IMAGE")
+    if kind == "GALLERY":
+        discovered, _, _ = _gallery_discover(url, token, private=True)
+        total = max(1, len(discovered))
+    else:
+        total = 1
+
+    class Sink(NullOutput):
+        def __init__(self):
+            self.paths = []
+            self.completed_bytes = 0
+
+        def start(self, path):
+            _emit({"type": "log", "task_id": task_id, "level": "info", "message": f"Downloading {os.path.basename(path)}"})
+
+        def progress(self, bytes_total, bytes_downloaded, bytes_per_second):
+            if _cancelled(token):
+                raise RuntimeError("__VOLUMEN_CANCELLED__")
+            _emit({
+                "type": "progress",
+                "task_id": task_id,
+                "downloaded_bytes": int(self.completed_bytes + (bytes_downloaded or 0)),
+                "total_bytes": None,
+                "speed": _number(bytes_per_second),
+                "eta": None,
+                "fragment_index": len(self.paths),
+                "fragment_count": total,
+            })
+
+        def success(self, path):
+            self.completed_bytes += os.path.getsize(path)
+            self.paths.append(path)
+            self._completed()
+
+        def skip(self, path):
+            if os.path.isfile(path):
+                self.completed_bytes += os.path.getsize(path)
+                self.paths.append(path)
+                self._completed()
+
+        def _completed(self):
+            _emit({
+                "type": "progress",
+                "task_id": task_id,
+                "downloaded_bytes": int(self.completed_bytes),
+                "total_bytes": None,
+                "speed": None,
+                "eta": None,
+                "fragment_index": len(self.paths),
+                "fragment_count": total,
+            })
+
+    class ReportingJob(DownloadJob):
+        def __init__(self, url, parent=None, sink=None):
+            DownloadJob.__init__(self, url, parent)
+            self.out = sink if sink is not None else parent.out
+
+    config.clear()
+    config.set((), "base-directory", output_directory)
+    config.set((), "directory", ())
+    config.set(("extractor",), "input", False)
+    config.set(("extractor",), "postprocessors", [])
+    config.set(("extractor",), "sleep-request", 0)
+    config.set(("extractor",), "retries", 2)
+    config.set(("extractor",), "timeout", 30)
+    config.set(("extractor",), "proxy-env", False)
+    config.set(("downloader", "http"), "progress", 0.5)
+    config.set(("output",), "mode", "null")
+    config.set(("output",), "private", True)
+
+    extr = _find_gallery_extractor(url)
+    if not extr:
+        raise RuntimeError("no gallery-dl extractor for download")
+    sink = Sink()
+    job = ReportingJob(extr, sink=sink)
+    status = job.run()
+    if _cancelled(token):
+        raise RuntimeError("__VOLUMEN_CANCELLED__")
+    if status != 0 or not sink.paths:
+        raise RuntimeError(f"gallery-dl download failed (status {status})")
+    files = [_canonicalize_image(path) for path in sink.paths]
+    return json.dumps({
+        "files": files,
+        "runtime_version": version.__version__,
+    }, ensure_ascii=False)
+
+
 def probe(options_json):
     options = json.loads(options_json)
     yt_dlp = _activate(options["archive_path"])
@@ -266,9 +586,20 @@ def probe(options_json):
             timeout=10, check=False,
         )
         ffmpeg_available = result.returncode == 0
+    gallery_dl_available = False
+    gallery_dl_version = None
+    try:
+        import gallery_dl
+        from gallery_dl import version as gallery_version
+        gallery_dl_available = True
+        gallery_dl_version = gallery_version.__version__
+    except Exception:
+        pass
     return json.dumps({
         "version": version,
         "ejs_version": getattr(yt_dlp_ejs, "version", None),
         "quickjs_available": quickjs_available,
         "ffmpeg_available": ffmpeg_available,
+        "gallery_dl_available": gallery_dl_available,
+        "gallery_dl_version": gallery_dl_version,
     }, ensure_ascii=False)

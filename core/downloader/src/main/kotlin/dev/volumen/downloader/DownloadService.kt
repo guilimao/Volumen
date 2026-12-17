@@ -18,6 +18,7 @@ import androidx.core.content.ContextCompat
 import dagger.hilt.android.AndroidEntryPoint
 import dev.volumen.data.downloads.DownloadRepository
 import dev.volumen.data.downloads.MediaStorePublisher
+import dev.volumen.model.DownloadOutput
 import dev.volumen.model.DownloadProgress
 import dev.volumen.model.DownloadStatus
 import dev.volumen.ytdlp.EngineDownloadOptions
@@ -162,15 +163,22 @@ class DownloadService : Service() {
                     extractAudioM4A = request.extractAudioM4A,
                     quickJsPath = engine.quickJsPath(),
                     ffmpegPath = engine.ffmpegPath(),
+                    engine = request.engine,
+                    mediaKind = request.mediaKind,
+                    directUrl = request.directUrl,
+                    directExtension = request.directExtension,
                 ),
                 token,
             )
             currentTitle = "正在导入媒体"
             updateNotification(progress = null)
-            val source = File(result.filePath)
-            val uri = publisher.publish(source)
-            repository.complete(taskId, source.name, uri?.toString())
-            source.delete()
+            val outputs = result.files.map { path ->
+                val source = File(path)
+                val uri = publisher.publish(source)
+                DownloadOutput(source.name, uri?.toString().orEmpty())
+            }
+            repository.complete(taskId, outputs)
+            result.files.forEach { File(it).delete() }
             terminal = true
         } catch (cancelled: CancellationException) {
             terminal = true
@@ -180,7 +188,11 @@ class DownloadService : Service() {
             }
         } catch (error: Exception) {
             terminal = true
-            val message = error.message?.lineSequence()?.lastOrNull()?.take(500) ?: "下载失败"
+            val message = error.message?.lineSequence()
+                ?.map(String::trim)
+                ?.firstOrNull(String::isNotEmpty)
+                ?.take(500)
+                ?: "下载失败"
             logStore.append(taskId, "error", message)
             repository.updateStatus(taskId, DownloadStatus.FAILED, message)
         } finally {

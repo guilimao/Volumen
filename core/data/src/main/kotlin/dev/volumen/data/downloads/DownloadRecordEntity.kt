@@ -1,11 +1,16 @@
 package dev.volumen.data.downloads
 
 import androidx.room.Entity
+import androidx.room.ColumnInfo
 import androidx.room.PrimaryKey
+import dev.volumen.model.DownloadOutput
+import dev.volumen.model.MediaKind
 import dev.volumen.model.DownloadProgress
 import dev.volumen.model.DownloadRequest
 import dev.volumen.model.DownloadStatus
 import dev.volumen.model.DownloadTask
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.json.Json
 
 @Entity(tableName = "downloads")
 data class DownloadRecordEntity(
@@ -19,6 +24,12 @@ data class DownloadRecordEntity(
     val formatLabel: String,
     val mergeOutputFormat: String?,
     val extractAudioM4A: Boolean,
+    @ColumnInfo(defaultValue = "'yt-dlp'")
+    val engine: String,
+    @ColumnInfo(defaultValue = "'VIDEO'")
+    val mediaKind: String,
+    val directUrl: String?,
+    val directExtension: String?,
     val status: String,
     val downloadedBytes: Long,
     val totalBytes: Long?,
@@ -28,6 +39,7 @@ data class DownloadRecordEntity(
     val fragmentCount: Int?,
     val outputName: String?,
     val outputUri: String?,
+    val outputsJson: String?,
     val error: String?,
     val createdAtEpochMs: Long,
     val completedAtEpochMs: Long?,
@@ -44,6 +56,10 @@ data class DownloadRecordEntity(
             formatLabel = formatLabel,
             mergeOutputFormat = mergeOutputFormat,
             extractAudioM4A = extractAudioM4A,
+            engine = engine,
+            mediaKind = MediaKind.valueOf(mediaKind),
+            directUrl = directUrl,
+            directExtension = directExtension,
         ),
         status = DownloadStatus.valueOf(status),
         progress = DownloadProgress(
@@ -57,6 +73,9 @@ data class DownloadRecordEntity(
         ),
         outputName = outputName,
         outputUri = outputUri,
+        outputs = outputsJson?.let { encoded ->
+            runCatching { Json.decodeFromString(ListSerializer(DownloadOutput.serializer()), encoded) }.getOrDefault(emptyList())
+        } ?: emptyList(),
         error = error,
         createdAtEpochMs = createdAtEpochMs,
         completedAtEpochMs = completedAtEpochMs,
@@ -74,6 +93,10 @@ fun DownloadTask.toEntity(): DownloadRecordEntity = DownloadRecordEntity(
     formatLabel = request.formatLabel,
     mergeOutputFormat = request.mergeOutputFormat,
     extractAudioM4A = request.extractAudioM4A,
+    engine = request.engine,
+    mediaKind = request.mediaKind.name,
+    directUrl = request.directUrl,
+    directExtension = request.directExtension,
     status = status.name,
     downloadedBytes = progress.downloadedBytes,
     totalBytes = progress.totalBytes,
@@ -83,6 +106,9 @@ fun DownloadTask.toEntity(): DownloadRecordEntity = DownloadRecordEntity(
     fragmentCount = progress.fragmentCount,
     outputName = outputName,
     outputUri = outputUri,
+    outputsJson = outputs.takeIf { it.isNotEmpty() }?.let {
+        Json.encodeToString(ListSerializer(DownloadOutput.serializer()), it)
+    },
     error = error,
     createdAtEpochMs = createdAtEpochMs,
     completedAtEpochMs = completedAtEpochMs,

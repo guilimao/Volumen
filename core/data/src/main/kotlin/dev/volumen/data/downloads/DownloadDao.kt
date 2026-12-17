@@ -42,8 +42,8 @@ interface DownloadDao {
         fragmentCount: Int?,
     )
 
-    @Query("UPDATE downloads SET outputName = :name, outputUri = :uri, completedAtEpochMs = :completedAt WHERE id = :id")
-    suspend fun updateCompletion(id: String, name: String, uri: String?, completedAt: Long)
+    @Query("UPDATE downloads SET outputName = :name, outputUri = :uri, outputsJson = :outputsJson, completedAtEpochMs = :completedAt WHERE id = :id")
+    suspend fun updateCompletion(id: String, name: String, uri: String?, outputsJson: String?, completedAt: Long)
 
     @Query("DELETE FROM downloads WHERE id = :id")
     suspend fun delete(id: String)

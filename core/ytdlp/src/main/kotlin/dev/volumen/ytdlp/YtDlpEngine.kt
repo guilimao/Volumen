@@ -7,6 +7,8 @@ import com.chaquo.python.android.AndroidPlatform
 import dagger.hilt.android.qualifiers.ApplicationContext
 import dev.volumen.model.MediaFormat
 import dev.volumen.model.MediaInfo
+import dev.volumen.model.MediaItem
+import dev.volumen.model.MediaKind
 import dev.volumen.model.RuntimeVersion
 import java.io.File
 import java.util.UUID
@@ -28,6 +30,7 @@ import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 
 @Serializable
 data class EngineInspectOptions(
@@ -59,11 +62,18 @@ data class EngineDownloadOptions(
     val quickJsPath: String?,
     @SerialName("ffmpeg_path")
     val ffmpegPath: String?,
+    val engine: String = "yt-dlp",
+    @SerialName("media_kind")
+    val mediaKind: MediaKind = MediaKind.VIDEO,
+    @SerialName("direct_url")
+    val directUrl: String? = null,
+    @SerialName("direct_extension")
+    val directExtension: String? = null,
 )
 
 data class EngineDownloadResult(
-    val filePath: String,
-    val runtimeVersion: RuntimeVersion,
+    val files: List<String>,
+    val runtimeVersion: String,
 )
 
 @Singleton
@@ -92,7 +102,7 @@ class YtDlpEngine @Inject constructor(
             ffmpegPath = nativePath("libffmpeg.so"),
         )
         val result = mutex.withLock {
-            callPython("inspect", json.encodeToString(EngineInspectOptions.serializer(), options))
+            callPython("inspect_media", json.encodeToString(EngineInspectOptions.serializer(), options))
         }
         return parseMediaInfo(result)
     }
@@ -100,12 +110,14 @@ class YtDlpEngine @Inject constructor(
     suspend fun download(options: EngineDownloadOptions, token: String): EngineDownloadResult {
         validateUrl(options.url)
         val result = mutex.withLock {
-            callPython("download", json.encodeToString(EngineDownloadOptions.serializer(), options), token)
+            callPython("download_media", json.encodeToString(EngineDownloadOptions.serializer(), options), token)
         }
         val objectResult = json.parseToJsonElement(result).jsonObject
+        val files = (objectResult["files"] as? JsonArray)?.map { it.jsonPrimitive.content }
+            ?: listOf(objectResult.getValue("file_path").jsonPrimitive.content)
         return EngineDownloadResult(
-            filePath = objectResult.getValue("file_path").jsonPrimitive.content,
-            runtimeVersion = RuntimeVersion(objectResult.getValue("runtime_version").jsonPrimitive.content),
+            files = files,
+            runtimeVersion = objectResult.getValue("runtime_version").jsonPrimitive.content,
         )
     }
 
@@ -123,6 +135,8 @@ class YtDlpEngine @Inject constructor(
             ejsVersion = parsed["ejs_version"]?.jsonPrimitive?.content,
             quickJsAvailable = parsed.getValue("quickjs_available").jsonPrimitive.content.toBoolean(),
             ffmpegAvailable = parsed.getValue("ffmpeg_available").jsonPrimitive.content.toBoolean(),
+            galleryDlAvailable = parsed["gallery_dl_available"]?.jsonPrimitive?.content?.toBooleanStrictOrNull() ?: false,
+            galleryDlVersion = parsed.stringOrNull("gallery_dl_version"),
         )
     }
 
@@ -154,6 +168,25 @@ class YtDlpEngine @Inject constructor(
             thumbnail = root.stringOrNull("thumbnail"),
             durationSeconds = root["duration"]?.jsonPrimitive?.doubleOrNull,
             isLive = root["is_live"]?.jsonPrimitive?.content?.toBooleanStrictOrNull() ?: false,
+            kind = root["kind"]?.jsonPrimitive?.content?.let { value ->
+                runCatching { MediaKind.valueOf(value) }.getOrDefault(MediaKind.VIDEO)
+            } ?: MediaKind.VIDEO,
+            directUrl = root.stringOrNull("direct_url"),
+            extension = root.stringOrNull("extension"),
+            engine = root.stringOrNull("engine") ?: "yt-dlp",
+            items = (root["items"] as? JsonArray ?: JsonArray(emptyList())).map {
+                val item = it.jsonObject
+                MediaItem(
+                    id = item.getValue("id").jsonPrimitive.content,
+                    url = item.getValue("url").jsonPrimitive.content,
+                    extension = item.getValue("extension").jsonPrimitive.content,
+                    title = item.stringOrNull("title"),
+                    thumbnail = item.stringOrNull("thumbnail"),
+                    width = item["width"]?.jsonPrimitive?.content?.toIntOrNull(),
+                    height = item["height"]?.jsonPrimitive?.content?.toIntOrNull(),
+                    sizeBytes = item["size_bytes"]?.jsonPrimitive?.longOrNull,
+                )
+            },
             formats = (root.getValue("formats") as JsonArray).map {
                 json.decodeFromJsonElement(MediaFormat.serializer(), it)
             },

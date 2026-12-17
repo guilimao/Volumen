@@ -44,6 +44,7 @@ chaquopy {
             install("websockets==15.0.1")
             install("brotli==1.0.7")
             install("pycryptodomex==3.21.0")
+            install("gallery-dl==1.32.22")
         }
     }
 }

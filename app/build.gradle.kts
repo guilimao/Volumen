@@ -91,6 +91,7 @@ dependencies {
     implementation(libs.androidx.compose.material.icons)
     implementation(libs.androidx.hilt.navigation.compose)
     implementation(libs.coil.compose)
+    implementation(libs.coil.gif)
     implementation(libs.androidx.work.runtime.ktx)
     implementation(libs.hilt.android)
     kapt(libs.hilt.compiler)
