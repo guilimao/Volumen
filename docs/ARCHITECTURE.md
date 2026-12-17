@@ -1,0 +1,77 @@
+# 架构说明
+
+## 1. 模块与依赖方向
+
+依赖方向从 UI 指向核心模块，核心实现不依赖 Compose：
+
+- `:core:model` 是纯 Kotlin/JVM 模块，定义不可变状态与稳定版本比较。
+- `:core:data` 实现 Room DAO、DataStore 设置和 MediaStore 发布。
+- `:core:network` 只负责官方 release 元数据、HTTPS 下载和 Bouncy Castle 验签。
+- `:core:ytdlp` 管理版本目录、原子 active 指针、Chaquopy Python 桥接和更新状态机。
+- `:core:downloader` 实现 Binder IPC、前台 Service、队列、取消与进度节流。
+- `:core:native` 只打包 APK 内置的 QuickJS/FFmpeg 可执行文件。
+
+## 2. 进程模型
+
+```text
+Main process
+  Compose / ViewModel / Room / DataStore
+  GitHub updater (BouncyCastle, no Python)
+        │ ContentProvider.call（同步 Binder 调用）
+        ▼
+:downloader process
+  EngineProvider  → inspect / runtime probe
+  DownloadService → foreground queue / progress / cancellation
+  Chaquopy CPython → yt-dlp Python API
+  QuickJS / FFmpeg → nativeLibraryDir executables
+```
+
+独立进程避免 yt-dlp 的 Python 模块缓存影响 UI 进程，也降低解释器崩溃带来的
+影响。每次调用前 bootstrap 会清除 `yt_dlp*` 模块、把选中的 ZIP 插入
+`sys.path[0]`，并验证 `yt_dlp.__file__` 来自该 ZIP。
+引擎调用使用同步 `ContentProvider.call`，Binder 负责请求生命周期，避免异步
+`Message` 被 Handler 回收导致的数据丢失。
+
+## 3. 下载状态机
+
+```text
+QUEUED → RUNNING → COMPLETED
+   │         │
+   │         ├→ PAUSED → QUEUED
+   │         └→ FAILED → QUEUED
+   └────────────→ CANCELLED
+```
+
+- Room 是持久化事实源；Compose 观察 DAO Flow。
+- 由于 Room 的失效通知不保证跨进程，读取层合并 1 秒低频轮询，确保 UI 能及时
+  看到 `:downloader` 进程写入的状态。
+- 前台 Service 内使用单消费者 Channel，保证同一时刻只有一个 yt-dlp 任务。
+- Python progress hook 通过 `MutableSharedFlow` 发送结构化 JSON。
+- UI/数据库/通知分别节流；数据库每个任务最多约 750 ms 写入一次。
+- 暂停/取消设置协程取消标记，Python hook 与调用边界检查该标记，实现协作式取消。
+- 下载完成后先写入 MediaStore，再删除应用专属暂存文件。
+
+## 4. 存储
+
+- 运行时：`noBackupFilesDir/yt-dlp-runtime/<version>/yt-dlp`。
+- active 指针：`noBackupFilesDir/yt-dlp-runtime/active`，临时文件 fsync 后 rename。
+- 下载暂存：`getExternalFilesDir(DOWNLOADS)/Volumen/<taskId>`。
+- 日志：应用专属外部目录 `logs/<taskId>.log`，单文件上限 512 KB，URL 查询串脱敏。
+- 最终媒体：API 29+ 写入 `MediaStore.Downloads` 的 `Download/Volumen`；API 26–28
+  写入公共 Downloads 并触发媒体扫描。
+
+## 5. 网络与安全
+
+- 更新 API 固定为 `api.github.com/repos/yt-dlp/yt-dlp/releases/latest`。
+- 资产 URL 必须精确匹配官方仓库、tag 和文件名。
+- OkHttp 只允许 HTTPS 与 GitHub 官方/CDN 主机，并保留系统 TLS 校验。
+- APK 内置 yt-dlp 公钥，指纹硬编码；运行时绝不下载公钥。
+- 验签、摘要、版本、ZIP allowlist 和健康检查全部通过后才切换 active 指针。
+- 不允许降级；有排队或运行中任务时拒绝更新。
+
+## 6. 扩展点
+
+- `RuntimeProbe` 可替换为更强的设备矩阵健康检查。
+- `QualityMode` 与 `DownloadFormats` 可增加新质量策略，而不改变 Service 队列。
+- `EngineGateway` 的 Binder 协议可扩展字幕、播放列表或 cookies 导入，但必须继续
+  使用结构化参数，禁止 shell 拼接与任意 Python/命令执行。

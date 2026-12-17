@@ -1,0 +1,56 @@
+# 测试
+
+## 自动化
+
+```bash
+./gradlew testDebugUnitTest
+./gradlew lintDebug
+./gradlew assembleDebug
+```
+
+当前单元测试包括：
+
+- `RuntimeVersionTest`：日期版本数值比较、patch 版本、拒绝不稳定版本。
+- `DownloadProgressTest`：未知总长、越界百分比。
+- `DownloadMappingTest`：Room 字段与领域模型往返。
+- `GitHubReleaseParserTest`：官方 URL、stable 通道、可选 digest。
+- `ReleaseSignatureVerifierTest`：使用真实 yt-dlp 2026.12.12 manifest 与签名，
+  覆盖正确签名、篡改、GitHub digest 冲突和重复条目。
+- `RuntimeArchiveValidatorTest`：shebang+ZIP、路径穿越、原生文件、版本不匹配。
+- `DownloadEventParserTest`：结构化进度事件与非法输入。
+- `DownloadFormatsTest`：FFmpeg 可用/不可用时的格式策略。
+
+## Android 仪器测试
+
+`./gradlew :app:connectedDebugAndroidTest` 包含三项自包含测试：
+
+- `AppSmokeTest`：启动 Compose 界面并验证主导航。
+- `RuntimeSmokeTest`：安装内置运行时，验证 yt-dlp/EJS 版本、QuickJS 与 FFmpeg
+  可执行性。
+- `DownloadFlowTest`：在设备回环地址启动本地 HTTP 服务器，使用真实 yt-dlp
+  完成 MP4 解析、下载、FFmpeg 后处理和 MediaStore 导出，不依赖外网。
+
+## 手动矩阵
+
+至少覆盖：
+
+| 维度 | 用例 |
+| --- | --- |
+| 系统 | API 26、29、34、35、36；16 KB page-size 设备 |
+| ABI | arm64 真机、x86_64 模拟器 |
+| 下载 | 单个视频、仅音频、M4A、MP4 合并、MKV 合并 |
+| 队列 | 多个任务、暂停/继续、取消、失败重试、进程杀死后重开应用 |
+| 存储 | MediaStore 导出、重名文件、打开/分享、卸载后公共文件保留 |
+| 更新 | 正常更新、无网络、GitHub 403、签名失败、哈希不匹配、健康检查失败 |
+| 运行时 | QuickJS `-e`、FFmpeg `-version`、yt-dlp 版本与 EJS 版本匹配 |
+| 权限 | 拒绝通知权限、API 26–28 拒绝存储权限 |
+| 安全 | 不使用 `file://`、不允许执行下载的原生文件、日志 URL 查询串脱敏 |
+
+真实网站测试应作为手动或 nightly smoke，不放进 PR 的稳定断言，以避免站点变化
+导致随机失败。建议用本地 HTTP fixture 验证解析、下载、合并和取消。
+
+## CI
+
+`.github/workflows/android.yml` 在 PR 与 main 分支运行 JDK 17 + Python 3.13 +
+Android SDK 36 的 `lintDebug`、`testDebugUnitTest` 和 `assembleDebug`，并上传测试
+报告与 APK。原生二进制已提交，CI 不需要安装 NDK。

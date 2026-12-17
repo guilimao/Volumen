@@ -1,0 +1,208 @@
+package dev.volumen.ytdlp
+
+import android.content.Context
+import com.chaquo.python.PyException
+import com.chaquo.python.Python
+import com.chaquo.python.android.AndroidPlatform
+import dagger.hilt.android.qualifiers.ApplicationContext
+import dev.volumen.model.MediaFormat
+import dev.volumen.model.MediaInfo
+import dev.volumen.model.RuntimeVersion
+import java.io.File
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import javax.inject.Inject
+import javax.inject.Singleton
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+
+@Serializable
+data class EngineInspectOptions(
+    val url: String,
+    @SerialName("archive_path")
+    val archivePath: String,
+    @SerialName("quickjs_path")
+    val quickJsPath: String?,
+    @SerialName("ffmpeg_path")
+    val ffmpegPath: String?,
+)
+
+@Serializable
+data class EngineDownloadOptions(
+    @SerialName("task_id")
+    val taskId: String,
+    val url: String,
+    @SerialName("archive_path")
+    val archivePath: String,
+    @SerialName("output_directory")
+    val outputDirectory: String,
+    @SerialName("format_selector")
+    val formatSelector: String,
+    @SerialName("merge_output_format")
+    val mergeOutputFormat: String?,
+    @SerialName("extract_audio_m4a")
+    val extractAudioM4A: Boolean,
+    @SerialName("quickjs_path")
+    val quickJsPath: String?,
+    @SerialName("ffmpeg_path")
+    val ffmpegPath: String?,
+)
+
+data class EngineDownloadResult(
+    val filePath: String,
+    val runtimeVersion: RuntimeVersion,
+)
+
+@Singleton
+class YtDlpEngine @Inject constructor(
+    @ApplicationContext
+    context: Context,
+    private val json: Json,
+) {
+    private val appContext = context.applicationContext
+    private val mutex = Mutex()
+    private val module by lazy {
+        android.util.Log.d(TAG, "Starting Python")
+        if (!Python.isStarted()) Python.start(AndroidPlatform(appContext))
+        android.util.Log.d(TAG, "Python started")
+        Python.getInstance().getModule("volumen_bridge")
+    }
+
+    val events: SharedFlow<String> = YtDlpEventBridge.events
+
+    suspend fun inspect(url: String, installation: RuntimeInstallation): MediaInfo {
+        validateUrl(url)
+        val options = EngineInspectOptions(
+            url = url,
+            archivePath = installation.archive.absolutePath,
+            quickJsPath = nativePath("libqjs.so"),
+            ffmpegPath = nativePath("libffmpeg.so"),
+        )
+        val result = mutex.withLock {
+            callPython("inspect", json.encodeToString(EngineInspectOptions.serializer(), options))
+        }
+        return parseMediaInfo(result)
+    }
+
+    suspend fun download(options: EngineDownloadOptions, token: String): EngineDownloadResult {
+        validateUrl(options.url)
+        val result = mutex.withLock {
+            callPython("download", json.encodeToString(EngineDownloadOptions.serializer(), options), token)
+        }
+        val objectResult = json.parseToJsonElement(result).jsonObject
+        return EngineDownloadResult(
+            filePath = objectResult.getValue("file_path").jsonPrimitive.content,
+            runtimeVersion = RuntimeVersion(objectResult.getValue("runtime_version").jsonPrimitive.content),
+        )
+    }
+
+    suspend fun probe(archive: File, expectedVersion: RuntimeVersion): RuntimeProbeResult {
+        val options = JsonObject(mapOf(
+            "archive_path" to JsonPrimitive(archive.absolutePath),
+            "expected_version" to JsonPrimitive(expectedVersion.raw),
+            "quickjs_path" to JsonPrimitive(nativePath("libqjs.so")),
+            "ffmpeg_path" to JsonPrimitive(nativePath("libffmpeg.so")),
+        ))
+        val result = mutex.withLock { callPython("probe", options.toString()) }
+        val parsed = json.parseToJsonElement(result).jsonObject
+        return RuntimeProbeResult(
+            version = RuntimeVersion(parsed.getValue("version").jsonPrimitive.content),
+            ejsVersion = parsed["ejs_version"]?.jsonPrimitive?.content,
+            quickJsAvailable = parsed.getValue("quickjs_available").jsonPrimitive.content.toBoolean(),
+            ffmpegAvailable = parsed.getValue("ffmpeg_available").jsonPrimitive.content.toBoolean(),
+        )
+    }
+
+    fun quickJsPath(): String? = nativePath("libqjs.so")
+    fun ffmpegPath(): String? = nativePath("libffmpeg.so")
+
+    private fun nativePath(name: String): String? =
+        File(appContext.applicationInfo.nativeLibraryDir, name)
+            .takeIf { it.isFile && it.canExecute() }
+            ?.absolutePath
+
+    private fun callPython(function: String, vararg arguments: String): String = try {
+        android.util.Log.d(TAG, "callPython $function")
+        module.callAttr(function, *arguments).toString()
+            .also { android.util.Log.d(TAG, "callPython $function complete") }
+    } catch (error: PyException) {
+        if (error.message?.contains(CANCELLED_MARKER) == true) throw CancellationException("Download cancelled")
+        throw error
+    }
+
+    private fun parseMediaInfo(payload: String): MediaInfo {
+        val root = json.parseToJsonElement(payload).jsonObject
+        return MediaInfo(
+            id = root.getValue("id").jsonPrimitive.content,
+            title = root.getValue("title").jsonPrimitive.content,
+            webpageUrl = root.getValue("webpage_url").jsonPrimitive.content,
+            extractor = root.stringOrNull("extractor"),
+            uploader = root.stringOrNull("uploader"),
+            thumbnail = root.stringOrNull("thumbnail"),
+            durationSeconds = root["duration"]?.jsonPrimitive?.doubleOrNull,
+            isLive = root["is_live"]?.jsonPrimitive?.content?.toBooleanStrictOrNull() ?: false,
+            formats = (root.getValue("formats") as JsonArray).map {
+                json.decodeFromJsonElement(MediaFormat.serializer(), it)
+            },
+        )
+    }
+
+    private fun JsonObject.stringOrNull(key: String): String? =
+        this[key]?.takeUnless { it is kotlinx.serialization.json.JsonNull }?.jsonPrimitive?.content
+
+    private fun validateUrl(value: String) {
+        val uri = java.net.URI(value.trim())
+        require((uri.scheme == "https" || uri.scheme == "http") && !uri.host.isNullOrBlank()) {
+            "Only http and https media URLs are supported"
+        }
+    }
+
+    companion object {
+        private const val TAG = "VolumenYtDlpEngine"
+        private const val CANCELLED_MARKER = "__VOLUMEN_CANCELLED__"
+    }
+}
+
+object YtDlpEventBridge {
+    private val mutableEvents = MutableSharedFlow<String>(extraBufferCapacity = 512)
+    val events: SharedFlow<String> = mutableEvents
+
+    @JvmStatic
+    fun emit(payload: String) {
+        mutableEvents.tryEmit(payload)
+    }
+}
+
+object YtDlpCancellation {
+    private val tokens = mutableMapOf<String, AtomicBoolean>()
+
+    @Synchronized
+    fun create(): String = UUID.randomUUID().toString().also { tokens[it] = AtomicBoolean(false) }
+
+    @JvmStatic
+    @Synchronized
+    fun isCancelled(token: String): Boolean = tokens[token]?.get() == true
+
+    @Synchronized
+    fun cancel(token: String) {
+        tokens[token]?.set(true)
+    }
+
+    @Synchronized
+    fun release(token: String) {
+        tokens.remove(token)
+    }
+}

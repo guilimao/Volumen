@@ -1,0 +1,54 @@
+# yt-dlp 独立更新设计
+
+## 信任链
+
+1. APK 内置 yt-dlp 公钥，指纹固定为
+   `AC0CBBE6848D6A873464AF4E57CF65933B5A7581`。
+2. 从官方 GitHub Release 下载 `SHA2-256SUMS` 与 `SHA2-256SUMS.sig`。
+3. Bouncy Castle 验证 detached OpenPGP 签名，并拒绝弱哈希、未来时间和与 release
+   日期不匹配的签名。
+4. 从已签名 manifest 读取唯一的 `yt-dlp` SHA-256；如 GitHub API 也提供 digest，
+   两者必须一致。
+5. 下载官方 `yt-dlp` ZIP，限制大小并流式计算 SHA-256。
+6. 校验 ZIP 根目录只包含 `yt_dlp/`、`yt_dlp_ejs/` 和 `__main__.py`，拒绝路径穿越、
+   原生文件和异常展开大小。
+7. 在独立下载进程导入候选版本，核对版本、EJS 和 QuickJS 可执行性。
+8. 写入临时 active 指针并 fsync，原子 rename 后清理旧版本。
+
+## 为什么不直接执行官方 Linux arm64 文件
+
+官方没有 Android/Bionic 二进制。Linux arm64 glibc/musl 可执行文件不能直接在
+Android 运行。Android 10 起，targetSdk 29+ 应用也不能从可写 app home 执行
+下载的文件。Volumen 因此使用 APK 内置的 Chaquopy CPython，只把纯 Python ZIP
+作为数据读取。
+
+## 更新状态机
+
+```text
+Idle → Checking → Available → Downloading → Installing → Updated
+                 └→ UpToDate
+任何失败 → Failed（保留当前 active 版本）
+```
+
+候选版本只有在健康检查成功后才会激活。激活后如果 DataStore 写入失败，不会删除
+仍被 active 指针引用的新版本。版本比较按数字段进行，只接受
+`YYYY.MM.DD[.rev]`，拒绝 nightly、prerelease 和降级。
+
+## 回滚与密钥轮换
+
+当前 active 版本就是 last-known-good；失败候选会被删除，旧版本在成功激活前不会
+被清理。如果新版本在后续使用中失效，可重新安装 APK 内置版本或发布修复版。
+公钥轮换需要随 APK 更新，不能从网络动态获取，否则会破坏端到端信任根。
+
+## 自动更新
+
+WorkManager 每天运行一次唯一周期任务，遵守网络类型与低电量约束。自动更新与手动
+更新共用同一状态机。下载队列非空时更新会失败并提示用户等待。
+
+## 上游依据
+
+- yt-dlp release 文件与签名：https://github.com/yt-dlp/yt-dlp#release-files
+- yt-dlp EJS：https://github.com/yt-dlp/yt-dlp/wiki/EJS
+- Android 可写目录执行限制：
+  https://developer.android.com/about/versions/10/behavior-changes-10#execute-permission
+- Chaquopy：https://chaquo.com/chaquopy/doc/current/android.html

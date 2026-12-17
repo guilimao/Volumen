@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <provider
+            android:name=".EngineProvider"
+            android:authorities="${applicationId}.engine"
+            android:exported="false"
+            android:process=":downloader" />
+        <service
+            android:name=".DownloadService"
+            android:exported="false"
+            android:process=":downloader"
+            android:foregroundServiceType="dataSync" />
+    </application>
+</manifest>
