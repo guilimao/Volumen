@@ -148,6 +148,7 @@ fun SettingsScreen(viewModel: SettingsViewModel = hiltViewModel()) {
                         "Volumen 通过 yt-dlp 访问其支持的平台。请遵守目标网站条款与当地法律，仅下载你拥有权利或已获授权的内容。",
                         style = MaterialTheme.typography.bodyMedium,
                     )
+                    LinkRow("GitHub 仓库", "https://github.com/guilimao/Volumen", uriHandler::openUri)
                     LinkRow("yt-dlp（Unlicense）", "https://github.com/yt-dlp/yt-dlp", uriHandler::openUri)
                     LinkRow("Chaquopy（MIT）", "https://chaquo.com/chaquopy/license/", uriHandler::openUri)
                     LinkRow("QuickJS（MIT）", "https://bellard.org/quickjs/", uriHandler::openUri)
