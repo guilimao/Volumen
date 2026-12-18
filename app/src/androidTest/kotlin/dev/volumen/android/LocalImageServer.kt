@@ -25,6 +25,7 @@ class LocalImageServer(
     val imageUrl: String get() = "${baseUrl}/image.png"
     val gifUrl: String get() = "${baseUrl}/animation.gif"
     val galleryUrl: String get() = "${baseUrl}/gallery"
+    val emptyUrl: String get() = "${baseUrl}/empty"
 
     private val baseUrl: String get() = "http://127.0.0.1:${server.localPort}"
 
@@ -43,6 +44,7 @@ class LocalImageServer(
                 <img src="/a.png"><img src="/b.png">
                 </body></html>
             """.trimIndent().toByteArray() to "text/html"
+            "/empty" -> "<html><body><p>No downloadable media here.</p></body></html>".toByteArray() to "text/html"
             "/a.png", "/image.png" -> firstImage to "image/png"
             "/b.png" -> secondImage to "image/png"
             "/animation.gif" -> gifImage to "image/gif"

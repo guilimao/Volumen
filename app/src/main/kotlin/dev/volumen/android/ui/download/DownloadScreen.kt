@@ -1,6 +1,7 @@
 package dev.volumen.android.ui.download
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -11,6 +12,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -36,13 +38,12 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -59,18 +60,21 @@ import dev.volumen.android.ui.common.formatDate
 import dev.volumen.android.ui.common.formatEta
 import dev.volumen.model.DownloadStatus
 import dev.volumen.model.DownloadTask
-import dev.volumen.model.MediaFormat
+import dev.volumen.model.FormatCategory
+import dev.volumen.model.FormatChoice
+import dev.volumen.model.FormatGroup
 import dev.volumen.model.MediaInfo
 import dev.volumen.model.MediaKind
-import dev.volumen.model.QualityMode
 import dev.volumen.model.isImage
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun DownloadScreen(viewModel: DownloadViewModel) {
+fun DownloadScreen(viewModel: DownloadViewModel, onOpenTask: (String) -> Unit) {
     val url by viewModel.url.collectAsStateWithLifecycle()
     val media by viewModel.media.collectAsStateWithLifecycle()
-    val quality by viewModel.quality.collectAsStateWithLifecycle()
+    val formatGroups by viewModel.formatGroups.collectAsStateWithLifecycle()
+    val selectedFormat by viewModel.selectedFormat.collectAsStateWithLifecycle()
+    val selectedCategory by viewModel.selectedCategory.collectAsStateWithLifecycle()
     val inspecting by viewModel.inspecting.collectAsStateWithLifecycle()
     val enqueuing by viewModel.enqueuing.collectAsStateWithLifecycle()
     val error by viewModel.error.collectAsStateWithLifecycle()
@@ -102,7 +106,6 @@ fun DownloadScreen(viewModel: DownloadViewModel) {
                                 Icon(Icons.Default.ContentPaste, contentDescription = "粘贴")
                             }
                         },
-                        supportingText = { Text("支持 yt-dlp 所列平台；请仅下载你有权使用的内容。") },
                     )
                     Button(
                         onClick = { viewModel.inspect() },
@@ -136,9 +139,12 @@ fun DownloadScreen(viewModel: DownloadViewModel) {
             item {
                 MediaPreviewCard(
                     info = info,
-                    quality = quality,
+                    formatGroups = formatGroups,
+                    selectedFormat = selectedFormat,
+                    selectedCategory = selectedCategory,
                     enqueuing = enqueuing,
-                    onQuality = viewModel::selectQuality,
+                    onCategory = viewModel::selectCategory,
+                    onFormat = viewModel::selectFormat,
                     onDownload = viewModel::download,
                 )
             }
@@ -152,7 +158,7 @@ fun DownloadScreen(viewModel: DownloadViewModel) {
             ) {
                 Text("下载队列", style = MaterialTheme.typography.titleLarge)
                 if (tasks.any { it.status == DownloadStatus.COMPLETED || it.status == DownloadStatus.FAILED || it.status == DownloadStatus.CANCELLED }) {
-                    TextButton(onClick = viewModel::clearFinished) { Text("清理已结束") }
+                    TextButton(onClick = viewModel::clearFinished) { Text("清理") }
                 }
             }
         }
@@ -167,6 +173,7 @@ fun DownloadScreen(viewModel: DownloadViewModel) {
                     onResume = viewModel::resume,
                     onCancel = viewModel::cancel,
                     onRetry = viewModel::retry,
+                    onOpenTask = onOpenTask,
                 )
             }
         }
@@ -177,12 +184,14 @@ fun DownloadScreen(viewModel: DownloadViewModel) {
 @Composable
 private fun MediaPreviewCard(
     info: MediaInfo,
-    quality: QualityMode,
+    formatGroups: List<FormatGroup>,
+    selectedFormat: FormatChoice?,
+    selectedCategory: FormatCategory?,
     enqueuing: Boolean,
-    onQuality: (QualityMode) -> Unit,
+    onCategory: (FormatCategory) -> Unit,
+    onFormat: (FormatChoice) -> Unit,
     onDownload: () -> Unit,
 ) {
-    var showFormats by remember { mutableStateOf(false) }
     val imageMode = info.isImage
     val previewModel = if (imageMode) {
         info.directUrl ?: info.items.firstOrNull()?.url ?: info.thumbnail
@@ -234,37 +243,13 @@ private fun MediaPreviewCard(
                     )
                 }
             }
-            if (imageMode) {
-                Text(
-                    when (info.kind) {
-                        MediaKind.GALLERY -> "图集共 ${info.items.size} 项，将按原始顺序下载"
-                        MediaKind.GIF -> "GIF 动图 · 保留原始动画"
-                        else -> "原始图片 · ${info.extension?.uppercase() ?: "IMAGE"}"
-                    },
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-            } else {
-                Text("下载质量", style = MaterialTheme.typography.labelLarge)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    QualityMode.entries.forEach { mode ->
-                        FilterChip(
-                            selected = quality == mode,
-                            onClick = { onQuality(mode) },
-                            label = { Text(qualityLabel(mode)) },
-                        )
-                    }
-                }
-            }
-            if (!imageMode && info.formats.isNotEmpty()) {
-                TextButton(onClick = { showFormats = !showFormats }) {
-                    Text(if (showFormats) "收起可用格式" else "查看可用格式（${info.formats.size}）")
-                }
-            }
-            if (showFormats && !imageMode) {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    info.formats.take(12).forEach { format -> FormatRow(format) }
-                }
-            }
+            FormatSelectionSection(
+                groups = formatGroups,
+                selectedFormat = selectedFormat,
+                selectedCategory = selectedCategory,
+                onCategory = onCategory,
+                onFormat = onFormat,
+            )
             Button(onClick = onDownload, enabled = !enqueuing, modifier = Modifier.fillMaxWidth()) {
                 if (enqueuing) {
                     CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
@@ -273,8 +258,8 @@ private fun MediaPreviewCard(
                 }
                 Text(
                     when {
-                        info.kind == MediaKind.GALLERY -> "下载全部 ${info.items.size} 项"
-                        info.kind == MediaKind.GIF -> "下载 GIF"
+                        selectedFormat?.mediaKind == MediaKind.GALLERY -> "下载全部 ${info.items.size} 项"
+                        selectedFormat?.mediaKind == MediaKind.GIF -> "下载 GIF"
                         imageMode -> "下载原图"
                         else -> "加入下载队列"
                     },
@@ -285,24 +270,45 @@ private fun MediaPreviewCard(
 }
 
 @Composable
-private fun FormatRow(format: MediaFormat) {
-    val video = listOfNotNull(format.height?.let { "${it}p" }, format.videoCodec).joinToString(" · ")
-    val audio = format.audioCodec
-    val size = format.sizeBytes?.let(::formatBytes)
-    Surface(
-        shape = RoundedCornerShape(8.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant,
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Text(
-                listOfNotNull(video.ifBlank { null }, audio, format.extension.uppercase()).joinToString(" · "),
-                style = MaterialTheme.typography.bodySmall,
-            )
-            size?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+private fun FormatSelectionSection(
+    groups: List<FormatGroup>,
+    selectedFormat: FormatChoice?,
+    selectedCategory: FormatCategory?,
+    onCategory: (FormatCategory) -> Unit,
+    onFormat: (FormatChoice) -> Unit,
+) {
+    if (groups.isEmpty()) return
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("可用格式", style = MaterialTheme.typography.labelLarge)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            groups.forEach { group ->
+                FilterChip(
+                    selected = selectedCategory == group.category,
+                    onClick = { onCategory(group.category) },
+                    label = { Text("${group.category.label} (${group.choices.size})") },
+                )
+            }
+        }
+        groups.firstOrNull { it.category == selectedCategory }?.choices?.forEach { choice ->
+            val selected = selectedFormat?.id == choice.id
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = if (selected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                border = if (selected) BorderStroke(1.dp, MaterialTheme.colorScheme.secondary) else null,
+                modifier = Modifier.fillMaxWidth().clickable { onFormat(choice) },
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    RadioButton(selected = selected, onClick = null)
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(choice.title, style = MaterialTheme.typography.bodyMedium)
+                        Text(choice.subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
         }
     }
 }
@@ -314,8 +320,13 @@ private fun DownloadTaskCard(
     onResume: (String) -> Unit,
     onCancel: (String) -> Unit,
     onRetry: (String) -> Unit,
+    onOpenTask: (String) -> Unit,
 ) {
-    Card(modifier = Modifier.fillMaxWidth()) {
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(enabled = task.status == DownloadStatus.COMPLETED) { onOpenTask(task.id) },
+    ) {
         Column(
             modifier = Modifier.padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -420,13 +431,6 @@ private fun EmptyQueue() {
             Text("读取媒体信息后，选择质量并加入队列。", style = MaterialTheme.typography.bodySmall)
         }
     }
-}
-
-private fun qualityLabel(mode: QualityMode): String = when (mode) {
-    QualityMode.COMPATIBLE -> "兼容 MP4"
-    QualityMode.BEST -> "最佳画质"
-    QualityMode.AUDIO_ORIGINAL -> "原始音频"
-    QualityMode.AUDIO_M4A -> "音频 M4A"
 }
 
 private fun mediaKindLabel(info: MediaInfo): String = when (info.kind) {

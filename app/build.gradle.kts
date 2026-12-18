@@ -74,6 +74,7 @@ dependencies {
     implementation(project(":core:ytdlp"))
     implementation(project(":core:downloader"))
     implementation(project(":core:native"))
+    implementation(project(":core:converter"))
 
     implementation(platform(libs.androidx.compose.bom))
     androidTestImplementation(platform(libs.androidx.compose.bom))

@@ -29,9 +29,11 @@
   可执行性。
 - `DownloadFlowTest`：在设备回环地址启动本地 HTTP 服务器，使用真实 yt-dlp
   完成 MP4 解析、下载、FFmpeg 后处理和 MediaStore 导出，不依赖外网。
-- `ImageFlowTest`：验证直接 PNG 的识别、下载、MediaStore MIME 与导出。
+- `ImageFlowTest`：验证直接 PNG/GIF 的识别、下载、MediaStore MIME 与导出。
 - `ImageFlowTest` 的图集用例：验证 yt-dlp 失败后回退 gallery-dl、两项图片下载与
   多输出记录。
+- `ConversionFlowTest`：使用真实内置 FFmpeg 将已下载 PNG 压缩为 JPEG、制作 GIF，
+  并验证 MediaStore MIME 与新媒体库记录。
 
 ## 手动矩阵
 
@@ -42,6 +44,10 @@
 | 系统 | API 26、29、34、35、36；16 KB page-size 设备 |
 | ABI | arm64 真机、x86_64 模拟器 |
 | 下载 | 单个视频、仅音频、M4A、MP4 合并、MKV 合并 |
+| 格式 | 视频/音频/图像分类、不可用格式过滤、无媒体链接错误 |
+| 存储 | 自定义保存目录、Video/Audio/Images 分类、重名文件 |
+| 工具 | 图片压缩/转码/GIF、视频压缩/转码/GIF、音频压缩/调整 |
+| 更新 | yt-dlp GPG 更新、gallery-dl PyPI 更新、版本切换与回滚 |
 | 队列 | 多个任务、暂停/继续、取消、失败重试、进程杀死后重开应用 |
 | 存储 | MediaStore 导出、重名文件、打开/分享、卸载后公共文件保留 |
 | 更新 | 正常更新、无网络、GitHub 403、签名失败、哈希不匹配、健康检查失败 |

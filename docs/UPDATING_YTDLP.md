@@ -52,3 +52,17 @@ WorkManager 每天运行一次唯一周期任务，遵守网络类型与低电�
 - Android 可写目录执行限制：
   https://developer.android.com/about/versions/10/behavior-changes-10#execute-permission
 - Chaquopy：https://chaquo.com/chaquopy/doc/current/android.html
+
+## gallery-dl 独立更新
+
+gallery-dl 的 GitHub Release 不提供可下载工件，官方稳定版分发源是 PyPI。
+Volumen 固定读取 `pypi.org/pypi/gallery-dl/json`，只接受
+`files.pythonhosted.org` 上的 `gallery_dl-X.Y.Z-py3-none-any.whl`，并校验：
+
+- PyPI 元数据中的 SHA-256、稳定三段式版本与非 yanked 状态；
+- wheel 内的 `version.py`、METADATA、WHEEL 与 GPL-2.0 LICENSE；
+- 纯 Python 标签、路径穿越、原生文件与异常展开大小。
+
+该模型没有工件级 GPG 签名，也没有 PyPI provenance；SHA-256 用于检测损坏并绑定
+PyPI 元数据，不能防御 PyPI、发布者账号或设备 TLS 信任链被攻破。设置页会明确
+展示这一点。安装目录与 active 指针独立于 yt-dlp，旧版本保留供切换或回滚。

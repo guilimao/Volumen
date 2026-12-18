@@ -1,19 +1,21 @@
 package dev.volumen.android.update
 
-import android.content.Context
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.content.Context
+import android.content.pm.ServiceInfo
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
-import android.content.pm.ServiceInfo
 import dagger.hilt.EntryPoint
 import dagger.hilt.InstallIn
 import dagger.hilt.components.SingletonComponent
 import dev.volumen.data.settings.SettingsRepository
+import dev.volumen.model.GalleryDlUpdateState
 import dev.volumen.model.RuntimeUpdateState
+import dev.volumen.ytdlp.GalleryDlRuntimeManager
 import dev.volumen.ytdlp.RuntimeProbe
 import dev.volumen.ytdlp.YtDlpRuntimeManager
 import kotlinx.coroutines.flow.first
@@ -23,22 +25,24 @@ class RuntimeUpdateWorker(
     params: WorkerParameters,
     private val settings: SettingsRepository,
     private val runtimeManager: YtDlpRuntimeManager,
+    private val galleryDlRuntimeManager: GalleryDlRuntimeManager,
 ) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result {
         if (!settings.settings.first().automaticRuntimeUpdates) return Result.success()
-        return when (val state = runtimeManager.checkForUpdate()) {
-            is RuntimeUpdateState.Available -> {
-                setForeground(createForegroundInfo())
-                when (runtimeManager.update(state.release)) {
-                    is RuntimeUpdateState.Updated, is RuntimeUpdateState.UpToDate -> Result.success()
-                    else -> Result.success()
-                }
-            }
-            else -> Result.success()
+        val ytDlpState = runtimeManager.checkForUpdate()
+        if (ytDlpState is RuntimeUpdateState.Available) {
+            setForeground(createForegroundInfo("正在更新 yt-dlp"))
+            runtimeManager.update(ytDlpState.release)
         }
+        val galleryState = galleryDlRuntimeManager.checkForUpdate()
+        if (galleryState is GalleryDlUpdateState.Available) {
+            setForeground(createForegroundInfo("正在更新 gallery-dl"))
+            galleryDlRuntimeManager.update(galleryState.release)
+        }
+        return Result.success()
     }
 
-    private fun createForegroundInfo(): ForegroundInfo {
+    private fun createForegroundInfo(title: String): ForegroundInfo {
         val manager = applicationContext.getSystemService(NotificationManager::class.java)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             manager.createNotificationChannel(
@@ -47,7 +51,7 @@ class RuntimeUpdateWorker(
         }
         val notification = NotificationCompat.Builder(applicationContext, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_download)
-            .setContentTitle("正在更新 yt-dlp")
+            .setContentTitle(title)
             .setContentText("验证并安装官方运行时")
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -71,4 +75,5 @@ interface RuntimeUpdateEntryPoint {
     fun settingsRepository(): SettingsRepository
     fun runtimeManager(): YtDlpRuntimeManager
     fun runtimeProbe(): RuntimeProbe
+    fun galleryDlRuntimeManager(): GalleryDlRuntimeManager
 }

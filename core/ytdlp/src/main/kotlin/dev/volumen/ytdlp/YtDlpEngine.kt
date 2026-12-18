@@ -9,11 +9,16 @@ import dev.volumen.model.MediaFormat
 import dev.volumen.model.MediaInfo
 import dev.volumen.model.MediaItem
 import dev.volumen.model.MediaKind
+import dev.volumen.model.MediaErrorCode
+import dev.volumen.model.MediaErrorMapper
+import dev.volumen.model.MediaException
+import dev.volumen.model.GalleryDlVersion
 import dev.volumen.model.RuntimeVersion
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
+import javax.inject.Provider
 import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -24,6 +29,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.decodeFromJsonElement
@@ -41,6 +47,8 @@ data class EngineInspectOptions(
     val quickJsPath: String?,
     @SerialName("ffmpeg_path")
     val ffmpegPath: String?,
+    @SerialName("gallery_dl_path")
+    val galleryDlPath: String? = null,
 )
 
 @Serializable
@@ -69,6 +77,8 @@ data class EngineDownloadOptions(
     val directUrl: String? = null,
     @SerialName("direct_extension")
     val directExtension: String? = null,
+    @SerialName("gallery_dl_path")
+    val galleryDlPath: String? = null,
 )
 
 data class EngineDownloadResult(
@@ -81,6 +91,7 @@ class YtDlpEngine @Inject constructor(
     @ApplicationContext
     context: Context,
     private val json: Json,
+    private val galleryDlRuntimes: Provider<GalleryDlRuntimeManager>,
 ) {
     private val appContext = context.applicationContext
     private val mutex = Mutex()
@@ -95,13 +106,14 @@ class YtDlpEngine @Inject constructor(
 
     suspend fun inspect(url: String, installation: RuntimeInstallation): MediaInfo {
         validateUrl(url)
-        val options = EngineInspectOptions(
-            url = url,
-            archivePath = installation.archive.absolutePath,
-            quickJsPath = nativePath("libqjs.so"),
-            ffmpegPath = nativePath("libffmpeg.so"),
-        )
         val result = mutex.withLock {
+            val options = EngineInspectOptions(
+                url = url,
+                archivePath = installation.archive.absolutePath,
+                quickJsPath = nativePath("libqjs.so"),
+                ffmpegPath = nativePath("libffmpeg.so"),
+                galleryDlPath = galleryDlRuntimes.get().activeInstallation()?.directory?.absolutePath,
+            )
             callPython("inspect_media", json.encodeToString(EngineInspectOptions.serializer(), options))
         }
         return parseMediaInfo(result)
@@ -110,7 +122,14 @@ class YtDlpEngine @Inject constructor(
     suspend fun download(options: EngineDownloadOptions, token: String): EngineDownloadResult {
         validateUrl(options.url)
         val result = mutex.withLock {
-            callPython("download_media", json.encodeToString(EngineDownloadOptions.serializer(), options), token)
+            val effectiveOptions = options.copy(
+                galleryDlPath = galleryDlRuntimes.get().activeInstallation()?.directory?.absolutePath,
+            )
+            callPython(
+                "download_media",
+                json.encodeToString(EngineDownloadOptions.serializer(), effectiveOptions),
+                token,
+            )
         }
         val objectResult = json.parseToJsonElement(result).jsonObject
         val files = (objectResult["files"] as? JsonArray)?.map { it.jsonPrimitive.content }
@@ -127,6 +146,8 @@ class YtDlpEngine @Inject constructor(
             "expected_version" to JsonPrimitive(expectedVersion.raw),
             "quickjs_path" to JsonPrimitive(nativePath("libqjs.so")),
             "ffmpeg_path" to JsonPrimitive(nativePath("libffmpeg.so")),
+            "gallery_dl_path" to (galleryDlRuntimes.get().activeInstallation()?.directory?.absolutePath
+                ?.let(::JsonPrimitive) ?: JsonNull),
         ))
         val result = mutex.withLock { callPython("probe", options.toString()) }
         val parsed = json.parseToJsonElement(result).jsonObject
@@ -138,6 +159,18 @@ class YtDlpEngine @Inject constructor(
             galleryDlAvailable = parsed["gallery_dl_available"]?.jsonPrimitive?.content?.toBooleanStrictOrNull() ?: false,
             galleryDlVersion = parsed.stringOrNull("gallery_dl_version"),
         )
+    }
+
+    suspend fun probeGalleryDl(directory: File, expectedVersion: GalleryDlVersion): GalleryDlProbeResult {
+        val options = JsonObject(mapOf(
+            "gallery_dl_path" to JsonPrimitive(directory.absolutePath),
+            "expected_version" to JsonPrimitive(expectedVersion.raw),
+        ))
+        val result = mutex.withLock { callPython("probe_gallery_dl", options.toString()) }
+        val parsed = json.parseToJsonElement(result).jsonObject
+        val version = GalleryDlVersion(parsed.getValue("version").jsonPrimitive.content)
+        check(version == expectedVersion) { "gallery-dl probe returned an unexpected version" }
+        return GalleryDlProbeResult(version, parsed.getValue("module_path").jsonPrimitive.content)
     }
 
     fun quickJsPath(): String? = nativePath("libqjs.so")
@@ -154,7 +187,7 @@ class YtDlpEngine @Inject constructor(
             .also { android.util.Log.d(TAG, "callPython $function complete") }
     } catch (error: PyException) {
         if (error.message?.contains(CANCELLED_MARKER) == true) throw CancellationException("Download cancelled")
-        throw error
+        throw parseMediaException(error)
     }
 
     private fun parseMediaInfo(payload: String): MediaInfo {
@@ -201,6 +234,27 @@ class YtDlpEngine @Inject constructor(
         require((uri.scheme == "https" || uri.scheme == "http") && !uri.host.isNullOrBlank()) {
             "Only http and https media URLs are supported"
         }
+    }
+
+    private fun parseMediaException(error: PyException): MediaException {
+        val message = error.message.orEmpty()
+        val marker = "VOLUMEN_MEDIA_ERROR:"
+        val payload = message.substringAfter(marker, missingDelimiterValue = "")
+        if (payload.isNotBlank()) {
+            return runCatching {
+                val objectValue = json.parseToJsonElement(payload).jsonObject
+                val code = objectValue["code"]?.jsonPrimitive?.content
+                    ?.let { value -> runCatching { MediaErrorCode.valueOf(value) }.getOrNull() }
+                    ?: MediaErrorCode.EXTRACTION_FAILED
+                MediaException(
+                    code = code,
+                    message = objectValue["message"]?.jsonPrimitive?.content
+                        ?: MediaErrorMapper.userMessage(code),
+                    details = objectValue["details"]?.jsonPrimitive?.content,
+                )
+            }.getOrElse { MediaErrorMapper.fromThrowable(error) }
+        }
+        return MediaErrorMapper.fromThrowable(error)
     }
 
     companion object {

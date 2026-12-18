@@ -30,3 +30,7 @@ not included in Volumen.
 
 Before publishing a release, review the licenses of all resolved Gradle/Python
 dependencies and retain their notices in the distributed application.
+
+Independent gallery-dl runtime updates use the official PyPI HTTPS wheel and its
+SHA-256 digest. gallery-dl does not provide an artifact-level GPG signature or
+PyPI provenance; this weaker trust model is disclosed in the app settings.

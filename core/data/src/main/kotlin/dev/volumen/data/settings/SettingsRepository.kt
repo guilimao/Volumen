@@ -28,6 +28,9 @@ class SettingsRepository @Inject constructor(
             automaticRuntimeUpdates = preferences[AUTO_UPDATE] ?: true,
             runtimeUpdatesOnUnmeteredOnly = preferences[UNMETERED_ONLY] ?: true,
             dynamicColor = preferences[DYNAMIC_COLOR] ?: true,
+            saveFolder = preferences[SAVE_FOLDER]?.let { storedFolder ->
+                runCatching { SaveFolder.normalize(storedFolder) }.getOrDefault(SaveFolder.DEFAULT_VALUE)
+            } ?: SaveFolder.DEFAULT_VALUE,
             activeRuntimeVersion = preferences[ACTIVE_RUNTIME],
         )
     }
@@ -48,6 +51,11 @@ class SettingsRepository @Inject constructor(
         dataStore.edit { it[DYNAMIC_COLOR] = enabled }
     }
 
+    suspend fun setSaveFolder(folder: String) {
+        val normalizedFolder = SaveFolder.normalize(folder)
+        dataStore.edit { it[SAVE_FOLDER] = normalizedFolder }
+    }
+
     suspend fun setActiveRuntimeVersion(version: String?) {
         dataStore.edit { preferences ->
             if (version == null) preferences.remove(ACTIVE_RUNTIME) else preferences[ACTIVE_RUNTIME] = version
@@ -59,6 +67,7 @@ class SettingsRepository @Inject constructor(
         val AUTO_UPDATE = booleanPreferencesKey("automatic_runtime_updates")
         val UNMETERED_ONLY = booleanPreferencesKey("runtime_updates_unmetered_only")
         val DYNAMIC_COLOR = booleanPreferencesKey("dynamic_color")
+        val SAVE_FOLDER = stringPreferencesKey("save_folder")
         val ACTIVE_RUNTIME = stringPreferencesKey("active_runtime_version")
     }
 }

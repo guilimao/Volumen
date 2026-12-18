@@ -11,14 +11,16 @@ yt-dlp 应用内独立更新。
 
 - 粘贴链接或从系统分享菜单导入 URL，读取标题、封面、时长与可用格式。
 - 支持直接图片/GIF 链接，以及通过 gallery-dl 解析图片平台和图集。
-- 兼容 MP4、最佳画质 MKV、原始音频、M4A 音频四种质量策略。
+- 可用格式按视频、音频、图像分类，并过滤不可用选项。
 - 单任务前台服务队列，支持暂停、继续、取消、重试与完成后导出。
 - Room 持久化任务；重新打开应用可恢复未完成队列。
 - yt-dlp 稳定版检查、官方 GPG 签名验证、SHA-256 校验、原子安装与健康检查。
+- gallery-dl 独立更新、版本切换与回滚。
 - 内置 QuickJS，为 YouTube EJS 提供离线 JavaScript 运行时。
-- 内置精简 FFmpeg，用于本地合并、重封装和 M4A 提取。
-- 图片导出到 `Pictures/Volumen`，视频和音频导出到 `Download/Volumen`。
+- 内置精简 FFmpeg，用于本地合并、重封装、M4A 提取和附带媒体工具。
 - 支持 arm64-v8a 与 x86_64，最低 Android 8.0（API 26）。
+- 可配置保存目录，默认按 `Video`、`Audio`、`Images` 分类到 `Download/Volumen`。
+- 媒体库附带轻量压缩、转码、GIF 制作与音频调整，结果作为新媒体记录保存。
 
 ## 架构
 
@@ -29,11 +31,12 @@ yt-dlp 应用内独立更新。
   ├─ :core:network       GitHub Releases、HTTPS 下载、OpenPGP 验签
   ├─ :core:ytdlp         运行时安装/更新、Chaquopy Python 桥接
   ├─ :core:downloader    :downloader 进程、IPC、前台下载队列
+  ├─ :core:converter     轻量 FFmpeg 压缩/转码/GIF/音频调整
   └─ :core:native        APK 内置 QuickJS / FFmpeg 可执行文件
 ```
 
 UI 进程从不导入 yt-dlp。媒体解析与下载通过 Binder 交给独立的
-`:downloader` 进程；更新器只操作纯 Python ZIP，不下载或执行原生代码。详细设计见
+`:downloader` 进程；更新器只操作纯 Python ZIP/wheel，不下载或执行原生代码。详细设计见
 [架构文档](docs/ARCHITECTURE.md) 和 [更新安全文档](docs/UPDATING_YTDLP.md)。
 
 ## 构建
@@ -63,16 +66,18 @@ bash tools/build-native-runtimes.sh
 1. 安装 APK 并授予通知权限；Android 8–9 还需存储权限以导出公共 Downloads。
 2. 在“下载”页粘贴媒体 URL，点击“读取媒体信息”。
 3. 选择质量并加入队列。下载暂存在应用专属目录，完成后复制到
-   `Download/Volumen`。
+    `Download/Volumen/<媒体类型>`；可在设置中修改根目录。
 4. 在“媒体库”页打开或分享已完成的媒体。
-5. 在“设置”页检查 yt-dlp 更新，或启用每日自动更新。
+5. 在“设置”页检查 yt-dlp / gallery-dl 更新、修改保存目录，或启用每日自动更新。
 
 ## 独立更新边界
 
-**可以独立更新：** 官方 `yt-dlp` ZIP 中的纯 Python `yt_dlp` 与 `yt_dlp_ejs`。
+**可以独立更新：** 官方 `yt-dlp` ZIP 中的纯 Python `yt_dlp` 与 `yt_dlp_ejs`，
+以及官方 PyPI 上的 gallery-dl 纯 Python wheel。
 
 **随 APK 更新：** CPython、Chaquopy、QuickJS、FFmpeg 和原生 Python wheels。
-gallery-dl 当前随 APK 固定为 1.32.22，不单独在线更新。
+gallery-dl 也可独立更新：使用官方 PyPI HTTPS wheel 与 SHA-256 校验，支持版本切换；
+它没有工件级 GPG 签名，设置页会明确显示这一信任模型。
 Android 10 起禁止 targetSdk 29+ 应用从可写目录执行文件，因此“下载 exe/so 再
 chmod”不是可接受的更新方案。
 
@@ -85,6 +90,8 @@ chmod”不是可接受的更新方案。
 - FFmpeg 为精简构建，不包含 MP3 编码器、网络协议或 GPL/nonfree 组件；M4A 使用
   内置 AAC 编码器。
 - 站点兼容性由 yt-dlp 决定；站点变更、登录、地区或反自动化策略可能导致失败。
+- 附带转换使用内置 FFmpeg 原生编码器：图像为 JPEG/PNG/GIF，视频为 MP4
+  （MPEG-4 Part 2），音频为 M4A/AAC；不包含 H.264、WebM、MP3 编码以保持轻量。
 
 ## 测试与许可
 

@@ -9,6 +9,7 @@
 - `:core:network` 只负责官方 release 元数据、HTTPS 下载和 Bouncy Castle 验签。
 - `:core:ytdlp` 管理版本目录、原子 active 指针、Chaquopy Python 桥接和更新状态机。
 - `:core:downloader` 实现 Binder IPC、前台 Service、队列、取消与进度节流。
+- `:core:converter` 实现轻量 FFmpeg 转换、取消、进度与错误映射。
 - `:core:native` 只打包 APK 内置的 QuickJS/FFmpeg 可执行文件。
 
 ## 2. 进程模型
@@ -22,7 +23,7 @@ Main process
 :downloader process
   EngineProvider  → inspect / runtime probe
   DownloadService → foreground queue / progress / cancellation
-  Chaquopy CPython → yt-dlp Python API
+  Chaquopy CPython → yt-dlp / gallery-dl Python API
   QuickJS / FFmpeg → nativeLibraryDir executables
 ```
 
@@ -39,8 +40,13 @@ Main process
 回退。图片和图集下载使用 gallery-dl 的 `DownloadJob` 与自定义输出 sink，获得逐文件
 进度和完成路径；文件头检测会规范化 GIF/JPEG/PNG/WebP 扩展名与 MIME。
 
-图片发布到 `MediaStore.Images` 的 `Pictures/Volumen`，其他媒体继续发布到
-`Downloads/Volumen`。一个图集任务在 Room 中保存多个 `DownloadOutput`。
+所有媒体统一发布到 `MediaStore.Downloads` 的 `Download/<saveFolder>/<类别>`，
+默认 `saveFolder=Volumen`，类别为 `Video`、`Audio`、`Images`。一个图集任务在
+Room 中保存多个 `DownloadOutput`。
+
+解析与下载错误在 Python 桥中分类为 `NO_MEDIA`、`LOGIN_REQUIRED`、
+`ACCESS_DENIED`、`RATE_LIMITED`、`NETWORK` 等结构化错误，Binder 传递错误码与
+用户可读文本，UI 不再直接显示 runtime traceback。
 
 ## 3. 下载状态机
 
@@ -65,10 +71,19 @@ QUEUED → RUNNING → COMPLETED
 
 - 运行时：`noBackupFilesDir/yt-dlp-runtime/<version>/yt-dlp`。
 - active 指针：`noBackupFilesDir/yt-dlp-runtime/active`，临时文件 fsync 后 rename。
+- gallery-dl 运行时：`noBackupFilesDir/gallery-dl-runtime/<version>`，独立 active
+  指针；无独立安装时回退 APK 内置版本。更新源为 PyPI 官方纯 Python wheel。
 - 下载暂存：`getExternalFilesDir(DOWNLOADS)/Volumen/<taskId>`。
 - 日志：应用专属外部目录 `logs/<taskId>.log`，单文件上限 512 KB，URL 查询串脱敏。
-- 最终媒体：图片写入 `MediaStore.Images` 的 `Pictures/Volumen`，其他媒体写入
-  `MediaStore.Downloads` 的 `Download/Volumen`；API 26–28 写入对应公共目录并触发媒体扫描。
+- 最终媒体：API 29+ 写入 `MediaStore.Downloads`；API 26–28 写入公共 Downloads
+  并触发媒体扫描。
+
+## 媒体工具
+
+`:core:converter` 直接调用 `nativeLibraryDir/libffmpeg.so`，使用参数数组而非
+shell，支持取消、超时、结构化进度和原子输出。工具只生成新文件并发布为新的
+媒体库记录，不修改原文件；图像为 JPEG/PNG/GIF，视频为 MPEG-4 Part 2 MP4，
+音频为 AAC M4A。
 
 ## 5. 网络与安全
 
@@ -78,6 +93,8 @@ QUEUED → RUNNING → COMPLETED
 - APK 内置 yt-dlp 公钥，指纹硬编码；运行时绝不下载公钥。
 - 验签、摘要、版本、ZIP allowlist 和健康检查全部通过后才切换 active 指针。
 - 不允许降级；有排队或运行中任务时拒绝更新。
+- gallery-dl 使用 PyPI HTTPS + SHA-256，无工件级 GPG 签名或 provenance；安装前
+  校验版本、METADATA、纯 Python wheel 与 GPL LICENSE，失败时回滚 active 指针。
 
 ## 6. 扩展点
 

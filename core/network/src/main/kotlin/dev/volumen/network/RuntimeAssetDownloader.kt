@@ -21,11 +21,12 @@ class RuntimeAssetDownloader @Inject constructor(
         destination: File,
         expectedBytes: Long? = null,
         maxBytes: Long = MAX_RUNTIME_BYTES,
+        userAgent: String = GitHubReleaseSource.USER_AGENT,
     ): Flow<Long> = flow {
         val request = Request.Builder()
             .url(url)
             .header("Accept", "application/octet-stream")
-            .header("User-Agent", GitHubReleaseSource.USER_AGENT)
+            .header("User-Agent", userAgent)
             .get()
             .build()
         client.newCall(request).execute().use { response ->

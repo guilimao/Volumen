@@ -23,6 +23,7 @@ class VolumenWorkerFactory : WorkerFactory() {
             workerParameters,
             entryPoint.settingsRepository(),
             entryPoint.runtimeManager(),
+            entryPoint.galleryDlRuntimeManager(),
         )
     }
 }

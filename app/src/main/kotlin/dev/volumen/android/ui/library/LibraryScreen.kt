@@ -1,13 +1,16 @@
 package dev.volumen.android.ui.library
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -17,12 +20,15 @@ import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.outlined.VideoLibrary
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -42,23 +48,59 @@ import dev.volumen.android.ui.common.formatDate
 import dev.volumen.android.ui.common.openDownload
 import dev.volumen.android.ui.common.shareDownload
 import dev.volumen.model.DownloadTask
+import dev.volumen.model.DownloadOutput
+import dev.volumen.model.MediaKind
+import kotlinx.coroutines.delay
 
 @Composable
-fun LibraryScreen(viewModel: LibraryViewModel = hiltViewModel()) {
+fun LibraryScreen(viewModel: LibraryViewModel = hiltViewModel(), initialTaskId: String? = null) {
     val completed by viewModel.completed.collectAsStateWithLifecycle()
+    val conversionState by viewModel.conversionState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     var deleteTarget by remember { mutableStateOf<DownloadTask?>(null) }
+    var selectedTask by remember { mutableStateOf<DownloadTask?>(null) }
+    var selectedOutput by remember { mutableStateOf<DownloadOutput?>(null) }
+    var selectedAction by remember { mutableStateOf<ConversionAction?>(null) }
+    val listState = rememberLazyListState()
+    var highlightedTask by remember { mutableStateOf(initialTaskId) }
+
+    LaunchedEffect(initialTaskId, completed) {
+        val index = completed.indexOfFirst { it.id == initialTaskId }
+        if (index >= 0) {
+            listState.animateScrollToItem(index + 1)
+            highlightedTask = initialTaskId
+            delay(3_000)
+            highlightedTask = null
+        }
+    }
+
+    LaunchedEffect(conversionState.completedTaskId, completed) {
+        val id = conversionState.completedTaskId ?: return@LaunchedEffect
+        val index = completed.indexOfFirst { it.id == id }
+        if (index >= 0) {
+            listState.animateScrollToItem(index + 1)
+            highlightedTask = id
+        }
+    }
 
     LazyColumn(
+        state = listState,
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item {
             Text(
-                "图片导出到 Pictures/Volumen，视频和音频导出到 Download/Volumen。",
+                "媒体按类型保存到系统 Downloads 的分类文件夹。",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+        }
+        conversionState.error?.let { message ->
+            item {
+                Card(colors = androidx.compose.material3.CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
+                    Text(message, modifier = Modifier.padding(14.dp), color = MaterialTheme.colorScheme.onErrorContainer)
+                }
+            }
         }
         if (completed.isEmpty()) {
             item {
@@ -76,7 +118,13 @@ fun LibraryScreen(viewModel: LibraryViewModel = hiltViewModel()) {
             }
         } else {
             items(completed, key = { it.id }) { task ->
-                Card(modifier = Modifier.fillMaxWidth()) {
+                Card(
+                    modifier = Modifier.fillMaxWidth().clickable {
+                        selectedTask = task
+                        selectedOutput = task.outputs.firstOrNull()
+                    },
+                    border = if (highlightedTask == task.id) BorderStroke(2.dp, MaterialTheme.colorScheme.primary) else null,
+                ) {
                     Row(
                         modifier = Modifier.padding(12.dp),
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -118,7 +166,10 @@ fun LibraryScreen(viewModel: LibraryViewModel = hiltViewModel()) {
                                             style = MaterialTheme.typography.bodySmall,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f),
+                                            modifier = Modifier.weight(1f).clickable {
+                                                selectedTask = task
+                                                selectedOutput = output
+                                            },
                                         )
                                         IconButton(onClick = {
                                             openDownload(context, task.copy(outputName = output.name, outputUri = output.uri))
@@ -141,6 +192,57 @@ fun LibraryScreen(viewModel: LibraryViewModel = hiltViewModel()) {
                 }
             }
         }
+    }
+
+    selectedTask?.let { task ->
+        selectedOutput?.let { output ->
+            MediaDetailsSheet(
+                task = task,
+                output = output,
+                onDismiss = {
+                    selectedTask = null
+                    selectedOutput = null
+                },
+                onConvert = { selectedAction = it },
+            )
+        }
+    }
+
+    selectedAction?.let { action ->
+        val task = selectedTask
+        val output = selectedOutput
+        if (task != null && output != null) {
+            val kind = if (task.request.mediaKind == MediaKind.GALLERY) MediaKind.IMAGE else task.request.mediaKind
+            ConversionConfigDialog(
+                action = action,
+                kind = kind,
+                onDismiss = { selectedAction = null },
+                onStart = { config ->
+                    viewModel.convert(task, output, action, config)
+                    selectedAction = null
+                    selectedTask = null
+                    selectedOutput = null
+                },
+            )
+        }
+    }
+
+    if (conversionState.running) {
+        AlertDialog(
+            onDismissRequest = {},
+            title = { Text("正在处理媒体") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(conversionState.status ?: "正在转换…")
+                    conversionState.progress?.let { progress ->
+                        LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
+                    } ?: LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = viewModel::cancelConversion) { Text("取消") }
+            },
+        )
     }
 
     deleteTarget?.let { task ->

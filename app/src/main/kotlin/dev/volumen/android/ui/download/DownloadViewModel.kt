@@ -5,16 +5,20 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import dev.volumen.data.downloads.DownloadRepository
 import dev.volumen.data.settings.SettingsRepository
-import dev.volumen.downloader.DownloadFormats
 import dev.volumen.downloader.DownloadService
 import dev.volumen.downloader.EngineGateway
 import dev.volumen.model.DownloadRequest
 import dev.volumen.model.DownloadStatus
 import dev.volumen.model.DownloadTask
+import dev.volumen.model.FormatCatalog
+import dev.volumen.model.FormatCategory
+import dev.volumen.model.FormatChoice
+import dev.volumen.model.FormatGroup
 import dev.volumen.model.MediaInfo
-import dev.volumen.model.MediaKind
+import dev.volumen.model.MediaErrorMapper
+import dev.volumen.model.MediaErrorCode
+import dev.volumen.model.MediaException
 import dev.volumen.model.QualityMode
-import dev.volumen.model.isImage
 import java.net.URI
 import javax.inject.Inject
 import kotlinx.coroutines.CancellationException
@@ -47,6 +51,12 @@ class DownloadViewModel @Inject constructor(
     val enqueuing: StateFlow<Boolean> = mutableEnqueuing.asStateFlow()
     private val mutableError = MutableStateFlow<String?>(null)
     val error: StateFlow<String?> = mutableError.asStateFlow()
+    private val mutableFormatGroups = MutableStateFlow<List<FormatGroup>>(emptyList())
+    val formatGroups: StateFlow<List<FormatGroup>> = mutableFormatGroups.asStateFlow()
+    private val mutableSelectedFormat = MutableStateFlow<FormatChoice?>(null)
+    val selectedFormat: StateFlow<FormatChoice?> = mutableSelectedFormat.asStateFlow()
+    private val mutableSelectedCategory = MutableStateFlow<FormatCategory?>(null)
+    val selectedCategory: StateFlow<FormatCategory?> = mutableSelectedCategory.asStateFlow()
 
     val tasks: StateFlow<List<DownloadTask>> = repository.observeTasks()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
@@ -83,6 +93,14 @@ class DownloadViewModel @Inject constructor(
                     mutableMedia.value = null
                     mutableError.value = "暂不支持下载直播流"
                 } else {
+                    val groups = FormatCatalog.build(info, ffmpegAvailable = true)
+                    val selected = FormatCatalog.defaultChoice(info, groups, mutableQuality.value)
+                    if (selected == null) {
+                        throw MediaException(MediaErrorCode.NO_MEDIA, "链接中没有可下载的格式")
+                    }
+                    mutableFormatGroups.value = groups
+                    mutableSelectedFormat.value = selected
+                    mutableSelectedCategory.value = selected.category
                     mutableMedia.value = info
                     mutableUrl.value = candidate
                 }
@@ -97,9 +115,20 @@ class DownloadViewModel @Inject constructor(
         }
     }
 
-    fun selectQuality(mode: QualityMode) {
-        mutableQuality.value = mode
-        viewModelScope.launch { settings.setDefaultQuality(mode) }
+    fun selectCategory(category: FormatCategory) {
+        mutableSelectedCategory.value = category
+        val current = mutableSelectedFormat.value
+        if (current == null || current.category != category) {
+            mutableSelectedFormat.value = mutableFormatGroups.value
+                .firstOrNull { it.category == category }
+                ?.choices
+                ?.firstOrNull()
+        }
+    }
+
+    fun selectFormat(choice: FormatChoice) {
+        mutableSelectedFormat.value = choice
+        mutableSelectedCategory.value = choice.category
     }
 
     fun download() {
@@ -108,29 +137,22 @@ class DownloadViewModel @Inject constructor(
         mutableEnqueuing.value = true
         viewModelScope.launch {
             try {
-                val (_, label) = DownloadFormats.forMode(mutableQuality.value, ffmpegAvailable = true)
-                val imageMode = info.isImage
+                val choice = mutableSelectedFormat.value
+                    ?: throw MediaException(MediaErrorCode.NO_MEDIA, "请先选择可用的下载格式")
                 val request = DownloadRequest(
                     url = info.webpageUrl.ifBlank { mutableUrl.value },
                     webpageUrl = info.webpageUrl,
                     title = info.title,
                     thumbnail = info.thumbnail,
                     extractor = info.extractor,
-                    formatSelector = if (imageMode) {
-                        if (info.kind == MediaKind.GALLERY) "gallery" else "direct"
-                    } else {
-                        when (mutableQuality.value) {
-                            QualityMode.COMPATIBLE -> DownloadFormats.MANAGED_COMPATIBLE
-                            QualityMode.BEST -> DownloadFormats.MANAGED_BEST
-                            QualityMode.AUDIO_ORIGINAL -> DownloadFormats.MANAGED_AUDIO_ORIGINAL
-                            QualityMode.AUDIO_M4A -> DownloadFormats.MANAGED_AUDIO_M4A
-                        }
-                    },
-                    formatLabel = if (imageMode) imageLabel(info) else label,
+                    formatSelector = choice.selector,
+                    formatLabel = choice.title,
                     engine = info.engine,
-                    mediaKind = info.kind,
+                    mediaKind = choice.mediaKind,
                     directUrl = info.directUrl,
                     directExtension = info.extension,
+                    mergeOutputFormat = choice.mergeOutputFormat,
+                    extractAudioM4A = choice.extractAudioM4A,
                 )
                 val task = repository.enqueue(request)
                 DownloadService.start(context, DownloadService.ACTION_ENQUEUE, task.id)
@@ -161,11 +183,7 @@ class DownloadViewModel @Inject constructor(
     }
 
     private fun friendlyError(error: Exception): String =
-        error.message?.lineSequence()
-            ?.map(String::trim)
-            ?.firstOrNull(String::isNotEmpty)
-            ?.take(300)
-            ?: "无法读取该媒体，请检查链接或网络"
+        MediaErrorMapper.fromThrowable(error).message
 
     companion object {
         fun isSupportedUrl(value: String): Boolean = runCatching {
@@ -173,11 +191,5 @@ class DownloadViewModel @Inject constructor(
             (uri.scheme == "https" || uri.scheme == "http") && !uri.host.isNullOrBlank()
         }.getOrDefault(false)
 
-        private fun imageLabel(info: MediaInfo): String = when (info.kind) {
-            MediaKind.GALLERY -> "图集 · ${info.items.size} 项"
-            MediaKind.GIF -> "GIF 动图"
-            MediaKind.IMAGE -> "原始图片 · ${info.extension?.uppercase() ?: "IMAGE"}"
-            else -> info.extension?.uppercase() ?: "媒体"
-        }
     }
 }

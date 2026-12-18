@@ -14,6 +14,8 @@ import sys
 from urllib.parse import urlparse
 
 _ACTIVE_ARCHIVE = None
+_ACTIVE_GALLERY_DL_PATH = None
+_SELECTED_GALLERY_DL_PATH = None
 IMAGE_EXTENSIONS = {"jpg", "jpeg", "jpe", "jfif", "png", "webp", "gif", "bmp"}
 
 
@@ -54,7 +56,38 @@ def _activate(archive_path):
     return yt_dlp
 
 
+def _select_gallery_runtime(runtime_path):
+    global _SELECTED_GALLERY_DL_PATH
+    _SELECTED_GALLERY_DL_PATH = os.path.abspath(runtime_path) if runtime_path else None
+
+
+def _activate_gallery_dl(runtime_path):
+    global _ACTIVE_GALLERY_DL_PATH, _SELECTED_GALLERY_DL_PATH
+    runtime_path = os.path.abspath(runtime_path) if runtime_path else None
+    if runtime_path == _ACTIVE_GALLERY_DL_PATH and "gallery_dl" in sys.modules:
+        return sys.modules["gallery_dl"]
+    if runtime_path and not os.path.isdir(runtime_path):
+        raise RuntimeError("The selected gallery-dl runtime does not exist")
+    for name in list(sys.modules):
+        if name == "gallery_dl" or name.startswith("gallery_dl."):
+            del sys.modules[name]
+    if _ACTIVE_GALLERY_DL_PATH:
+        while _ACTIVE_GALLERY_DL_PATH in sys.path:
+            sys.path.remove(_ACTIVE_GALLERY_DL_PATH)
+    if runtime_path:
+        sys.path.insert(0, runtime_path)
+    _ACTIVE_GALLERY_DL_PATH = runtime_path
+    _SELECTED_GALLERY_DL_PATH = runtime_path
+    importlib.invalidate_caches()
+
+    import gallery_dl
+    if runtime_path and not os.path.abspath(gallery_dl.__file__).startswith(runtime_path + os.sep):
+        raise RuntimeError("gallery-dl was not loaded from the selected runtime")
+    return gallery_dl
+
+
 def _runtime_options(options):
+    _select_gallery_runtime(options.get("gallery_dl_path"))
     runtime = {}
     if options.get("quickjs_path"):
         runtime["quickjs"] = {"path": options["quickjs_path"]}
@@ -140,11 +173,47 @@ def _text(value):
     return value if isinstance(value, str) else None
 
 
+def _classify_error(error):
+    text = str(error).lower()
+    if any(value in text for value in ("no downloadable media", "no images found", "no gallery-dl extractor", "no extractor")):
+        return "NO_MEDIA", "链接中没有可下载的视频、音频或图片"
+    if "unsupported url" in text or "no suitable extractor" in text:
+        return "UNSUPPORTED_URL", "暂不支持这个链接，请检查地址或更换平台"
+    if "is live" in text or "live stream" in text or "直播" in text:
+        return "LIVE_UNSUPPORTED", "暂不支持下载直播流"
+    if "drm" in text or "protected content" in text:
+        return "DRM_UNSUPPORTED", "该内容受 DRM 保护，无法下载"
+    if any(value in text for value in ("login required", "sign in", "private video", "members-only", "需要登录")):
+        return "LOGIN_REQUIRED", "该内容需要登录或会员权限，当前无法访问"
+    if any(value in text for value in ("429", "too many requests", "rate limit")):
+        return "RATE_LIMITED", "请求过于频繁，请稍后再试"
+    if any(value in text for value in ("401", "403", "forbidden", "access denied")):
+        return "ACCESS_DENIED", "平台拒绝了访问，可能是链接失效或权限不足"
+    if "404" in text or "not found" in text:
+        return "NOT_FOUND", "没有找到对应内容，链接可能已删除"
+    if any(value in text for value in ("geo", "region", "country", "地区")):
+        return "GEO_RESTRICTED", "该内容受地区限制，当前网络无法访问"
+    if any(value in text for value in ("timed out", "timeout", "超时")):
+        return "TIMEOUT", "连接超时，请检查网络后重试"
+    if any(value in text for value in ("failed to establish", "connection", "network", "name resolution", "unable to download webpage")):
+        return "NETWORK", "网络连接失败，请检查网络后重试"
+    return "EXTRACTION_FAILED", "解析失败，请稍后重试或更换链接"
+
+
+def _raise_media_error(code, message, details):
+    payload = json.dumps({"code": code, "message": message, "details": str(details)[:4000]}, ensure_ascii=False)
+    raise RuntimeError("VOLUMEN_MEDIA_ERROR:" + payload)
+
+
 def _media_info(info):
     formats = []
     images = []
     for item in info.get("formats") or []:
         extension = str(item.get("ext") or "").lower()
+        protocol = _text(item.get("protocol"))
+        available = bool(item.get("url") or item.get("manifest_url")) and not bool(item.get("has_drm")) and protocol not in ("mhtml", "embedded")
+        if not available or not item.get("format_id"):
+            continue
         if extension in IMAGE_EXTENSIONS:
             images.append({
                 "id": str(item.get("format_id") or "image"),
@@ -171,6 +240,7 @@ def _media_info(info):
             "bitrate": _number(item.get("tbr")),
             "note": _text(item.get("format_note")),
             "protocol": _text(item.get("protocol")),
+            "available": available,
         })
     extension = str(info.get("ext") or "").lower()
     direct_url = _text(info.get("url"))
@@ -215,6 +285,7 @@ def _media_info(info):
 
 def inspect(options_json):
     options = json.loads(options_json)
+    _select_gallery_runtime(options.get("gallery_dl_path"))
     yt_dlp = _activate(options["archive_path"])
     task_id = "inspect"
     opts = _runtime_options(options)
@@ -248,10 +319,17 @@ def inspect_media(options_json):
     try:
         return json.dumps(_gallery_info(options["url"]), ensure_ascii=False)
     except Exception as gallery_error:
-        raise RuntimeError(f"yt-dlp: {yt_error}; gallery-dl: {gallery_error}") from None
+        yt_code, yt_message = _classify_error(yt_error)
+        gallery_code, gallery_message = _classify_error(gallery_error)
+        if gallery_code != "EXTRACTION_FAILED" or yt_code == "EXTRACTION_FAILED":
+            code, message = gallery_code, gallery_message
+        else:
+            code, message = yt_code, yt_message
+        _raise_media_error(code, message, f"yt-dlp: {yt_error}; gallery-dl: {gallery_error}")
 
 
 def _gallery_discover(url, token=None, private=False):
+    _activate_gallery_dl(_SELECTED_GALLERY_DL_PATH)
     from gallery_dl import config, extractor
     from gallery_dl.extractor.message import Message
     from gallery_dl.job import DataJob
@@ -430,10 +508,16 @@ def download(options_json, token):
 def download_media(options_json, token):
     options = json.loads(options_json)
     kind = options.get("media_kind", "VIDEO")
-    if options.get("engine") == "gallery-dl" or kind in ("IMAGE", "GIF", "GALLERY"):
-        url = options.get("direct_url") if kind in ("IMAGE", "GIF") else None
-        return _download_images(options, token, url or options["url"])
-    return download(options_json, token)
+    try:
+        if options.get("engine") == "gallery-dl" or kind in ("IMAGE", "GIF", "GALLERY"):
+            url = options.get("direct_url") if kind in ("IMAGE", "GIF") else None
+            return _download_images(options, token, url or options["url"])
+        return download(options_json, token)
+    except Exception as error:
+        if "__VOLUMEN_CANCELLED__" in str(error):
+            raise
+        code, message = _classify_error(error)
+        _raise_media_error(code, message, error)
 
 
 def _sniff_image(path):
@@ -467,6 +551,7 @@ def _canonicalize_image(path):
 
 
 def _download_images(options, token, url):
+    _activate_gallery_dl(options.get("gallery_dl_path"))
     from gallery_dl import config, version
     from gallery_dl.job import DownloadJob
     from gallery_dl.output import NullOutput
@@ -589,7 +674,7 @@ def probe(options_json):
     gallery_dl_available = False
     gallery_dl_version = None
     try:
-        import gallery_dl
+        _activate_gallery_dl(options.get("gallery_dl_path"))
         from gallery_dl import version as gallery_version
         gallery_dl_available = True
         gallery_dl_version = gallery_version.__version__
@@ -602,4 +687,18 @@ def probe(options_json):
         "ffmpeg_available": ffmpeg_available,
         "gallery_dl_available": gallery_dl_available,
         "gallery_dl_version": gallery_dl_version,
+    }, ensure_ascii=False)
+
+
+def probe_gallery_dl(options_json):
+    options = json.loads(options_json)
+    gallery_dl = _activate_gallery_dl(options.get("gallery_dl_path"))
+    from gallery_dl import version as gallery_version
+    version = gallery_version.__version__
+    expected = options.get("expected_version")
+    if expected and version != expected:
+        raise RuntimeError("gallery-dl version does not match the expected release")
+    return json.dumps({
+        "version": version,
+        "module_path": os.path.abspath(gallery_dl.__file__),
     }, ensure_ascii=False)

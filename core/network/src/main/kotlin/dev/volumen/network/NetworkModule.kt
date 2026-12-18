@@ -41,9 +41,15 @@ object NetworkModule {
         "github.com",
         "objects.githubusercontent.com",
         "release-assets.githubusercontent.com",
+        "pypi.org",
+        "files.pythonhosted.org",
     )
 
     @Provides
     @Singleton
     fun provideReleaseParser(json: Json): GitHubReleaseParser = GitHubReleaseParser(json)
+
+    @Provides
+    @Singleton
+    fun provideGalleryDlReleaseParser(json: Json): GalleryDlReleaseParser = GalleryDlReleaseParser(json)
 }

@@ -19,6 +19,7 @@ import dagger.hilt.android.AndroidEntryPoint
 import dev.volumen.data.downloads.DownloadRepository
 import dev.volumen.data.downloads.MediaStorePublisher
 import dev.volumen.model.DownloadOutput
+import dev.volumen.model.MediaErrorMapper
 import dev.volumen.model.DownloadProgress
 import dev.volumen.model.DownloadStatus
 import dev.volumen.ytdlp.EngineDownloadOptions
@@ -188,11 +189,7 @@ class DownloadService : Service() {
             }
         } catch (error: Exception) {
             terminal = true
-            val message = error.message?.lineSequence()
-                ?.map(String::trim)
-                ?.firstOrNull(String::isNotEmpty)
-                ?.take(500)
-                ?: "下载失败"
+            val message = MediaErrorMapper.fromThrowable(error).message
             logStore.append(taskId, "error", message)
             repository.updateStatus(taskId, DownloadStatus.FAILED, message)
         } finally {

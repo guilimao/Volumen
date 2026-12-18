@@ -20,11 +20,15 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalUriHandler
@@ -33,7 +37,10 @@ import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.volumen.android.ui.common.formatBytes
+import dev.volumen.data.settings.SaveFolder
 import dev.volumen.model.QualityMode
+import dev.volumen.model.GalleryDlRelease
+import dev.volumen.model.GalleryDlUpdateState
 import dev.volumen.model.RuntimeRelease
 import dev.volumen.model.RuntimeUpdateState
 
@@ -43,10 +50,16 @@ fun SettingsScreen(viewModel: SettingsViewModel = hiltViewModel()) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val updateState by viewModel.updateState.collectAsStateWithLifecycle()
     val runtimeVersion by viewModel.runtimeVersion.collectAsStateWithLifecycle()
+    val galleryDlUpdateState by viewModel.galleryDlUpdateState.collectAsStateWithLifecycle()
+    val galleryDlVersion by viewModel.galleryDlVersion.collectAsStateWithLifecycle()
+    val installedGalleryDlVersions by viewModel.installedGalleryDlVersions.collectAsStateWithLifecycle()
     val uriHandler = LocalUriHandler.current
     val busy = updateState is RuntimeUpdateState.Checking ||
         updateState is RuntimeUpdateState.Downloading ||
         updateState is RuntimeUpdateState.Installing
+    val galleryBusy = galleryDlUpdateState is GalleryDlUpdateState.Checking ||
+        galleryDlUpdateState is GalleryDlUpdateState.Downloading ||
+        galleryDlUpdateState is GalleryDlUpdateState.Installing
 
     LazyColumn(
         contentPadding = PaddingValues(16.dp),
@@ -83,8 +96,8 @@ fun SettingsScreen(viewModel: SettingsViewModel = hiltViewModel()) {
                     UpdateStateContent(updateState, onUpdate = viewModel::installUpdate)
                     HorizontalDivider()
                     SettingSwitch(
-                        title = "自动更新 yt-dlp",
-                        subtitle = "每天检查一次官方稳定版，并在条件允许时安装",
+                        title = "自动更新运行时",
+                        subtitle = "每天检查 yt-dlp 与 gallery-dl 稳定版，并在条件允许时安装",
                         checked = settings.automaticRuntimeUpdates,
                         enabled = !busy,
                         onCheckedChange = viewModel::setAutomaticUpdates,
@@ -116,6 +129,61 @@ fun SettingsScreen(viewModel: SettingsViewModel = hiltViewModel()) {
                     modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column {
+                            Text("gallery-dl 运行时", style = MaterialTheme.typography.titleLarge)
+                            Text(
+                                galleryDlVersion.raw,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Button(onClick = viewModel::checkGalleryDlUpdate, enabled = !galleryBusy) {
+                            if (galleryDlUpdateState is GalleryDlUpdateState.Checking) {
+                                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                            } else {
+                                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                            }
+                            Text("检查更新")
+                        }
+                    }
+                    GalleryDlUpdateStateContent(galleryDlUpdateState, onUpdate = viewModel::installGalleryDlUpdate)
+                    if (installedGalleryDlVersions.size > 1) {
+                        Text("已安装版本", style = MaterialTheme.typography.labelLarge)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            installedGalleryDlVersions.forEach { version ->
+                                FilterChip(
+                                    selected = version == galleryDlVersion,
+                                    onClick = { viewModel.switchGalleryDlVersion(version) },
+                                    label = { Text(version.raw) },
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        GalleryDlRelease.TRUST_MODEL_DESCRIPTION,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        "gallery-dl 为 GPL-2.0-only；独立更新仅替换纯 Python 文件，不执行下载的原生代码。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+
+        item {
+            Card {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
                     Text("下载与外观", style = MaterialTheme.typography.titleLarge)
                     Text("默认下载质量", style = MaterialTheme.typography.labelLarge)
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -126,6 +194,40 @@ fun SettingsScreen(viewModel: SettingsViewModel = hiltViewModel()) {
                                 label = { Text(qualityLabel(mode)) },
                             )
                         }
+                    }
+                    HorizontalDivider()
+                    var saveFolderInput by rememberSaveable(settings.saveFolder) {
+                        mutableStateOf(settings.saveFolder)
+                    }
+                    val saveFolderError = SaveFolder.validationError(saveFolderInput)
+                    OutlinedTextField(
+                        value = saveFolderInput,
+                        onValueChange = { saveFolderInput = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("保存文件夹") },
+                        supportingText = {
+                            Text(saveFolderError ?: "相对 Download 目录，最多 ${SaveFolder.MAX_LENGTH} 个字符")
+                        },
+                        isError = saveFolderError != null,
+                        singleLine = true,
+                    )
+                    if (saveFolderError == null) {
+                        val normalizedFolder = SaveFolder.normalize(saveFolderInput)
+                        Text(
+                            "新下载将保存到 Download/$normalizedFolder，并按 Video、Audio、Images 分类。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Button(
+                        onClick = {
+                            val normalizedFolder = SaveFolder.normalize(saveFolderInput)
+                            saveFolderInput = normalizedFolder
+                            viewModel.setSaveFolder(normalizedFolder)
+                        },
+                        enabled = saveFolderError == null && saveFolderInput.trim() != settings.saveFolder,
+                    ) {
+                        Text("保存文件夹")
                     }
                     SettingSwitch(
                         title = "动态颜色",
@@ -162,6 +264,43 @@ fun SettingsScreen(viewModel: SettingsViewModel = hiltViewModel()) {
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun GalleryDlUpdateStateContent(state: GalleryDlUpdateState, onUpdate: () -> Unit) {
+    when (state) {
+        GalleryDlUpdateState.Idle -> Text("点击“检查更新”获取 PyPI 稳定版信息。", style = MaterialTheme.typography.bodyMedium)
+        GalleryDlUpdateState.Checking -> Row(
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+            Text("正在检查 PyPI…")
+        }
+        is GalleryDlUpdateState.Downloading -> Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("正在下载 ${state.downloadedBytes.let(::formatBytes)}")
+            state.fraction?.let { LinearProgressIndicator(progress = { it }, modifier = Modifier.fillMaxWidth()) }
+                ?: LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+        }
+        GalleryDlUpdateState.Installing -> Row(
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+            Text("正在校验、安装并执行健康检查…")
+        }
+        is GalleryDlUpdateState.UpToDate -> Text("当前已是 PyPI 稳定版 ${state.version.raw}", color = MaterialTheme.colorScheme.primary)
+        is GalleryDlUpdateState.Available -> Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("发现新版本 ${state.release.version.raw}", fontWeight = FontWeight.SemiBold)
+            Text(
+                "当前 ${state.installedVersion.raw} · ${state.release.sizeBytes.let(::formatBytes)}",
+                style = MaterialTheme.typography.bodySmall,
+            )
+            Button(onClick = onUpdate) { Text("下载并更新") }
+        }
+        is GalleryDlUpdateState.Updated -> Text("已更新到 ${state.version.raw}，下次解析将使用新版本。", color = MaterialTheme.colorScheme.primary)
+        is GalleryDlUpdateState.Failed -> Text(state.message, color = MaterialTheme.colorScheme.error)
     }
 }
 

@@ -11,6 +11,8 @@ import dagger.hilt.android.EntryPointAccessors
 import dagger.hilt.components.SingletonComponent
 import dev.volumen.data.downloads.DownloadRepository
 import dev.volumen.model.RuntimeVersion
+import dev.volumen.model.MediaErrorMapper
+import dev.volumen.model.MediaException
 import dev.volumen.ytdlp.YtDlpEngine
 import dev.volumen.ytdlp.YtDlpRuntimeManager
 import java.io.File
@@ -59,7 +61,12 @@ class EngineProvider : ContentProvider() {
             else -> throw IllegalArgumentException("Unknown engine method")
         }
     } catch (error: Exception) {
-        Bundle().apply { putString(KEY_ERROR, error.message ?: "Engine request failed") }
+        val mapped = MediaErrorMapper.fromThrowable(error)
+        Bundle().apply {
+            putString(KEY_ERROR, mapped.message)
+            putString(KEY_ERROR_CODE, mapped.code.name)
+            putString(KEY_ERROR_DETAILS, mapped.details)
+        }
     }
 
     override fun query(uri: Uri, projection: Array<out String>?, selection: String?, selectionArgs: Array<out String>?, sortOrder: String?): Cursor? = null
@@ -73,6 +80,8 @@ class EngineProvider : ContentProvider() {
         const val METHOD_PROBE = "probe"
         const val KEY_RESULT = "result"
         const val KEY_ERROR = "error"
+        const val KEY_ERROR_CODE = "error_code"
+        const val KEY_ERROR_DETAILS = "error_details"
         const val KEY_ARCHIVE = "archive"
         const val KEY_VERSION = "version"
         const val KEY_EJS_VERSION = "ejs_version"

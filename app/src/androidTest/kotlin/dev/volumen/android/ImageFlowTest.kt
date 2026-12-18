@@ -10,6 +10,8 @@ import dev.volumen.downloader.EngineEntryPoint
 import dev.volumen.downloader.DownloadService
 import dev.volumen.model.DownloadRequest
 import dev.volumen.model.DownloadStatus
+import dev.volumen.model.MediaErrorCode
+import dev.volumen.model.MediaException
 import dev.volumen.model.MediaKind
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
@@ -79,6 +81,21 @@ class ImageFlowTest {
                 assertEquals("gallery-dl", info.engine)
                 assertEquals(2, info.items.size)
                 downloadAndVerify(entryPoint, server.galleryUrl, info.title, info.engine, info.kind, null, null, 2)
+            }
+        }
+    }
+
+    @Test
+    fun reportsNoMediaAsFriendlyError() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val entryPoint = EntryPointAccessors.fromApplication(context, EngineEntryPoint::class.java)
+        ActivityScenario.launch(MainActivity::class.java).use {
+            LocalImageServer(asset("test1.png"), asset("test2.png"), asset("test.gif")).use { server ->
+                val error = runCatching { entryPoint.engineGateway().inspect(server.emptyUrl) }.exceptionOrNull()
+                assertTrue(error is MediaException)
+                assertEquals(MediaErrorCode.NO_MEDIA, (error as MediaException).code)
+                assertTrue(error.message.contains("没有可下载"))
+                assertTrue(!error.message.contains("RuntimeError"))
             }
         }
     }

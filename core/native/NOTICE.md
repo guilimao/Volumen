@@ -22,8 +22,10 @@ trusted `nativeLibraryDir`; they are not loaded as JNI libraries.
 - Build: NDK r30.0.16248370, API 26, static FFmpeg libraries, no GPL/nonfree
   components, no network protocols, 16 KB LOAD alignment.
 - Enabled functionality is intentionally limited to local post-processing used
-  by yt-dlp: MP4/MKV/WebM remuxing, common demuxers/parsers, H.264/HEVC/VP8/VP9/
-  AV1 decoding, AAC/FLAC/PCM encoding, and a small filter set.
+  by yt-dlp and the optional media tools: MP4/MKV/WebM remuxing, common
+  demuxers/parsers, H.264/HEVC/VP8/VP9/AV1 decoding, native AAC/FLAC/PCM/MPEG-4/
+  MJPEG/PNG/GIF encoding, and a small scale/palette/concat filter set. No GPL or
+  nonfree external libraries are enabled.
 
 Both binaries are rebuilt by `tools/build-native-runtimes.sh`. The script
 verifies the source archive hashes, compiles arm64-v8a and x86_64, strips the

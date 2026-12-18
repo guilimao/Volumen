@@ -11,41 +11,38 @@ import androidx.annotation.RequiresApi
 import dagger.hilt.android.qualifiers.ApplicationContext
 import dev.volumen.data.images.ImageFormat
 import dev.volumen.data.images.ImageSniffer
+import dev.volumen.data.settings.SaveFolder
+import dev.volumen.data.settings.SettingsRepository
 import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.coroutines.flow.first
 
-/** Publishes an app-private completed file into the shared Pictures or Downloads collection. */
+/** Publishes an app-private completed file into the shared Downloads collection. */
 @Singleton
 class MediaStorePublisher @Inject constructor(
     @ApplicationContext
     private val context: Context,
+    private val settingsRepository: SettingsRepository,
 ) {
     suspend fun publish(source: File): Uri? = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
         require(source.isFile && source.length() > 0) { "Downloaded file is missing or empty" }
+        val saveFolder = settingsRepository.settings.first().saveFolder
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            publishScoped(source)
+            publishScoped(source, saveFolder)
         } else {
-            publishLegacy(source)
+            publishLegacy(source, saveFolder)
         }
     }
 
     @RequiresApi(Build.VERSION_CODES.Q)
-    private fun publishScoped(source: File): Uri? {
+    private fun publishScoped(source: File, saveFolder: String): Uri? {
         val metadata = source.publishMetadata()
-        val collection = if (metadata.isImage) {
-            MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-        } else {
-            MediaStore.Downloads.EXTERNAL_CONTENT_URI
-        }
-        val relativePath = if (metadata.isImage) {
-            "${Environment.DIRECTORY_PICTURES}/Volumen"
-        } else {
-            "${Environment.DIRECTORY_DOWNLOADS}/Volumen"
-        }
-        val collectionName = if (metadata.isImage) "Images" else "Downloads"
+        val relativePath = "${Environment.DIRECTORY_DOWNLOADS}/${mediaCategoryPath(saveFolder, metadata.category)}"
+        val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+        val collectionName = "Downloads"
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, metadata.displayName)
             put(MediaStore.MediaColumns.MIME_TYPE, metadata.mimeType)
@@ -69,19 +66,15 @@ class MediaStorePublisher @Inject constructor(
         }
     }
 
-    private fun publishLegacy(source: File): Uri? {
+    private fun publishLegacy(source: File, saveFolder: String): Uri? {
         val metadata = source.publishMetadata()
-        val collectionDirectory = if (metadata.isImage) {
-            Environment.DIRECTORY_PICTURES
-        } else {
-            Environment.DIRECTORY_DOWNLOADS
-        }
+        val relativePath = mediaCategoryPath(saveFolder, metadata.category)
         val directory = File(
-            Environment.getExternalStoragePublicDirectory(collectionDirectory),
-            "Volumen",
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+            relativePath,
         )
         if (!directory.exists() && !directory.mkdirs()) {
-            throw IOException("Could not create $collectionDirectory/Volumen")
+            throw IOException("Could not create ${Environment.DIRECTORY_DOWNLOADS}/$relativePath")
         }
         val destination = uniqueDestination(directory, metadata.displayName)
         source.copyTo(destination, overwrite = false)
@@ -108,14 +101,14 @@ class MediaStorePublisher @Inject constructor(
             return PublishMetadata(
                 displayName = imageDisplayName(imageFormat),
                 mimeType = imageFormat.mimeType,
-                isImage = true,
+                category = PublishCategory.IMAGES,
             )
         }
         val mimeType = mimeType()
         if (ImageFormat.fromExtension(extension) != null || mimeType.startsWith("image/")) {
             throw IOException("Downloaded image has an unsupported or invalid header")
         }
-        return PublishMetadata(name, mimeType, isImage = false)
+        return PublishMetadata(name, mimeType, category = categoryFor(mimeType))
     }
 
     private fun File.imageDisplayName(format: ImageFormat): String {
@@ -130,6 +123,21 @@ class MediaStorePublisher @Inject constructor(
     private data class PublishMetadata(
         val displayName: String,
         val mimeType: String,
-        val isImage: Boolean,
+        val category: PublishCategory,
     )
+}
+
+internal enum class PublishCategory(val directoryName: String) {
+    VIDEO("Video"),
+    AUDIO("Audio"),
+    IMAGES("Images"),
+}
+
+internal fun mediaCategoryPath(saveFolder: String, category: PublishCategory): String =
+    "${SaveFolder.normalize(saveFolder)}/${category.directoryName}"
+
+internal fun categoryFor(mimeType: String): PublishCategory = when {
+    mimeType.startsWith("image/") -> PublishCategory.IMAGES
+    mimeType.startsWith("audio/") -> PublishCategory.AUDIO
+    else -> PublishCategory.VIDEO
 }

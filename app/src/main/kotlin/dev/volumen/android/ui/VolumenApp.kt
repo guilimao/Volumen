@@ -22,6 +22,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.navigation.NavHostController
+import androidx.navigation.NavType
+import androidx.navigation.navArgument
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
@@ -49,7 +51,7 @@ private val destinations = listOf(
 fun VolumenApp(sharedUrl: String? = null) {
     val navController: NavHostController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
-    val currentRoute = backStackEntry?.destination?.route ?: "download"
+    val currentRoute = backStackEntry?.destination?.route?.substringBefore('?') ?: "download"
 
     Scaffold(
         topBar = {
@@ -87,10 +89,21 @@ fun VolumenApp(sharedUrl: String? = null) {
                 LaunchedEffect(sharedUrl) {
                     if (!sharedUrl.isNullOrBlank()) viewModel.importUrl(sharedUrl)
                 }
-                DownloadScreen(viewModel = viewModel)
+                DownloadScreen(viewModel = viewModel, onOpenTask = { taskId ->
+                    navController.navigate("library?taskId=$taskId") {
+                        launchSingleTop = true
+                    }
+                })
             }
-            composable("library") {
-                LibraryScreen()
+            composable(
+                route = "library?taskId={taskId}",
+                arguments = listOf(navArgument("taskId") {
+                    type = NavType.StringType
+                    nullable = true
+                    defaultValue = null
+                }),
+            ) { entry ->
+                LibraryScreen(initialTaskId = entry.arguments?.getString("taskId"))
             }
             composable("settings") {
                 SettingsScreen()
