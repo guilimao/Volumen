@@ -28,6 +28,7 @@ def _serialized_gallery(function):
             return function(*args, **kwargs)
     return wrapped
 IMAGE_EXTENSIONS = {"jpg", "jpeg", "jpe", "jfif", "png", "webp", "gif", "bmp"}
+AUDIO_EXTENSIONS = {"m4a", "mp3", "aac", "opus", "ogg", "flac", "wav", "mka"}
 
 
 def _emit(event):
@@ -216,6 +217,31 @@ def _has_codec(format_info, key):
     return isinstance(value, str) and bool(value.strip()) and value.strip().lower() != "none"
 
 
+def _infer_missing_codecs(item):
+    if _has_codec(item, "vcodec") or _has_codec(item, "acodec"):
+        return item
+    inferred = dict(item)
+    extension = str(inferred.get("ext") or "").lower()
+    video_none = str(inferred.get("vcodec") or "").lower() == "none"
+    audio_none = str(inferred.get("acodec") or "").lower() == "none"
+    if video_none and audio_none:
+        if extension in AUDIO_EXTENSIONS:
+            inferred["acodec"] = "unknown"
+        elif extension not in IMAGE_EXTENSIONS:
+            inferred["vcodec"] = "unknown"
+    elif video_none:
+        inferred["acodec"] = "unknown"
+    elif audio_none:
+        inferred["vcodec"] = "unknown"
+    elif extension in AUDIO_EXTENSIONS:
+        inferred["vcodec"] = "none"
+        inferred["acodec"] = "unknown"
+    elif extension not in IMAGE_EXTENSIONS:
+        inferred["vcodec"] = "unknown"
+        inferred["acodec"] = "none"
+    return inferred
+
+
 def _is_audio_only(format_info):
     return not _has_codec(format_info, "video_codec") and _has_codec(format_info, "audio_codec")
 
@@ -275,19 +301,11 @@ def _media_info(info):
     for index, item in enumerate(info.get("formats") or [], 1):
         if not _format_available(item):
             continue
-        format_info = _media_format(item, f"format-{index}")
-        if not _has_codec(format_info, "video_codec") and not _has_codec(format_info, "audio_codec"):
-            if format_info["extension"] not in IMAGE_EXTENSIONS:
-                format_info["video_codec"] = "unknown"
-                format_info["audio_codec"] = "none"
+        format_info = _media_format(_infer_missing_codecs(item), f"format-{index}")
         formats.append(format_info)
     if not formats and _format_available(info):
-        direct_info = dict(info)
-        has_codec = _has_codec(direct_info, "video_codec") or _has_codec(direct_info, "audio_codec")
-        if not has_codec and extension not in IMAGE_EXTENSIONS:
-            direct_info["vcodec"] = "unknown"
-            direct_info["acodec"] = "none"
-            has_codec = True
+        direct_info = _infer_missing_codecs(info)
+        has_codec = _has_codec(direct_info, "vcodec") or _has_codec(direct_info, "acodec")
         if has_codec:
             formats.append(_media_format(direct_info, "direct"))
 

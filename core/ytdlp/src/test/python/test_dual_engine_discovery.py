@@ -285,6 +285,40 @@ class DualEngineDiscoveryTests(unittest.TestCase):
         })
         self.assertEqual("unknown", result["formats"][0]["video_codec"])
 
+    def test_audio_track_with_missing_codec_metadata_is_preserved(self):
+        result = BRIDGE._media_info({
+            "formats": [
+                {
+                    "format_id": "audio",
+                    "url": "https://example.com/audio.m4a",
+                    "ext": "m4a",
+                    "vcodec": "none",
+                    "acodec": None,
+                },
+                {
+                    "format_id": "video",
+                    "url": "https://example.com/video.mp4",
+                    "ext": "mp4",
+                    "vcodec": "h264",
+                    "acodec": "none",
+                },
+            ],
+        })
+        self.assertEqual("none", result["formats"][0]["video_codec"])
+        self.assertEqual("unknown", result["formats"][0]["audio_codec"])
+        self.assertEqual("h264", result["formats"][1]["video_codec"])
+        self.assertEqual("none", result["formats"][1]["audio_codec"])
+
+    def test_top_level_audio_url_keeps_audio_track_identity(self):
+        result = BRIDGE._media_info({
+            "url": "https://example.com/audio.m4a",
+            "ext": "m4a",
+            "vcodec": "none",
+            "acodec": None,
+        })
+        self.assertEqual("none", result["formats"][0]["video_codec"])
+        self.assertEqual("unknown", result["formats"][0]["audio_codec"])
+
     def test_image_kind_triggers_gallery_supplement(self):
         payload = self.yt_payload({
             "id": "gif",

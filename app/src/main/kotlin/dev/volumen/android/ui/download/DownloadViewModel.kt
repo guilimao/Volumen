@@ -76,6 +76,9 @@ class DownloadViewModel @Inject constructor(
         mutableMedia.value = null
         mutableError.value = null
         mutableCustomExpanded.value = false
+        mutableSelectedFormat.value = null
+        mutableSelectedAudioFormat.value = null
+        mutableFormatGroups.value = emptyList()
     }
 
     fun importUrl(value: String) {
@@ -139,6 +142,12 @@ class DownloadViewModel @Inject constructor(
     fun selectFormat(choice: FormatChoice) {
         mutableSelectedFormat.value = choice
         mutableSelectedCategory.value = choice.category
+        if (choice.needsAudio && mutableSelectedAudioFormat.value == null) {
+            mutableSelectedAudioFormat.value = mutableFormatGroups.value
+                .firstOrNull { it.category == FormatCategory.AUDIO }
+                ?.customChoices
+                ?.firstOrNull()
+        }
     }
 
     fun selectAudioFormat(choice: FormatChoice) {
@@ -158,20 +167,27 @@ class DownloadViewModel @Inject constructor(
                 val choice = mutableSelectedFormat.value
                     ?: throw MediaException(MediaErrorCode.NO_MEDIA, "请先选择可用的下载格式")
                 val audio = mutableSelectedAudioFormat.value
-                val (selector, mergeOutputFormat) = FormatCatalog.resolveDownload(choice, audio)
+                val availableAudio = mutableFormatGroups.value
+                    .firstOrNull { it.category == FormatCategory.AUDIO }
+                    ?.customChoices
+                    .orEmpty()
+                if (choice.needsAudio && availableAudio.isNotEmpty() && audio == null) {
+                    throw MediaException(MediaErrorCode.NO_MEDIA, "请选择配套音轨")
+                }
+                val plan = FormatCatalog.resolveDownload(choice, audio)
                 val request = DownloadRequest(
                     url = info.webpageUrl.ifBlank { mutableUrl.value },
                     webpageUrl = info.webpageUrl,
                     title = info.title,
                     thumbnail = info.thumbnail,
                     extractor = info.extractor,
-                    formatSelector = selector,
-                    formatLabel = choice.title,
+                    formatSelector = plan.selector,
+                    formatLabel = plan.label,
                     engine = info.engine,
                     mediaKind = choice.mediaKind,
                     directUrl = choice.directUrl ?: info.directUrl,
                     directExtension = choice.extension ?: info.extension,
-                    mergeOutputFormat = mergeOutputFormat,
+                    mergeOutputFormat = plan.mergeOutputFormat,
                     extractAudioM4A = choice.extractAudioM4A,
                 )
                 val task = repository.enqueue(request)

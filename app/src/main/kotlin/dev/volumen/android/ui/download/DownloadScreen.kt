@@ -274,6 +274,7 @@ private fun MediaPreviewCard(
                     when {
                         selectedFormat?.mediaKind == MediaKind.GALLERY -> "下载全部 ${info.items.size} 项"
                         selectedFormat?.mediaKind == MediaKind.GIF -> "下载 GIF"
+                        selectedFormat?.needsAudio == true && selectedAudioFormat == null -> "下载无声视频"
                         imageMode -> "下载原图"
                         else -> "加入下载队列"
                     },
@@ -284,7 +285,7 @@ private fun MediaPreviewCard(
 }
 
 @Composable
-private fun FormatSelectionSection(
+internal fun FormatSelectionSection(
     groups: List<FormatGroup>,
     selectedFormat: FormatChoice?,
     selectedAudioFormat: FormatChoice?,
@@ -315,10 +316,19 @@ private fun FormatSelectionSection(
             if (customExpanded) {
                 group.customChoices.forEach { choice -> FormatChoiceRow(choice, selectedFormat?.id == choice.id, onFormat) }
                 val audioGroup = groups.firstOrNull { it.category == FormatCategory.AUDIO }
-                if (group.category == FormatCategory.VIDEO && selectedFormat?.needsAudio == true && audioGroup != null) {
+                if (group.category == FormatCategory.VIDEO) {
                     Text("音轨", style = MaterialTheme.typography.labelLarge)
-                    audioGroup.customChoices.forEach { choice ->
-                        FormatChoiceRow(choice, selectedAudioFormat?.id == choice.id, onAudioFormat)
+                    val audioChoices = audioGroup?.customChoices.orEmpty()
+                    if (audioChoices.isEmpty()) {
+                        Text(
+                            if (selectedFormat?.needsAudio == true) "该来源未提供独立音轨，将下载无声视频" else "该来源未提供独立音轨",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else {
+                        audioChoices.forEach { choice ->
+                            FormatChoiceRow(choice, selectedAudioFormat?.id == choice.id, onAudioFormat)
+                        }
                     }
                 }
             }

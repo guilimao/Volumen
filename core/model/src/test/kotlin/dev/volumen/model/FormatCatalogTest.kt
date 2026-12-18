@@ -75,12 +75,36 @@ class FormatCatalogTest {
         val audio = FormatChoice(
             id = "format:a",
             category = FormatCategory.AUDIO,
-            title = "M4A",
+            title = "M4A 音轨",
             subtitle = "",
             selector = "a",
             mediaKind = MediaKind.AUDIO,
         )
-        assertEquals("v+a" to "mkv", FormatCatalog.resolveDownload(video, audio))
-        assertEquals("v" to null, FormatCatalog.resolveDownload(video, null))
+        val merged = FormatCatalog.resolveDownload(video, audio)
+        assertEquals("v+a", merged.selector)
+        assertEquals("mkv", merged.mergeOutputFormat)
+        assertEquals("720p + M4A 音轨", merged.label)
+        assertTrue(merged.mergesAudio)
+        val silent = FormatCatalog.resolveDownload(video, null)
+        assertEquals("v", silent.selector)
+        assertEquals(null, silent.mergeOutputFormat)
+        assertEquals("720p（无音轨）", silent.label)
+    }
+
+    @Test
+    fun `audio tracks survive missing codec metadata`() {
+        val explicitAudioOnly = MediaFormat("a1", "m4a", videoCodec = "none", audioCodec = null)
+        val inferredAudioOnly = MediaFormat("a2", "m4a", videoCodec = null, audioCodec = null)
+        val inferredVideoOnly = MediaFormat("v1", "mp4", videoCodec = null, audioCodec = null)
+        val notedAudioOnly = MediaFormat("a3", "mp4", videoCodec = null, audioCodec = null, note = "DASH audio only")
+        assertTrue(explicitAudioOnly.isAudioOnly)
+        assertTrue(inferredAudioOnly.isAudioOnly)
+        assertTrue(inferredVideoOnly.isVideoOnly)
+        assertTrue(notedAudioOnly.isAudioOnly)
+        val groups = FormatCatalog.build(
+            MediaInfo("1", "Media", "https://example.com", formats = listOf(inferredVideoOnly, inferredAudioOnly)),
+            true,
+        )
+        assertEquals(listOf("format:a2"), groups.first { it.category == FormatCategory.AUDIO }.customChoices.map { it.id })
     }
 }

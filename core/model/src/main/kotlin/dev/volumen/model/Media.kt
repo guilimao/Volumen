@@ -3,6 +3,9 @@ package dev.volumen.model
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerialName
 
+private val AUDIO_EXTENSIONS = setOf("m4a", "mp3", "aac", "opus", "ogg", "flac", "wav", "mka")
+private val VIDEO_EXTENSIONS = setOf("mp4", "mkv", "webm", "mov", "avi", "m4v", "mpeg", "mpg", "3gp", "ts")
+
 enum class MediaKind {
     VIDEO,
     AUDIO,
@@ -44,9 +47,26 @@ data class MediaFormat(
     val resolution: String? = null,
     val available: Boolean = true,
 ) {
-    val hasVideo: Boolean get() = !videoCodec.isNullOrBlank() && videoCodec != "none"
-    val hasAudio: Boolean get() = !audioCodec.isNullOrBlank() && audioCodec != "none"
+    private val videoCodecPresent: Boolean get() = !videoCodec.isNullOrBlank() && !videoCodec.equals("none", true)
+    private val audioCodecPresent: Boolean get() = !audioCodec.isNullOrBlank() && !audioCodec.equals("none", true)
+    private val videoEvidence: Boolean
+        get() = extension.lowercase() in VIDEO_EXTENSIONS || note.orEmpty().contains("video", ignoreCase = true)
+    private val audioEvidence: Boolean
+        get() = extension.lowercase() in AUDIO_EXTENSIONS || note.orEmpty().contains("audio", ignoreCase = true)
+    private val audioOnlyNote: Boolean get() = note.orEmpty().contains("audio only", ignoreCase = true)
+    private val videoOnlyNote: Boolean get() = note.orEmpty().contains("video only", ignoreCase = true)
+
+    val hasVideo: Boolean
+        get() = !audioOnlyNote && (videoCodecPresent ||
+            (audioCodec.equals("none", true) && !videoCodec.equals("none", true)) ||
+            (!videoCodec.equals("none", true) && videoEvidence))
+    val hasAudio: Boolean
+        get() = !videoOnlyNote && (audioCodecPresent ||
+            (videoCodec.equals("none", true) && !audioCodec.equals("none", true)) ||
+            (!audioCodec.equals("none", true) && audioEvidence))
     val isProgressive: Boolean get() = hasVideo && hasAudio
+    val isAudioOnly: Boolean get() = hasAudio && !hasVideo
+    val isVideoOnly: Boolean get() = hasVideo && !hasAudio
     val hasKnownResolution: Boolean
         get() = height != null || !resolution.isNullOrBlank() &&
             resolution.lowercase() !in setOf("none", "unknown", "audio only")
@@ -79,12 +99,19 @@ data class FormatGroup(
     val customChoices: List<FormatChoice> = emptyList(),
 )
 
+data class ResolvedFormat(
+    val selector: String,
+    val mergeOutputFormat: String?,
+    val label: String,
+    val mergesAudio: Boolean,
+)
+
 object FormatCatalog {
     fun build(info: MediaInfo, ffmpegAvailable: Boolean): List<FormatGroup> {
         val groups = mutableListOf<FormatGroup>()
         val usableFormats = info.formats.filter { it.available && it.formatId.isNotBlank() }
         val videoFormats = usableFormats.filter { it.hasVideo }
-        val audioFormats = usableFormats.filter { it.hasAudio }
+        val audioFormats = usableFormats.filter { it.isAudioOnly }
 
         if (info.kind != MediaKind.AUDIO && videoFormats.isNotEmpty()) {
             val choices = mutableListOf<FormatChoice>()
@@ -155,13 +182,12 @@ object FormatCatalog {
                 )
             }
             val customChoices = audioFormats
-                .filter { !it.hasVideo }
                 .sortedWith(compareByDescending<MediaFormat> { it.bitrate ?: 0.0 }.thenBy { it.extension }.thenBy { it.formatId })
                 .map { format ->
                     FormatChoice(
                         id = "format:${format.formatId}",
                         category = FormatCategory.AUDIO,
-                        title = "${format.extension.uppercase()} 音频",
+                        title = "${format.extension.uppercase()} 音轨",
                         subtitle = formatDetails(format),
                         selector = format.formatId,
                         mediaKind = MediaKind.AUDIO,
@@ -217,12 +243,19 @@ object FormatCatalog {
         return video.firstOrNull { it.id == preferred } ?: video.firstOrNull() ?: videoGroup?.customChoices?.firstOrNull()
     }
 
-    fun resolveDownload(choice: FormatChoice, audio: FormatChoice?): Pair<String, String?> =
-        if (choice.needsAudio && audio != null) {
-            "${choice.selector}+${audio.selector}" to "mkv"
-        } else {
-            choice.selector to choice.mergeOutputFormat
-        }
+    fun resolveDownload(choice: FormatChoice, audio: FormatChoice?): ResolvedFormat {
+        val mergesAudio = choice.needsAudio && audio != null
+        return ResolvedFormat(
+            selector = if (mergesAudio) "${choice.selector}+${audio.selector}" else choice.selector,
+            mergeOutputFormat = if (mergesAudio) "mkv" else choice.mergeOutputFormat,
+            label = when {
+                mergesAudio -> "${choice.title} + ${audio.title}"
+                choice.needsAudio -> "${choice.title}（无音轨）"
+                else -> choice.title
+            },
+            mergesAudio = mergesAudio,
+        )
+    }
 
     private fun formatLabel(format: MediaFormat): String {
         val resolution = format.resolution
@@ -248,6 +281,7 @@ object FormatCatalog {
         bytes >= 1024 -> "${bytes / 1024} KB"
         else -> "$bytes B"
     }
+
 }
 
 @Serializable
