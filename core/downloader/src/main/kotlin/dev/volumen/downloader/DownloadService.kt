@@ -37,7 +37,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -259,7 +259,7 @@ class DownloadService : Service() {
         val flow = MutableStateFlow(DownloadProgress(taskId))
         progressFlows[taskId] = flow
         progressJobs[taskId] = scope.launch {
-            flow.collectLatest { progress ->
+            flow.collect { progress ->
                 delay(750)
                 repository.updateProgress(progress)
             }

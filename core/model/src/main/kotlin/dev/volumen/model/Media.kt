@@ -70,6 +70,7 @@ data class FormatChoice(
     val sizeBytes: Long? = null,
     val directUrl: String? = null,
     val extension: String? = null,
+    val needsAudio: Boolean = false,
 )
 
 data class FormatGroup(
@@ -124,6 +125,7 @@ object FormatCatalog {
                         mediaKind = MediaKind.VIDEO,
                         sizeBytes = format.sizeBytes,
                         extension = format.extension,
+                        needsAudio = !format.hasAudio,
                     )
                 }
             if (choices.isNotEmpty() || customChoices.isNotEmpty()) {
@@ -214,6 +216,13 @@ object FormatCatalog {
         val preferred = if (preferredQuality == QualityMode.BEST) "managed:best" else "managed:compatible"
         return video.firstOrNull { it.id == preferred } ?: video.firstOrNull() ?: videoGroup?.customChoices?.firstOrNull()
     }
+
+    fun resolveDownload(choice: FormatChoice, audio: FormatChoice?): Pair<String, String?> =
+        if (choice.needsAudio && audio != null) {
+            "${choice.selector}+${audio.selector}" to "mkv"
+        } else {
+            choice.selector to choice.mergeOutputFormat
+        }
 
     private fun formatLabel(format: MediaFormat): String {
         val resolution = format.resolution

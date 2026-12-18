@@ -1,6 +1,7 @@
 import importlib.util
 import json
 from pathlib import Path
+import threading
 import unittest
 from unittest import mock
 
@@ -59,7 +60,7 @@ class DualEngineDiscoveryTests(unittest.TestCase):
         self.assertIsNone(result["direct_url"])
         self.assertEqual("mp4", result["extension"])
 
-    def test_video_with_audio_does_not_query_gallery(self):
+    def test_video_with_audio_ignores_gallery_result(self):
         for separate_audio in (False, True):
             with self.subTest(separate_audio=separate_audio):
                 formats = [{
@@ -82,10 +83,49 @@ class DualEngineDiscoveryTests(unittest.TestCase):
                     BRIDGE, "_gallery_info",
                 ) as discover:
                     result = json.loads(BRIDGE.inspect_media(self.options))
-                discover.assert_not_called()
+                discover.assert_called_once_with(self.url)
                 self.assertEqual("yt-dlp", result["engine"])
 
-    def test_audio_only_does_not_query_gallery(self):
+    def test_yt_dlp_and_gallery_discovery_run_concurrently(self):
+        payload = self.yt_payload({
+            "formats": [{
+                "format_id": "video",
+                "url": "https://example.com/video.mp4",
+                "ext": "mp4",
+                "vcodec": "h264",
+                "acodec": "aac",
+            }],
+        })
+        gallery_info = self.gallery_info([self.gallery_item("1", "https://example.com/1.png", "png")])
+        yt_started = threading.Event()
+        gallery_started = threading.Event()
+        release = threading.Event()
+
+        def slow_inspect(_):
+            yt_started.set()
+            release.wait(2)
+            return payload
+
+        def slow_gallery(_):
+            gallery_started.set()
+            release.wait(2)
+            return gallery_info
+
+        result = []
+        with mock.patch.object(BRIDGE, "inspect", side_effect=slow_inspect), mock.patch.object(
+            BRIDGE, "_gallery_info", side_effect=slow_gallery,
+        ):
+            worker = threading.Thread(target=lambda: result.append(json.loads(BRIDGE.inspect_media(self.options))))
+            worker.start()
+            try:
+                self.assertTrue(yt_started.wait(1))
+                self.assertTrue(gallery_started.wait(1))
+            finally:
+                release.set()
+                worker.join(2)
+        self.assertEqual("yt-dlp", result[0]["engine"])
+
+    def test_audio_only_ignores_gallery_result(self):
         payload = self.yt_payload({
             "formats": [{
                 "format_id": "audio",
@@ -99,7 +139,7 @@ class DualEngineDiscoveryTests(unittest.TestCase):
             BRIDGE, "_gallery_info",
         ) as discover:
             result = json.loads(BRIDGE.inspect_media(self.options))
-        discover.assert_not_called()
+        discover.assert_called_once_with(self.url)
         self.assertEqual("AUDIO", result["kind"])
 
     def test_gallery_only_result_keeps_gallery_engine(self):

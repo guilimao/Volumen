@@ -27,10 +27,13 @@ import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Singleton
 class MediaConversionRepository @Inject constructor(
@@ -39,6 +42,7 @@ class MediaConversionRepository @Inject constructor(
     private val publisher: MediaStorePublisher,
     private val downloads: DownloadRepository,
 ) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mutableState = MutableStateFlow(ConversionUiState())
     val state = mutableState.asStateFlow()
     private var cancellation: ConversionCancellation? = null
@@ -192,6 +196,13 @@ class MediaConversionRepository @Inject constructor(
 
     fun cancel() {
         cancellation?.cancel()
+    }
+
+    fun start(task: dev.volumen.model.DownloadTask, output: DownloadOutput, action: ConversionAction, config: ConversionConfig) {
+        if (mutableState.value.running) return
+        scope.launch {
+            runCatching { convert(task, output, action, config) }
+        }
     }
 
     private fun publishProgress(progress: ConversionProgress) {

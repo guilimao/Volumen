@@ -36,9 +36,7 @@ class LibraryViewModel @Inject constructor(
     }
 
     fun convert(task: DownloadTask, output: DownloadOutput, action: ConversionAction, config: ConversionConfig) {
-        viewModelScope.launch {
-            runCatching { conversionRepository.convert(task, output, action, config) }
-        }
+        conversionRepository.start(task, output, action, config)
     }
 
     fun cancelConversion() {

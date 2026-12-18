@@ -55,6 +55,8 @@ class DownloadViewModel @Inject constructor(
     val formatGroups: StateFlow<List<FormatGroup>> = mutableFormatGroups.asStateFlow()
     private val mutableSelectedFormat = MutableStateFlow<FormatChoice?>(null)
     val selectedFormat: StateFlow<FormatChoice?> = mutableSelectedFormat.asStateFlow()
+    private val mutableSelectedAudioFormat = MutableStateFlow<FormatChoice?>(null)
+    val selectedAudioFormat: StateFlow<FormatChoice?> = mutableSelectedAudioFormat.asStateFlow()
     private val mutableSelectedCategory = MutableStateFlow<FormatCategory?>(null)
     val selectedCategory: StateFlow<FormatCategory?> = mutableSelectedCategory.asStateFlow()
     private val mutableCustomExpanded = MutableStateFlow(false)
@@ -104,6 +106,10 @@ class DownloadViewModel @Inject constructor(
                     mutableFormatGroups.value = groups
                     mutableSelectedFormat.value = selected
                     mutableSelectedCategory.value = selected.category
+                    mutableSelectedAudioFormat.value = groups
+                        .firstOrNull { it.category == FormatCategory.AUDIO }
+                        ?.customChoices
+                        ?.firstOrNull()
                     mutableCustomExpanded.value = false
                     mutableMedia.value = info
                     mutableUrl.value = candidate
@@ -135,6 +141,10 @@ class DownloadViewModel @Inject constructor(
         mutableSelectedCategory.value = choice.category
     }
 
+    fun selectAudioFormat(choice: FormatChoice) {
+        mutableSelectedAudioFormat.value = choice
+    }
+
     fun toggleCustomFormats() {
         mutableCustomExpanded.value = !mutableCustomExpanded.value
     }
@@ -147,19 +157,21 @@ class DownloadViewModel @Inject constructor(
             try {
                 val choice = mutableSelectedFormat.value
                     ?: throw MediaException(MediaErrorCode.NO_MEDIA, "请先选择可用的下载格式")
+                val audio = mutableSelectedAudioFormat.value
+                val (selector, mergeOutputFormat) = FormatCatalog.resolveDownload(choice, audio)
                 val request = DownloadRequest(
                     url = info.webpageUrl.ifBlank { mutableUrl.value },
                     webpageUrl = info.webpageUrl,
                     title = info.title,
                     thumbnail = info.thumbnail,
                     extractor = info.extractor,
-                    formatSelector = choice.selector,
+                    formatSelector = selector,
                     formatLabel = choice.title,
                     engine = info.engine,
                     mediaKind = choice.mediaKind,
                     directUrl = choice.directUrl ?: info.directUrl,
                     directExtension = choice.extension ?: info.extension,
-                    mergeOutputFormat = choice.mergeOutputFormat,
+                    mergeOutputFormat = mergeOutputFormat,
                     extractAudioM4A = choice.extractAudioM4A,
                 )
                 val task = repository.enqueue(request)

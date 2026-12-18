@@ -7,7 +7,12 @@ import java.net.Socket
 import kotlin.concurrent.thread
 
 /** Small loopback server used to test the real yt-dlp pipeline without internet access. */
-class LocalMediaServer(private val payload: ByteArray) : Closeable {
+class LocalMediaServer(
+    private val payload: ByteArray,
+    private val responseDelayMillis: Long = 0,
+    private val chunkSize: Int = payload.size,
+    private val chunkDelayMillis: Long = 0,
+) : Closeable {
     private val server = ServerSocket(0, 0, InetAddress.getByName("127.0.0.1"))
     val url: String = "http://127.0.0.1:${server.localPort}/sample.mp4"
     private val worker = thread(name = "local-media-server", isDaemon = true) {
@@ -30,6 +35,7 @@ class LocalMediaServer(private val payload: ByteArray) : Closeable {
             if (line.isEmpty()) break
         }
         if (method != "GET" && method != "HEAD") return
+        if (responseDelayMillis > 0) Thread.sleep(responseDelayMillis)
         val headers = buildString {
             append("HTTP/1.1 200 OK\r\n")
             append("Content-Type: video/mp4\r\n")
@@ -39,7 +45,20 @@ class LocalMediaServer(private val payload: ByteArray) : Closeable {
         }.toByteArray(Charsets.ISO_8859_1)
         socket.getOutputStream().apply {
             write(headers)
-            if (method == "GET") write(payload)
+            if (method == "GET") {
+                if (chunkDelayMillis > 0) {
+                    var offset = 0
+                    while (offset < payload.size) {
+                        val end = minOf(offset + chunkSize, payload.size)
+                        write(payload, offset, end - offset)
+                        flush()
+                        Thread.sleep(chunkDelayMillis)
+                        offset = end
+                    }
+                } else {
+                    write(payload)
+                }
+            }
             flush()
         }
     }

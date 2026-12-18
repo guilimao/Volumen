@@ -5,23 +5,34 @@ sys.modules cache takes precedence over sys.path after a runtime update.
 """
 
 import importlib
+import concurrent.futures
 import json
 import math
 import os
 import re
 import subprocess
 import sys
+import threading
 from urllib.parse import urlparse
 
 _ACTIVE_ARCHIVE = None
 _ACTIVE_GALLERY_DL_PATH = None
 _SELECTED_GALLERY_DL_PATH = None
+_ACTIVATION_LOCK = threading.RLock()
+_GALLERY_LOCK = threading.RLock()
+
+
+def _serialized_gallery(function):
+    def wrapped(*args, **kwargs):
+        with _GALLERY_LOCK:
+            return function(*args, **kwargs)
+    return wrapped
 IMAGE_EXTENSIONS = {"jpg", "jpeg", "jpe", "jfif", "png", "webp", "gif", "bmp"}
 
 
 def _emit(event):
     try:
-        from com.volumen.ytdlp import YtDlpEventBridge
+        from dev.volumen.ytdlp import YtDlpEventBridge
         YtDlpEventBridge.emit(json.dumps(event, ensure_ascii=False))
     except Exception:
         pass
@@ -29,7 +40,7 @@ def _emit(event):
 
 def _cancelled(token):
     try:
-        from com.volumen.ytdlp import YtDlpCancellation
+        from dev.volumen.ytdlp import YtDlpCancellation
         return YtDlpCancellation.isCancelled(token)
     except Exception:
         return False
@@ -38,22 +49,25 @@ def _cancelled(token):
 def _activate(archive_path):
     global _ACTIVE_ARCHIVE
     archive_path = os.path.abspath(archive_path)
-    if not os.path.isfile(archive_path):
-        raise RuntimeError("The selected yt-dlp runtime does not exist")
-    for name in list(sys.modules):
-        if name == "yt_dlp" or name.startswith("yt_dlp.") or name == "yt_dlp_ejs" or name.startswith("yt_dlp_ejs."):
-            del sys.modules[name]
-    if _ACTIVE_ARCHIVE:
-        while _ACTIVE_ARCHIVE in sys.path:
-            sys.path.remove(_ACTIVE_ARCHIVE)
-    sys.path.insert(0, archive_path)
-    _ACTIVE_ARCHIVE = archive_path
-    importlib.invalidate_caches()
+    with _ACTIVATION_LOCK:
+        if archive_path == _ACTIVE_ARCHIVE and "yt_dlp" in sys.modules:
+            return sys.modules["yt_dlp"]
+        if not os.path.isfile(archive_path):
+            raise RuntimeError("The selected yt-dlp runtime does not exist")
+        for name in list(sys.modules):
+            if name == "yt_dlp" or name.startswith("yt_dlp.") or name == "yt_dlp_ejs" or name.startswith("yt_dlp_ejs."):
+                del sys.modules[name]
+        if _ACTIVE_ARCHIVE:
+            while _ACTIVE_ARCHIVE in sys.path:
+                sys.path.remove(_ACTIVE_ARCHIVE)
+        sys.path.insert(0, archive_path)
+        _ACTIVE_ARCHIVE = archive_path
+        importlib.invalidate_caches()
 
-    import yt_dlp
-    if not os.path.abspath(yt_dlp.__file__).startswith(archive_path + os.sep):
-        raise RuntimeError("yt-dlp was not loaded from the selected runtime")
-    return yt_dlp
+        import yt_dlp
+        if not os.path.abspath(yt_dlp.__file__).startswith(archive_path + os.sep):
+            raise RuntimeError("yt-dlp was not loaded from the selected runtime")
+        return yt_dlp
 
 
 def _select_gallery_runtime(runtime_path):
@@ -64,26 +78,27 @@ def _select_gallery_runtime(runtime_path):
 def _activate_gallery_dl(runtime_path):
     global _ACTIVE_GALLERY_DL_PATH, _SELECTED_GALLERY_DL_PATH
     runtime_path = os.path.abspath(runtime_path) if runtime_path else None
-    if runtime_path == _ACTIVE_GALLERY_DL_PATH and "gallery_dl" in sys.modules:
-        return sys.modules["gallery_dl"]
-    if runtime_path and not os.path.isdir(runtime_path):
-        raise RuntimeError("The selected gallery-dl runtime does not exist")
-    for name in list(sys.modules):
-        if name == "gallery_dl" or name.startswith("gallery_dl."):
-            del sys.modules[name]
-    if _ACTIVE_GALLERY_DL_PATH:
-        while _ACTIVE_GALLERY_DL_PATH in sys.path:
-            sys.path.remove(_ACTIVE_GALLERY_DL_PATH)
-    if runtime_path:
-        sys.path.insert(0, runtime_path)
-    _ACTIVE_GALLERY_DL_PATH = runtime_path
-    _SELECTED_GALLERY_DL_PATH = runtime_path
-    importlib.invalidate_caches()
+    with _ACTIVATION_LOCK:
+        if runtime_path == _ACTIVE_GALLERY_DL_PATH and "gallery_dl" in sys.modules:
+            return sys.modules["gallery_dl"]
+        if runtime_path and not os.path.isdir(runtime_path):
+            raise RuntimeError("The selected gallery-dl runtime does not exist")
+        for name in list(sys.modules):
+            if name == "gallery_dl" or name.startswith("gallery_dl."):
+                del sys.modules[name]
+        if _ACTIVE_GALLERY_DL_PATH:
+            while _ACTIVE_GALLERY_DL_PATH in sys.path:
+                sys.path.remove(_ACTIVE_GALLERY_DL_PATH)
+        if runtime_path:
+            sys.path.insert(0, runtime_path)
+        _ACTIVE_GALLERY_DL_PATH = runtime_path
+        _SELECTED_GALLERY_DL_PATH = runtime_path
+        importlib.invalidate_caches()
 
-    import gallery_dl
-    if runtime_path and not os.path.abspath(gallery_dl.__file__).startswith(runtime_path + os.sep):
-        raise RuntimeError("gallery-dl was not loaded from the selected runtime")
-    return gallery_dl
+        import gallery_dl
+        if runtime_path and not os.path.abspath(gallery_dl.__file__).startswith(runtime_path + os.sep):
+            raise RuntimeError("gallery-dl was not loaded from the selected runtime")
+        return gallery_dl
 
 
 def _runtime_options(options):
@@ -102,7 +117,7 @@ def _runtime_options(options):
         "fragment_retries": 5,
         "extractor_retries": 2,
         "concurrent_fragment_downloads": 3,
-        "http_chunk_size": 10 * 1024 * 1024,
+        "http_chunk_size": 1024 * 1024,
         "remote_components": {},
     }
     if runtime:
@@ -355,21 +370,26 @@ def inspect_media(options_json):
     yt_error = None
     yt_info = None
     yt_payload = None
-    try:
-        payload = inspect(options_json)
-        parsed = json.loads(payload)
-        yt_info = parsed
-        yt_payload = payload
-        if not _has_media_result(parsed):
-            yt_error = "no downloadable media"
-        elif not _needs_gallery_discovery(parsed):
-            return payload
-    except Exception as error:
-        yt_error = str(error)
-        _emit({"type": "log", "task_id": "inspect", "level": "warning", "message": f"yt-dlp: {yt_error}"[:4000]})
-    try:
-        gallery_info = _gallery_info(options["url"])
-    except Exception as gallery_error:
+    gallery_error = None
+    gallery_info = None
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+        yt_future = executor.submit(inspect, options_json)
+        gallery_future = executor.submit(_gallery_info, options["url"])
+        try:
+            yt_payload = yt_future.result()
+            yt_info = json.loads(yt_payload)
+            if not _has_media_result(yt_info):
+                yt_error = "no downloadable media"
+        except Exception as error:
+            yt_error = str(error)
+            _emit({"type": "log", "task_id": "inspect", "level": "warning", "message": f"yt-dlp: {yt_error}"[:4000]})
+        try:
+            gallery_info = gallery_future.result()
+        except Exception as error:
+            gallery_error = error
+    if yt_info is not None and _has_media_result(yt_info) and not _needs_gallery_discovery(yt_info):
+        return yt_payload
+    if gallery_error is not None:
         if yt_info is not None and _has_media_result(yt_info):
             return yt_payload
         yt_code, yt_message = _classify_error(yt_error)
@@ -398,6 +418,7 @@ def inspect_media(options_json):
     return json.dumps(gallery_info, ensure_ascii=False)
 
 
+@_serialized_gallery
 def _gallery_discover(url, token=None, private=False):
     _activate_gallery_dl(_SELECTED_GALLERY_DL_PATH)
     from gallery_dl import config, extractor
@@ -623,6 +644,7 @@ def _canonicalize_image(path):
     return target
 
 
+@_serialized_gallery
 def _download_images(options, token, url):
     _activate_gallery_dl(options.get("gallery_dl_path"))
     from gallery_dl import config, version

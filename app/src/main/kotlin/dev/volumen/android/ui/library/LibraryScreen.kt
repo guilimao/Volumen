@@ -94,6 +94,22 @@ fun LibraryScreen(viewModel: LibraryViewModel = hiltViewModel(), initialTaskId: 
                 }
             }
         }
+        if (conversionState.running) {
+            item {
+                Card(colors = androidx.compose.material3.CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(conversionState.status ?: "正在转换…")
+                        conversionState.progress?.let { progress ->
+                            LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
+                        } ?: LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        TextButton(onClick = viewModel::cancelConversion) { Text("取消") }
+                    }
+                }
+            }
+        }
         if (completed.isEmpty()) {
             item {
                 Card(colors = androidx.compose.material3.CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
@@ -219,24 +235,6 @@ fun LibraryScreen(viewModel: LibraryViewModel = hiltViewModel(), initialTaskId: 
                 },
             )
         }
-    }
-
-    if (conversionState.running) {
-        AlertDialog(
-            onDismissRequest = {},
-            title = { Text("正在处理媒体") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(conversionState.status ?: "正在转换…")
-                    conversionState.progress?.let { progress ->
-                        LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
-                    } ?: LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = viewModel::cancelConversion) { Text("取消") }
-            },
-        )
     }
 
     deleteTarget?.let { task ->

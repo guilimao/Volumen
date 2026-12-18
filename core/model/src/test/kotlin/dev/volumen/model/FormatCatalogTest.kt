@@ -40,6 +40,8 @@ class FormatCatalogTest {
         val group = FormatCatalog.build(info, true).first()
         assertEquals(listOf("format:1080", "format:720", "format:360", "format:unknown"), group.customChoices.map { it.id })
         assertTrue(group.customChoices.last().title.contains("未知分辨率"))
+        assertTrue(group.customChoices.first { it.id == "format:720" }.needsAudio)
+        assertTrue(!group.customChoices.first { it.id == "format:1080" }.needsAudio)
     }
 
     @Test
@@ -57,5 +59,28 @@ class FormatCatalogTest {
         val choice = FormatCatalog.defaultChoice(info, FormatCatalog.build(info, true), QualityMode.COMPATIBLE)
         assertEquals("gallery:all", choice?.id)
         assertEquals(MediaKind.GALLERY, choice?.mediaKind)
+    }
+
+    @Test
+    fun `video only custom format merges selected audio`() {
+        val video = FormatChoice(
+            id = "format:v",
+            category = FormatCategory.VIDEO,
+            title = "720p",
+            subtitle = "",
+            selector = "v",
+            mediaKind = MediaKind.VIDEO,
+            needsAudio = true,
+        )
+        val audio = FormatChoice(
+            id = "format:a",
+            category = FormatCategory.AUDIO,
+            title = "M4A",
+            subtitle = "",
+            selector = "a",
+            mediaKind = MediaKind.AUDIO,
+        )
+        assertEquals("v+a" to "mkv", FormatCatalog.resolveDownload(video, audio))
+        assertEquals("v" to null, FormatCatalog.resolveDownload(video, null))
     }
 }

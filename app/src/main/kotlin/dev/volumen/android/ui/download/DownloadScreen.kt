@@ -74,6 +74,7 @@ fun DownloadScreen(viewModel: DownloadViewModel, onOpenTask: (String) -> Unit) {
     val media by viewModel.media.collectAsStateWithLifecycle()
     val formatGroups by viewModel.formatGroups.collectAsStateWithLifecycle()
     val selectedFormat by viewModel.selectedFormat.collectAsStateWithLifecycle()
+    val selectedAudioFormat by viewModel.selectedAudioFormat.collectAsStateWithLifecycle()
     val selectedCategory by viewModel.selectedCategory.collectAsStateWithLifecycle()
     val customExpanded by viewModel.customExpanded.collectAsStateWithLifecycle()
     val inspecting by viewModel.inspecting.collectAsStateWithLifecycle()
@@ -142,11 +143,13 @@ fun DownloadScreen(viewModel: DownloadViewModel, onOpenTask: (String) -> Unit) {
                     info = info,
                     formatGroups = formatGroups,
                     selectedFormat = selectedFormat,
+                    selectedAudioFormat = selectedAudioFormat,
                     selectedCategory = selectedCategory,
                     customExpanded = customExpanded,
                     enqueuing = enqueuing,
                     onCategory = viewModel::selectCategory,
                     onFormat = viewModel::selectFormat,
+                    onAudioFormat = viewModel::selectAudioFormat,
                     onToggleCustom = viewModel::toggleCustomFormats,
                     onDownload = viewModel::download,
                 )
@@ -189,11 +192,13 @@ private fun MediaPreviewCard(
     info: MediaInfo,
     formatGroups: List<FormatGroup>,
     selectedFormat: FormatChoice?,
+    selectedAudioFormat: FormatChoice?,
     selectedCategory: FormatCategory?,
     customExpanded: Boolean,
     enqueuing: Boolean,
     onCategory: (FormatCategory) -> Unit,
     onFormat: (FormatChoice) -> Unit,
+    onAudioFormat: (FormatChoice) -> Unit,
     onToggleCustom: () -> Unit,
     onDownload: () -> Unit,
 ) {
@@ -251,10 +256,12 @@ private fun MediaPreviewCard(
             FormatSelectionSection(
                 groups = formatGroups,
                 selectedFormat = selectedFormat,
+                selectedAudioFormat = selectedAudioFormat,
                 selectedCategory = selectedCategory,
                 customExpanded = customExpanded,
                 onCategory = onCategory,
                 onFormat = onFormat,
+                onAudioFormat = onAudioFormat,
                 onToggleCustom = onToggleCustom,
             )
             Button(onClick = onDownload, enabled = !enqueuing, modifier = Modifier.fillMaxWidth()) {
@@ -280,10 +287,12 @@ private fun MediaPreviewCard(
 private fun FormatSelectionSection(
     groups: List<FormatGroup>,
     selectedFormat: FormatChoice?,
+    selectedAudioFormat: FormatChoice?,
     selectedCategory: FormatCategory?,
     customExpanded: Boolean,
     onCategory: (FormatCategory) -> Unit,
     onFormat: (FormatChoice) -> Unit,
+    onAudioFormat: (FormatChoice) -> Unit,
     onToggleCustom: () -> Unit,
 ) {
     if (groups.isEmpty()) return
@@ -305,6 +314,13 @@ private fun FormatSelectionSection(
             }
             if (customExpanded) {
                 group.customChoices.forEach { choice -> FormatChoiceRow(choice, selectedFormat?.id == choice.id, onFormat) }
+                val audioGroup = groups.firstOrNull { it.category == FormatCategory.AUDIO }
+                if (group.category == FormatCategory.VIDEO && selectedFormat?.needsAudio == true && audioGroup != null) {
+                    Text("音轨", style = MaterialTheme.typography.labelLarge)
+                    audioGroup.customChoices.forEach { choice ->
+                        FormatChoiceRow(choice, selectedAudioFormat?.id == choice.id, onAudioFormat)
+                    }
+                }
             }
         }
     }

@@ -33,6 +33,8 @@ import dev.volumen.android.ui.download.DownloadViewModel
 import dev.volumen.android.ui.library.LibraryScreen
 import dev.volumen.android.ui.settings.SettingsScreen
 
+private const val DOWNLOAD_ROUTE = "download"
+
 private data class Destination(
     val route: String,
     val label: String,
@@ -41,7 +43,7 @@ private data class Destination(
 )
 
 private val destinations = listOf(
-    Destination("download", "下载", Icons.Filled.Download, Icons.Outlined.Download),
+    Destination(DOWNLOAD_ROUTE, "下载", Icons.Filled.Download, Icons.Outlined.Download),
     Destination("library", "媒体库", Icons.Filled.VideoLibrary, Icons.Outlined.VideoLibrary),
     Destination("settings", "设置", Icons.Filled.Settings, Icons.Outlined.Settings),
 )
@@ -64,10 +66,20 @@ fun VolumenApp(sharedUrl: String? = null) {
                     NavigationBarItem(
                         selected = selected,
                         onClick = {
-                            navController.navigate(destination.route) {
-                                popUpTo(navController.graph.startDestinationId) { saveState = true }
-                                launchSingleTop = true
-                                restoreState = true
+                            if (destination.route == DOWNLOAD_ROUTE) {
+                                // Pop back to the original entry so its ViewModel state is retained.
+                                // Restoring the start destination can instead restore the tab we left.
+                                navController.popBackStack(
+                                    DOWNLOAD_ROUTE,
+                                    inclusive = false,
+                                    saveState = true,
+                                )
+                            } else {
+                                navController.navigate(destination.route) {
+                                    popUpTo(navController.graph.startDestinationId) { saveState = true }
+                                    launchSingleTop = true
+                                    restoreState = true
+                                }
                             }
                         },
                         icon = {
@@ -81,7 +93,7 @@ fun VolumenApp(sharedUrl: String? = null) {
     ) { innerPadding ->
         NavHost(
             navController = navController,
-            startDestination = "download",
+            startDestination = DOWNLOAD_ROUTE,
             modifier = Modifier.padding(innerPadding),
         ) {
             composable("download") {

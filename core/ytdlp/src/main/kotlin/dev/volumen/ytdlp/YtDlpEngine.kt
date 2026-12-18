@@ -106,31 +106,27 @@ class YtDlpEngine @Inject constructor(
 
     suspend fun inspect(url: String, installation: RuntimeInstallation): MediaInfo {
         validateUrl(url)
-        val result = mutex.withLock {
-            val options = EngineInspectOptions(
-                url = url,
-                archivePath = installation.archive.absolutePath,
-                quickJsPath = nativePath("libqjs.so"),
-                ffmpegPath = nativePath("libffmpeg.so"),
-                galleryDlPath = galleryDlRuntimes.get().activeInstallation()?.directory?.absolutePath,
-            )
-            callPython("inspect_media", json.encodeToString(EngineInspectOptions.serializer(), options))
-        }
+        val options = EngineInspectOptions(
+            url = url,
+            archivePath = installation.archive.absolutePath,
+            quickJsPath = nativePath("libqjs.so"),
+            ffmpegPath = nativePath("libffmpeg.so"),
+            galleryDlPath = galleryDlRuntimes.get().activeInstallation()?.directory?.absolutePath,
+        )
+        val result = callPython("inspect_media", json.encodeToString(EngineInspectOptions.serializer(), options))
         return parseMediaInfo(result)
     }
 
     suspend fun download(options: EngineDownloadOptions, token: String): EngineDownloadResult {
         validateUrl(options.url)
-        val result = mutex.withLock {
-            val effectiveOptions = options.copy(
-                galleryDlPath = galleryDlRuntimes.get().activeInstallation()?.directory?.absolutePath,
-            )
-            callPython(
-                "download_media",
-                json.encodeToString(EngineDownloadOptions.serializer(), effectiveOptions),
-                token,
-            )
-        }
+        val effectiveOptions = options.copy(
+            galleryDlPath = galleryDlRuntimes.get().activeInstallation()?.directory?.absolutePath,
+        )
+        val result = callPython(
+            "download_media",
+            json.encodeToString(EngineDownloadOptions.serializer(), effectiveOptions),
+            token,
+        )
         val objectResult = json.parseToJsonElement(result).jsonObject
         val files = (objectResult["files"] as? JsonArray)?.map { it.jsonPrimitive.content }
             ?: listOf(objectResult.getValue("file_path").jsonPrimitive.content)

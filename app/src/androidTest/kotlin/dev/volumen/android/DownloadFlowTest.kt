@@ -14,6 +14,7 @@ import dev.volumen.model.DownloadRequest
 import dev.volumen.model.DownloadStatus
 import dev.volumen.model.MediaKind
 import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.runBlocking
@@ -86,6 +87,53 @@ class DownloadFlowTest {
                 assertEquals(MediaKind.VIDEO, media.kind)
                 assertTrue(media.exists)
                 finished.outputUri?.let { context.contentResolver.delete(android.net.Uri.parse(it), null, null) }
+                entryPoint.downloadRepository().delete(task.id)
+            }
+        }
+    }
+
+    @Test
+    fun persistsIntermediateDownloadProgress() = runBlocking {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        instrumentation.uiAutomation.executeShellCommand(
+            "pm grant ${context.packageName} android.permission.POST_NOTIFICATIONS",
+        ).close()
+        val entryPoint = EntryPointAccessors.fromApplication(context, EngineEntryPoint::class.java)
+        val sample = instrumentation.context.assets.open("sample.mp4").use { it.readBytes() }
+        val payload = ByteArray(sample.size * 512) { index -> sample[index % sample.size] }
+        ActivityScenario.launch(MainActivity::class.java).use {
+            LocalMediaServer(payload, chunkSize = 64 * 1024, chunkDelayMillis = 100).use { server ->
+                val task = entryPoint.downloadRepository().enqueue(
+                    DownloadRequest(
+                        url = server.url,
+                        formatSelector = "best",
+                        formatLabel = "Progress test",
+                        title = "Progress test",
+                    ),
+                )
+                DownloadService.start(context, DownloadService.ACTION_ENQUEUE, task.id)
+                var sawIntermediate = false
+                val observed = mutableListOf<String>()
+                val finished = withTimeout(30_000) {
+                    entryPoint.downloadRepository().observeTasks()
+                        .map { tasks -> tasks.firstOrNull { it.id == task.id } }
+                        .filterNotNull()
+                        .onEach { candidate ->
+                            val progress = candidate.progress
+                            val fraction = progress.fraction
+                            observed += "${candidate.status}:${progress.downloadedBytes}/${progress.totalBytes}"
+                            if (candidate.status == DownloadStatus.RUNNING &&
+                                progress.downloadedBytes > 0 &&
+                                fraction != null && fraction < 1f
+                            ) {
+                                sawIntermediate = true
+                            }
+                        }
+                        .first { it.status in setOf(DownloadStatus.COMPLETED, DownloadStatus.FAILED, DownloadStatus.CANCELLED) }
+                }
+                assertTrue("observed=$observed", sawIntermediate)
+                finished.outputs.forEach { context.contentResolver.delete(android.net.Uri.parse(it.uri), null, null) }
                 entryPoint.downloadRepository().delete(task.id)
             }
         }
