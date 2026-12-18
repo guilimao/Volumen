@@ -48,6 +48,10 @@ Room 中保存多个 `DownloadOutput`。
 `ACCESS_DENIED`、`RATE_LIMITED`、`NETWORK` 等结构化错误，Binder 传递错误码与
 用户可读文本，UI 不再直接显示 runtime traceback。
 
+格式发现以 yt-dlp 为主；无声视频、无可用格式或图片/GIF 结果会补充查询
+gallery-dl，并合并真实发现的 items。自定义列表展示 yt-dlp 原始格式，分辨率
+未知但 URL/编码元数据有效的视频格式会显示“未知分辨率”并排在已知分辨率之后。
+
 ## 3. 下载状态机
 
 ```text

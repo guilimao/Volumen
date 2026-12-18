@@ -5,10 +5,14 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import dagger.hilt.android.EntryPointAccessors
+import dev.volumen.android.ui.library.LibraryMediaResolver
+import dev.volumen.android.ui.library.withLegacyOutput
 import dev.volumen.downloader.DownloadService
 import dev.volumen.downloader.EngineEntryPoint
+import dev.volumen.model.FormatCatalog
 import dev.volumen.model.DownloadRequest
 import dev.volumen.model.DownloadStatus
+import dev.volumen.model.MediaKind
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -39,13 +43,20 @@ class DownloadFlowTest {
             LocalMediaServer(instrumentation.context.assets.open("sample.mp4").use { it.readBytes() }).use { server ->
                 val info = withTimeout(30_000) { entryPoint.engineGateway().inspect(server.url) }
                 assertTrue(info.title.contains("sample", ignoreCase = true))
+                val customFormat = FormatCatalog.build(info, ffmpegAvailable = true)
+                    .flatMap { it.choices + it.customChoices }
+                    .firstOrNull { it.id.startsWith("format:") }
+                val format = customFormat ?: throw AssertionError("No custom format")
 
                 val task = entryPoint.downloadRepository().enqueue(
                     DownloadRequest(
                         url = server.url,
-                        formatSelector = "best",
-                        formatLabel = "Local test",
+                        formatSelector = format.selector,
+                        formatLabel = format.title,
                         title = info.title,
+                        mediaKind = format.mediaKind,
+                        mergeOutputFormat = format.mergeOutputFormat,
+                        extractAudioM4A = format.extractAudioM4A,
                     ),
                 )
                 DownloadService.start(context, DownloadService.ACTION_ENQUEUE, task.id)
@@ -65,6 +76,15 @@ class DownloadFlowTest {
                 }
                 assertEquals(finished.error, DownloadStatus.COMPLETED, finished.status)
                 assertNotNull(finished.outputUri)
+                val legacy = finished.copy(
+                    outputs = emptyList(),
+                    outputName = finished.outputName,
+                    outputUri = finished.outputUri,
+                ).withLegacyOutput()
+                assertEquals(1, legacy.outputs.size)
+                val media = LibraryMediaResolver.inspect(context, legacy, legacy.outputs.single())
+                assertEquals(MediaKind.VIDEO, media.kind)
+                assertTrue(media.exists)
                 finished.outputUri?.let { context.contentResolver.delete(android.net.Uri.parse(it), null, null) }
                 entryPoint.downloadRepository().delete(task.id)
             }

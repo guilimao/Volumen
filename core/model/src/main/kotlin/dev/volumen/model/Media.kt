@@ -41,11 +41,15 @@ data class MediaFormat(
     val bitrate: Double? = null,
     val note: String? = null,
     val protocol: String? = null,
+    val resolution: String? = null,
     val available: Boolean = true,
 ) {
     val hasVideo: Boolean get() = !videoCodec.isNullOrBlank() && videoCodec != "none"
     val hasAudio: Boolean get() = !audioCodec.isNullOrBlank() && audioCodec != "none"
     val isProgressive: Boolean get() = hasVideo && hasAudio
+    val hasKnownResolution: Boolean
+        get() = height != null || !resolution.isNullOrBlank() &&
+            resolution.lowercase() !in setOf("none", "unknown", "audio only")
 }
 
 enum class FormatCategory(val label: String) {
@@ -64,11 +68,14 @@ data class FormatChoice(
     val mergeOutputFormat: String? = null,
     val extractAudioM4A: Boolean = false,
     val sizeBytes: Long? = null,
+    val directUrl: String? = null,
+    val extension: String? = null,
 )
 
 data class FormatGroup(
     val category: FormatCategory,
     val choices: List<FormatChoice>,
+    val customChoices: List<FormatChoice> = emptyList(),
 )
 
 object FormatCatalog {
@@ -85,7 +92,7 @@ object FormatCatalog {
                     id = "managed:best",
                     category = FormatCategory.VIDEO,
                     title = "最佳画质",
-                    subtitle = "自动选择最佳视频与音频，合并为 MKV",
+                    subtitle = "自动",
                     selector = "managed:best",
                     mediaKind = MediaKind.VIDEO,
                     mergeOutputFormat = "mkv",
@@ -94,30 +101,34 @@ object FormatCatalog {
                     id = "managed:compatible",
                     category = FormatCategory.VIDEO,
                     title = "兼容 MP4",
-                    subtitle = "优先 MP4/M4A，适合分享与播放",
+                    subtitle = "MP4",
                     selector = "managed:compatible",
                     mediaKind = MediaKind.VIDEO,
                     mergeOutputFormat = "mp4",
                 )
             }
-            choices += videoFormats
-                .filter { it.isProgressive }
-                .sortedWith(compareByDescending<MediaFormat> { it.height ?: 0 }.thenByDescending { it.bitrate ?: 0.0 })
-                .distinctBy { "${it.height}:${it.extension}:${it.videoCodec}" }
-                .take(4)
+            val customChoices = videoFormats
+                .sortedWith(
+                    compareByDescending<MediaFormat> { it.hasKnownResolution }
+                        .thenByDescending { it.height ?: 0 }
+                        .thenByDescending { it.bitrate ?: 0.0 }
+                        .thenBy { it.formatId },
+                )
                 .map { format ->
                     FormatChoice(
                         id = "format:${format.formatId}",
                         category = FormatCategory.VIDEO,
                         title = formatLabel(format),
-                        subtitle = listOfNotNull(format.videoCodec, format.audioCodec, format.sizeBytes?.let(::formatSize))
-                            .joinToString(" · "),
+                        subtitle = formatDetails(format),
                         selector = format.formatId,
                         mediaKind = MediaKind.VIDEO,
                         sizeBytes = format.sizeBytes,
+                        extension = format.extension,
                     )
                 }
-            if (choices.isNotEmpty()) groups += FormatGroup(FormatCategory.VIDEO, choices)
+            if (choices.isNotEmpty() || customChoices.isNotEmpty()) {
+                groups += FormatGroup(FormatCategory.VIDEO, choices, customChoices)
+            }
         }
 
         if (audioFormats.isNotEmpty()) {
@@ -126,7 +137,7 @@ object FormatCatalog {
                 id = "managed:audio-original",
                 category = FormatCategory.AUDIO,
                 title = "原始音频",
-                subtitle = "保留平台提供的音频格式，不转码",
+                subtitle = "不转码",
                 selector = "managed:audio-original",
                 mediaKind = MediaKind.AUDIO,
             )
@@ -135,30 +146,28 @@ object FormatCatalog {
                     id = "managed:audio-m4a",
                     category = FormatCategory.AUDIO,
                     title = "音频 M4A",
-                    subtitle = "提取音轨并转换为 AAC M4A",
+                    subtitle = "AAC",
                     selector = "managed:audio-m4a",
                     mediaKind = MediaKind.AUDIO,
                     extractAudioM4A = true,
                 )
             }
-            choices += audioFormats
+            val customChoices = audioFormats
                 .filter { !it.hasVideo }
-                .sortedWith(compareByDescending<MediaFormat> { it.bitrate ?: 0.0 }.thenBy { it.extension })
-                .distinctBy { it.extension to it.audioCodec }
-                .take(3)
+                .sortedWith(compareByDescending<MediaFormat> { it.bitrate ?: 0.0 }.thenBy { it.extension }.thenBy { it.formatId })
                 .map { format ->
                     FormatChoice(
                         id = "format:${format.formatId}",
                         category = FormatCategory.AUDIO,
                         title = "${format.extension.uppercase()} 音频",
-                        subtitle = listOfNotNull(format.audioCodec, format.sizeBytes?.let(::formatSize))
-                            .joinToString(" · "),
+                        subtitle = formatDetails(format),
                         selector = format.formatId,
                         mediaKind = MediaKind.AUDIO,
                         sizeBytes = format.sizeBytes,
+                        extension = format.extension,
                     )
                 }
-            groups += FormatGroup(FormatCategory.AUDIO, choices)
+            groups += FormatGroup(FormatCategory.AUDIO, choices, customChoices)
         }
 
         if (info.items.isNotEmpty()) {
@@ -168,13 +177,13 @@ object FormatCatalog {
                         id = "gallery:all",
                         category = FormatCategory.IMAGE,
                         title = "下载全部 ${info.items.size} 项",
-                        subtitle = "按原始顺序保存全部图片",
+                        subtitle = "",
                         selector = "gallery",
                         mediaKind = MediaKind.GALLERY,
                     ),
                 )
             } else {
-                info.items.take(6).map { item ->
+                info.items.map { item ->
                     FormatChoice(
                         id = "image:${item.id}",
                         category = FormatCategory.IMAGE,
@@ -186,6 +195,8 @@ object FormatCatalog {
                         selector = "direct",
                         mediaKind = if (item.extension.equals("gif", ignoreCase = true)) MediaKind.GIF else MediaKind.IMAGE,
                         sizeBytes = item.sizeBytes,
+                        directUrl = item.url,
+                        extension = item.extension,
                     )
                 }
             }
@@ -198,13 +209,29 @@ object FormatCatalog {
     fun defaultChoice(info: MediaInfo, groups: List<FormatGroup>, preferredQuality: QualityMode): FormatChoice? {
         if (info.isImage) return groups.firstOrNull { it.category == FormatCategory.IMAGE }?.choices?.firstOrNull()
         if (info.kind == MediaKind.AUDIO) return groups.firstOrNull { it.category == FormatCategory.AUDIO }?.choices?.firstOrNull()
-        val video = groups.firstOrNull { it.category == FormatCategory.VIDEO }?.choices.orEmpty()
+        val videoGroup = groups.firstOrNull { it.category == FormatCategory.VIDEO }
+        val video = videoGroup?.choices.orEmpty()
         val preferred = if (preferredQuality == QualityMode.BEST) "managed:best" else "managed:compatible"
-        return video.firstOrNull { it.id == preferred } ?: video.firstOrNull()
+        return video.firstOrNull { it.id == preferred } ?: video.firstOrNull() ?: videoGroup?.customChoices?.firstOrNull()
     }
 
-    private fun formatLabel(format: MediaFormat): String =
-        listOfNotNull(format.height?.let { "${it}p" }, format.extension.uppercase()).joinToString(" ")
+    private fun formatLabel(format: MediaFormat): String {
+        val resolution = format.resolution
+            ?.takeUnless { it.isBlank() || it.lowercase() in setOf("none", "unknown", "audio only") }
+            ?: format.height?.let { "${it}p" }
+            ?: format.width?.let { "${it}×?" }
+            ?: "未知分辨率"
+        return "$resolution ${format.extension.uppercase()}"
+    }
+
+    private fun formatDetails(format: MediaFormat): String = listOfNotNull(
+        format.fps?.let { "${it}fps" },
+        format.videoCodec?.takeUnless { it == "none" },
+        format.audioCodec?.takeUnless { it == "none" } ?: if (format.hasVideo) "无音轨" else null,
+        format.sizeBytes?.let(::formatSize),
+        format.note,
+        format.protocol,
+    ).joinToString(" · ")
 
     private fun formatSize(bytes: Long): String = when {
         bytes >= 1024L * 1024 * 1024 -> String.format(java.util.Locale.US, "%.1f GB", bytes / 1024.0 / 1024 / 1024)

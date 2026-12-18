@@ -20,8 +20,26 @@ class FormatCatalogTest {
         val groups = FormatCatalog.build(info, ffmpegAvailable = true)
         assertEquals(listOf(FormatCategory.VIDEO, FormatCategory.AUDIO), groups.map { it.category })
         assertTrue(groups[0].choices.any { it.id == "managed:best" })
-        assertTrue(groups[0].choices.none { it.id == "format:drm" })
-        assertTrue(groups[1].choices.any { it.id == "format:a1" })
+        assertTrue(groups[0].customChoices.none { it.id == "format:drm" })
+        assertTrue(groups[1].customChoices.any { it.id == "format:a1" })
+    }
+
+    @Test
+    fun `custom list keeps all usable formats and sorts unknown resolution last`() {
+        val info = MediaInfo(
+            id = "1",
+            title = "Media",
+            webpageUrl = "https://example.com",
+            formats = listOf(
+                MediaFormat("unknown", "mp4", videoCodec = "h264", audioCodec = "none", resolution = "none"),
+                MediaFormat("360", "mp4", height = 360, videoCodec = "h264", audioCodec = "aac"),
+                MediaFormat("1080", "mp4", height = 1080, videoCodec = "h264", audioCodec = "aac"),
+                MediaFormat("720", "mp4", height = 720, videoCodec = "h264", audioCodec = "none"),
+            ),
+        )
+        val group = FormatCatalog.build(info, true).first()
+        assertEquals(listOf("format:1080", "format:720", "format:360", "format:unknown"), group.customChoices.map { it.id })
+        assertTrue(group.customChoices.last().title.contains("未知分辨率"))
     }
 
     @Test

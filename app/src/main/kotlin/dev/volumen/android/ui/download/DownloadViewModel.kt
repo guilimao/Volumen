@@ -57,6 +57,8 @@ class DownloadViewModel @Inject constructor(
     val selectedFormat: StateFlow<FormatChoice?> = mutableSelectedFormat.asStateFlow()
     private val mutableSelectedCategory = MutableStateFlow<FormatCategory?>(null)
     val selectedCategory: StateFlow<FormatCategory?> = mutableSelectedCategory.asStateFlow()
+    private val mutableCustomExpanded = MutableStateFlow(false)
+    val customExpanded: StateFlow<Boolean> = mutableCustomExpanded.asStateFlow()
 
     val tasks: StateFlow<List<DownloadTask>> = repository.observeTasks()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
@@ -71,6 +73,7 @@ class DownloadViewModel @Inject constructor(
         mutableUrl.value = value
         mutableMedia.value = null
         mutableError.value = null
+        mutableCustomExpanded.value = false
     }
 
     fun importUrl(value: String) {
@@ -101,6 +104,7 @@ class DownloadViewModel @Inject constructor(
                     mutableFormatGroups.value = groups
                     mutableSelectedFormat.value = selected
                     mutableSelectedCategory.value = selected.category
+                    mutableCustomExpanded.value = false
                     mutableMedia.value = info
                     mutableUrl.value = candidate
                 }
@@ -117,18 +121,22 @@ class DownloadViewModel @Inject constructor(
 
     fun selectCategory(category: FormatCategory) {
         mutableSelectedCategory.value = category
+        mutableCustomExpanded.value = false
         val current = mutableSelectedFormat.value
         if (current == null || current.category != category) {
             mutableSelectedFormat.value = mutableFormatGroups.value
                 .firstOrNull { it.category == category }
-                ?.choices
-                ?.firstOrNull()
+                ?.let { group -> group.choices.firstOrNull() ?: group.customChoices.firstOrNull() }
         }
     }
 
     fun selectFormat(choice: FormatChoice) {
         mutableSelectedFormat.value = choice
         mutableSelectedCategory.value = choice.category
+    }
+
+    fun toggleCustomFormats() {
+        mutableCustomExpanded.value = !mutableCustomExpanded.value
     }
 
     fun download() {
@@ -149,8 +157,8 @@ class DownloadViewModel @Inject constructor(
                     formatLabel = choice.title,
                     engine = info.engine,
                     mediaKind = choice.mediaKind,
-                    directUrl = info.directUrl,
-                    directExtension = info.extension,
+                    directUrl = choice.directUrl ?: info.directUrl,
+                    directExtension = choice.extension ?: info.extension,
                     mergeOutputFormat = choice.mergeOutputFormat,
                     extractAudioM4A = choice.extractAudioM4A,
                 )

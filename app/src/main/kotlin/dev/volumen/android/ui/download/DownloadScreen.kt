@@ -75,6 +75,7 @@ fun DownloadScreen(viewModel: DownloadViewModel, onOpenTask: (String) -> Unit) {
     val formatGroups by viewModel.formatGroups.collectAsStateWithLifecycle()
     val selectedFormat by viewModel.selectedFormat.collectAsStateWithLifecycle()
     val selectedCategory by viewModel.selectedCategory.collectAsStateWithLifecycle()
+    val customExpanded by viewModel.customExpanded.collectAsStateWithLifecycle()
     val inspecting by viewModel.inspecting.collectAsStateWithLifecycle()
     val enqueuing by viewModel.enqueuing.collectAsStateWithLifecycle()
     val error by viewModel.error.collectAsStateWithLifecycle()
@@ -142,9 +143,11 @@ fun DownloadScreen(viewModel: DownloadViewModel, onOpenTask: (String) -> Unit) {
                     formatGroups = formatGroups,
                     selectedFormat = selectedFormat,
                     selectedCategory = selectedCategory,
+                    customExpanded = customExpanded,
                     enqueuing = enqueuing,
                     onCategory = viewModel::selectCategory,
                     onFormat = viewModel::selectFormat,
+                    onToggleCustom = viewModel::toggleCustomFormats,
                     onDownload = viewModel::download,
                 )
             }
@@ -187,12 +190,14 @@ private fun MediaPreviewCard(
     formatGroups: List<FormatGroup>,
     selectedFormat: FormatChoice?,
     selectedCategory: FormatCategory?,
+    customExpanded: Boolean,
     enqueuing: Boolean,
     onCategory: (FormatCategory) -> Unit,
     onFormat: (FormatChoice) -> Unit,
+    onToggleCustom: () -> Unit,
     onDownload: () -> Unit,
 ) {
-    val imageMode = info.isImage
+    val imageMode = info.isImage || selectedFormat?.category == FormatCategory.IMAGE
     val previewModel = if (imageMode) {
         info.directUrl ?: info.items.firstOrNull()?.url ?: info.thumbnail
     } else {
@@ -247,8 +252,10 @@ private fun MediaPreviewCard(
                 groups = formatGroups,
                 selectedFormat = selectedFormat,
                 selectedCategory = selectedCategory,
+                customExpanded = customExpanded,
                 onCategory = onCategory,
                 onFormat = onFormat,
+                onToggleCustom = onToggleCustom,
             )
             Button(onClick = onDownload, enabled = !enqueuing, modifier = Modifier.fillMaxWidth()) {
                 if (enqueuing) {
@@ -274,39 +281,59 @@ private fun FormatSelectionSection(
     groups: List<FormatGroup>,
     selectedFormat: FormatChoice?,
     selectedCategory: FormatCategory?,
+    customExpanded: Boolean,
     onCategory: (FormatCategory) -> Unit,
     onFormat: (FormatChoice) -> Unit,
+    onToggleCustom: () -> Unit,
 ) {
     if (groups.isEmpty()) return
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text("可用格式", style = MaterialTheme.typography.labelLarge)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             groups.forEach { group ->
                 FilterChip(
                     selected = selectedCategory == group.category,
                     onClick = { onCategory(group.category) },
-                    label = { Text("${group.category.label} (${group.choices.size})") },
+                    label = { Text("${group.category.label} (${group.choices.size + group.customChoices.size})") },
                 )
             }
         }
-        groups.firstOrNull { it.category == selectedCategory }?.choices?.forEach { choice ->
-            val selected = selectedFormat?.id == choice.id
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = if (selected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceVariant,
-                border = if (selected) BorderStroke(1.dp, MaterialTheme.colorScheme.secondary) else null,
-                modifier = Modifier.fillMaxWidth().clickable { onFormat(choice) },
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    RadioButton(selected = selected, onClick = null)
-                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(choice.title, style = MaterialTheme.typography.bodyMedium)
-                        Text(choice.subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
+        val group = groups.firstOrNull { it.category == selectedCategory }
+        group?.choices?.forEach { choice -> FormatChoiceRow(choice, selectedFormat?.id == choice.id, onFormat) }
+        if (group != null && group.customChoices.isNotEmpty()) {
+            TextButton(onClick = onToggleCustom) {
+                Text(if (customExpanded) "收起自定义格式" else "自定义格式（${group.customChoices.size}）")
+            }
+            if (customExpanded) {
+                group.customChoices.forEach { choice -> FormatChoiceRow(choice, selectedFormat?.id == choice.id, onFormat) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FormatChoiceRow(choice: FormatChoice, selected: Boolean, onSelect: (FormatChoice) -> Unit) {
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = if (selected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+        border = if (selected) BorderStroke(1.dp, MaterialTheme.colorScheme.secondary) else null,
+        modifier = Modifier.fillMaxWidth().clickable { onSelect(choice) },
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            RadioButton(selected = selected, onClick = null)
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(choice.title, style = MaterialTheme.typography.bodyMedium)
+                if (choice.subtitle.isNotBlank()) {
+                    Text(
+                        choice.subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
         }
@@ -427,8 +454,7 @@ private fun EmptyQueue() {
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(36.dp))
-            Text("队列还是空的", fontWeight = FontWeight.SemiBold)
-            Text("读取媒体信息后，选择质量并加入队列。", style = MaterialTheme.typography.bodySmall)
+            Text("暂无任务", fontWeight = FontWeight.SemiBold)
         }
     }
 }

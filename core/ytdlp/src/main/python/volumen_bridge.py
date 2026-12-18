@@ -144,33 +144,82 @@ def _int(value):
     return int(number) if number is not None else None
 
 
-def _detect_image_extension(url):
-    import requests
-    mime_extensions = {
-        "image/gif": "gif",
-        "image/jpeg": "jpg",
-        "image/png": "png",
-        "image/webp": "webp",
-        "image/bmp": "bmp",
-    }
-    for method in ("HEAD", "GET"):
-        try:
-            response = requests.request(
-                method, url, allow_redirects=True, timeout=10,
-                stream=True, headers={"User-Agent": "Volumen-Android/1.0"},
-            )
-            try:
-                content_type = response.headers.get("content-type", "").split(";", 1)[0].lower()
-                return mime_extensions.get(content_type)
-            finally:
-                response.close()
-        except Exception:
-            continue
+def _text(value):
+    return value if isinstance(value, str) else None
+
+
+def _media_url(item):
+    for key in ("url", "manifest_url"):
+        value = item.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
     return None
 
 
-def _text(value):
-    return value if isinstance(value, str) else None
+def _format_available(item):
+    protocol = _text(item.get("protocol"))
+    return (
+        _media_url(item) is not None
+        and not bool(item.get("has_drm"))
+        and (protocol or "").strip().lower() not in ("mhtml", "embedded")
+    )
+
+
+def _format_resolution(item, width, height):
+    resolution = _text(item.get("resolution"))
+    if resolution and resolution.strip().lower() not in ("none", "unknown"):
+        return resolution
+    if width is not None and height is not None:
+        return f"{width}x{height}"
+    if height is not None:
+        return f"{height}p"
+    return None
+
+
+def _media_format(item, fallback_id):
+    width = _int(item.get("width"))
+    height = _int(item.get("height"))
+    return {
+        "format_id": str(item.get("format_id") or fallback_id),
+        "extension": str(item.get("ext") or "").lower(),
+        "resolution": _format_resolution(item, width, height),
+        "width": width,
+        "height": height,
+        "fps": _number(item.get("fps")),
+        "video_codec": _text(item.get("vcodec")),
+        "audio_codec": _text(item.get("acodec")),
+        "size_bytes": _int(item.get("filesize") or item.get("filesize_approx")),
+        "bitrate": _number(item.get("tbr")),
+        "note": _text(item.get("format_note")),
+        "protocol": _text(item.get("protocol")),
+        "available": _format_available(item),
+    }
+
+
+def _has_codec(format_info, key):
+    value = format_info.get(key)
+    return isinstance(value, str) and bool(value.strip()) and value.strip().lower() != "none"
+
+
+def _is_audio_only(format_info):
+    return not _has_codec(format_info, "video_codec") and _has_codec(format_info, "audio_codec")
+
+
+def _has_media_result(info):
+    return bool(info.get("formats") or info.get("direct_url") or info.get("items"))
+
+
+def _needs_gallery_discovery(info):
+    if info.get("kind") in ("IMAGE", "GIF"):
+        return True
+    formats = info.get("formats") or []
+    if not formats:
+        return True
+    video_formats = [item for item in formats if not _is_audio_only(item)]
+    if not video_formats:
+        return False
+    # Separate audio streams mean the video is not actually silent.
+    return not any(_has_codec(item, "audio_codec") for item in formats)
 
 
 def _classify_error(error):
@@ -206,46 +255,29 @@ def _raise_media_error(code, message, details):
 
 
 def _media_info(info):
-    formats = []
-    images = []
-    for item in info.get("formats") or []:
-        extension = str(item.get("ext") or "").lower()
-        protocol = _text(item.get("protocol"))
-        available = bool(item.get("url") or item.get("manifest_url")) and not bool(item.get("has_drm")) and protocol not in ("mhtml", "embedded")
-        if not available or not item.get("format_id"):
-            continue
-        if extension in IMAGE_EXTENSIONS:
-            images.append({
-                "id": str(item.get("format_id") or "image"),
-                "url": _text(item.get("url")) or "",
-                "extension": extension,
-                "title": _text(item.get("format_note")),
-                "thumbnail": None,
-                "width": _int(item.get("width")),
-                "height": _int(item.get("height")),
-                "size_bytes": _int(item.get("filesize") or item.get("filesize_approx")),
-            })
-            continue
-        if item.get("vcodec") == "none" and item.get("acodec") == "none":
-            continue
-        formats.append({
-            "format_id": str(item.get("format_id", "")),
-            "extension": extension,
-            "width": _int(item.get("width")),
-            "height": _int(item.get("height")),
-            "fps": _number(item.get("fps")),
-            "video_codec": _text(item.get("vcodec")),
-            "audio_codec": _text(item.get("acodec")),
-            "size_bytes": _int(item.get("filesize") or item.get("filesize_approx")),
-            "bitrate": _number(item.get("tbr")),
-            "note": _text(item.get("format_note")),
-            "protocol": _text(item.get("protocol")),
-            "available": available,
-        })
     extension = str(info.get("ext") or "").lower()
-    direct_url = _text(info.get("url"))
-    if direct_url and not formats and extension not in IMAGE_EXTENSIONS:
-        extension = _detect_image_extension(direct_url) or extension
+    formats = []
+    for index, item in enumerate(info.get("formats") or [], 1):
+        if not _format_available(item):
+            continue
+        format_info = _media_format(item, f"format-{index}")
+        if not _has_codec(format_info, "video_codec") and not _has_codec(format_info, "audio_codec"):
+            if format_info["extension"] not in IMAGE_EXTENSIONS:
+                format_info["video_codec"] = "unknown"
+                format_info["audio_codec"] = "none"
+        formats.append(format_info)
+    if not formats and _format_available(info):
+        direct_info = dict(info)
+        has_codec = _has_codec(direct_info, "video_codec") or _has_codec(direct_info, "audio_codec")
+        if not has_codec and extension not in IMAGE_EXTENSIONS:
+            direct_info["vcodec"] = "unknown"
+            direct_info["acodec"] = "none"
+            has_codec = True
+        if has_codec:
+            formats.append(_media_format(direct_info, "direct"))
+
+    images = []
+    direct_url = _text(info.get("url")) if _format_available(info) else None
     if extension in IMAGE_EXTENSIONS and direct_url:
         images.insert(0, {
             "id": str(info.get("id") or "direct"),
@@ -261,7 +293,9 @@ def _media_info(info):
         kind = "GIF"
     elif extension in IMAGE_EXTENSIONS and direct_url:
         kind = "IMAGE"
-    elif formats and not any(f["video_codec"] not in (None, "none") for f in formats):
+    elif any(_has_codec(item, "video_codec") for item in formats):
+        kind = "VIDEO"
+    elif any(_has_codec(item, "audio_codec") for item in formats):
         kind = "AUDIO"
     else:
         kind = "VIDEO"
@@ -304,21 +338,40 @@ def inspect(options_json):
         raise
 
 
+def _merge_media_info(yt_info, gallery_info):
+    merged = dict(yt_info)
+    items = list(yt_info.get("items") or []) + list(gallery_info.get("items") or [])
+    merged["items"] = items
+    merged["engine"] = "yt-dlp + gallery-dl"
+    if not yt_info.get("formats") and yt_info.get("kind") not in ("IMAGE", "GIF"):
+        merged["kind"] = gallery_info.get("kind", "IMAGE")
+        merged["direct_url"] = gallery_info.get("direct_url")
+        merged["extension"] = gallery_info.get("extension")
+    return merged
+
+
 def inspect_media(options_json):
     options = json.loads(options_json)
     yt_error = None
+    yt_info = None
+    yt_payload = None
     try:
         payload = inspect(options_json)
         parsed = json.loads(payload)
-        if parsed.get("formats") or parsed.get("direct_url") or parsed.get("items"):
+        yt_info = parsed
+        yt_payload = payload
+        if not _has_media_result(parsed):
+            yt_error = "no downloadable media"
+        elif not _needs_gallery_discovery(parsed):
             return payload
-        yt_error = "no downloadable media"
     except Exception as error:
         yt_error = str(error)
         _emit({"type": "log", "task_id": "inspect", "level": "warning", "message": f"yt-dlp: {yt_error}"[:4000]})
     try:
-        return json.dumps(_gallery_info(options["url"]), ensure_ascii=False)
+        gallery_info = _gallery_info(options["url"])
     except Exception as gallery_error:
+        if yt_info is not None and _has_media_result(yt_info):
+            return yt_payload
         yt_code, yt_message = _classify_error(yt_error)
         gallery_code, gallery_message = _classify_error(gallery_error)
         if gallery_code != "EXTRACTION_FAILED" or yt_code == "EXTRACTION_FAILED":
@@ -326,6 +379,23 @@ def inspect_media(options_json):
         else:
             code, message = yt_code, yt_message
         _raise_media_error(code, message, f"yt-dlp: {yt_error}; gallery-dl: {gallery_error}")
+    gallery_items = [
+        item for item in gallery_info.get("items") or []
+        if item.get("extension") in IMAGE_EXTENSIONS
+    ]
+    if not gallery_items:
+        if yt_info is not None and _has_media_result(yt_info):
+            return yt_payload
+        _raise_media_error("NO_MEDIA", "链接中没有可下载的视频、音频或图片", "gallery-dl returned no image items")
+    gallery_info = dict(gallery_info)
+    gallery_info["items"] = gallery_items
+    first = gallery_items[0]
+    gallery_info["kind"] = "GALLERY" if len(gallery_items) > 1 else ("GIF" if first["extension"] == "gif" else "IMAGE")
+    gallery_info["direct_url"] = first["url"] if len(gallery_items) == 1 else None
+    gallery_info["extension"] = first["extension"]
+    if yt_info is not None and _has_media_result(yt_info):
+        return json.dumps(_merge_media_info(yt_info, gallery_info), ensure_ascii=False)
+    return json.dumps(gallery_info, ensure_ascii=False)
 
 
 def _gallery_discover(url, token=None, private=False):
@@ -403,6 +473,9 @@ def _gallery_info(url):
             "height": _int(meta.get("height") or meta.get("image_height")),
             "size_bytes": _int(meta.get("size") or meta.get("filesize")),
         })
+    items = [item for item in items if item["extension"] in IMAGE_EXTENSIONS]
+    if not items:
+        raise RuntimeError("no images found")
     first = items[0]
     kind = "GALLERY" if len(items) > 1 else ("GIF" if first["extension"] == "gif" else "IMAGE")
     return {

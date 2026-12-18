@@ -1,15 +1,19 @@
 package dev.volumen.android.ui.library
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Compress
 import androidx.compose.material.icons.filled.FolderOpen
@@ -17,12 +21,14 @@ import androidx.compose.material.icons.filled.Gif
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.VolumeUp
+import androidx.compose.material.icons.outlined.VideoLibrary
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
@@ -30,6 +36,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -53,62 +60,103 @@ fun MediaDetailsSheet(
     task: DownloadTask,
     output: DownloadOutput,
     onDismiss: () -> Unit,
-    onConvert: (ConversionAction) -> Unit,
+    onConvert: (ConversionAction, DownloadOutput) -> Unit,
 ) {
     val context = LocalContext.current
-    val kind = mediaKind(task, output)
-    val previewTask = task.copy(outputName = output.name, outputUri = output.uri)
+    val media by produceState<LibraryMediaInfo?>(
+        initialValue = null,
+        key1 = task.id,
+        key2 = output.name,
+        key3 = output.uri,
+    ) {
+        value = LibraryMediaResolver.inspect(context, task, output)
+    }
+    val resolvedOutput = media?.output ?: output
+    val kind = media?.kind ?: LibraryMediaResolver.mediaKind(context, task, resolvedOutput)
+    val previewTask = task.copy(outputName = resolvedOutput.name, outputUri = resolvedOutput.uri)
+    val previewModel = if (kind == MediaKind.IMAGE || kind == MediaKind.GIF) resolvedOutput.uri else task.request.thumbnail
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
-            modifier = Modifier.fillMaxWidth().padding(20.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            AsyncImage(
-                model = if (kind == MediaKind.IMAGE) output.uri else task.request.thumbnail,
-                contentDescription = null,
-                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)),
-                contentScale = ContentScale.Fit,
-            )
             Text(output.name, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
             Text(
                 listOfNotNull(kind.label, task.progress.totalBytes?.let(::formatBytes)).joinToString(" · "),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                TextButton(onClick = { openDownload(context, previewTask) }) {
-                    Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Text("打开")
+            when {
+                media == null -> {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                 }
-                TextButton(onClick = { shareDownload(context, previewTask) }) {
-                    Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Text("分享")
-                }
-            }
-            Text("附带工具", style = MaterialTheme.typography.titleSmall)
-            Text(
-                "处理只是下载与分享的辅助功能，不会修改原文件。",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            actionsFor(kind).forEach { action ->
-                Card(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { onConvert(action) },
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surfaceVariant,
-                    ),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(14.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                media?.exists == false -> {
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.errorContainer,
+                        ),
                     ) {
-                        Icon(action.icon(), contentDescription = null)
-                        Column {
-                            Text(action.label, style = MaterialTheme.typography.titleSmall)
-                            Text(action.description(kind), style = MaterialTheme.typography.bodySmall)
+                        Text(
+                            "文件不存在",
+                            modifier = Modifier.padding(14.dp),
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                        )
+                    }
+                }
+                else -> {
+                    if (previewModel != null) {
+                        AsyncImage(
+                            model = previewModel,
+                            contentDescription = null,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 240.dp)
+                                .clip(RoundedCornerShape(14.dp)),
+                            contentScale = ContentScale.Fit,
+                        )
+                    } else {
+                        Box(
+                            modifier = Modifier.fillMaxWidth().heightIn(max = 240.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                Icons.Outlined.VideoLibrary,
+                                contentDescription = null,
+                                modifier = Modifier.size(56.dp),
+                            )
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        TextButton(onClick = { openDownload(context, previewTask) }) {
+                            Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Text("打开")
+                        }
+                        TextButton(onClick = { shareDownload(context, previewTask) }) {
+                            Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Text("分享")
+                        }
+                    }
+                    actionsFor(kind).forEach { action ->
+                        Card(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onConvert(action, resolvedOutput) },
+                            colors = CardDefaults.cardColors(
+                                containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                            ),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(14.dp),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(action.icon(), contentDescription = null)
+                                Text(action.label, style = MaterialTheme.typography.titleSmall)
+                            }
                         }
                     }
                 }
@@ -135,7 +183,10 @@ fun ConversionConfigDialog(
         onDismissRequest = onDismiss,
         title = { Text("${action.label} · ${kind.label}") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
                 if (action != ConversionAction.MAKE_GIF) {
                     Text("输出格式", style = MaterialTheme.typography.labelLarge)
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -263,28 +314,11 @@ private fun formatsFor(action: ConversionAction, kind: MediaKind): List<String> 
     }
 }
 
-private fun mediaKind(task: DownloadTask, output: DownloadOutput): MediaKind {
-    val extension = output.name.substringAfterLast('.', "").lowercase()
-    return when (extension) {
-        "jpg", "jpeg", "png", "webp", "gif", "bmp" -> MediaKind.IMAGE
-        "m4a", "mp3", "aac", "ogg", "opus", "flac", "wav" -> MediaKind.AUDIO
-        "mp4", "mkv", "webm", "mov", "avi" -> MediaKind.VIDEO
-        else -> task.request.mediaKind
-    }
-}
-
 private fun ConversionAction.icon() = when (this) {
     ConversionAction.COMPRESS -> Icons.Default.Compress
     ConversionAction.TRANSCODE -> Icons.Default.SwapHoriz
     ConversionAction.MAKE_GIF -> Icons.Default.Gif
     ConversionAction.ADJUST_AUDIO -> Icons.Default.VolumeUp
-}
-
-private fun ConversionAction.description(kind: MediaKind): String = when (this) {
-    ConversionAction.COMPRESS -> "在保持可用画质的前提下减小文件"
-    ConversionAction.TRANSCODE -> "转换为另一种兼容格式"
-    ConversionAction.MAKE_GIF -> if (kind == MediaKind.IMAGE) "将图片制作成简短动图" else "截取视频片段制作动图"
-    ConversionAction.ADJUST_AUDIO -> "调整音量、淡入淡出或提取音轨"
 }
 
 private val MediaKind.label: String

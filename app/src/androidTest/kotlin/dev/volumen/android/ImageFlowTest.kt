@@ -42,7 +42,7 @@ class ImageFlowTest {
             LocalImageServer(asset("test1.png"), asset("test2.png"), asset("test.gif")).use { server ->
                 val info = withTimeout(30_000) { entryPoint.engineGateway().inspect(server.imageUrl) }
                 assertEquals(MediaKind.IMAGE, info.kind)
-                assertEquals("yt-dlp", info.engine)
+                assertTrue(info.engine.contains("gallery-dl"))
                 assertNotNull(info.directUrl)
                 downloadAndVerify(entryPoint, server.imageUrl, info.title, info.engine, info.kind, info.directUrl, info.extension, 1)
             }

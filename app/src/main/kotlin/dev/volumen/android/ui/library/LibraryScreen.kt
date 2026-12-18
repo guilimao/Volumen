@@ -49,7 +49,6 @@ import dev.volumen.android.ui.common.openDownload
 import dev.volumen.android.ui.common.shareDownload
 import dev.volumen.model.DownloadTask
 import dev.volumen.model.DownloadOutput
-import dev.volumen.model.MediaKind
 import kotlinx.coroutines.delay
 
 @Composable
@@ -67,7 +66,7 @@ fun LibraryScreen(viewModel: LibraryViewModel = hiltViewModel(), initialTaskId: 
     LaunchedEffect(initialTaskId, completed) {
         val index = completed.indexOfFirst { it.id == initialTaskId }
         if (index >= 0) {
-            listState.animateScrollToItem(index + 1)
+            listState.animateScrollToItem(index)
             highlightedTask = initialTaskId
             delay(3_000)
             highlightedTask = null
@@ -78,7 +77,7 @@ fun LibraryScreen(viewModel: LibraryViewModel = hiltViewModel(), initialTaskId: 
         val id = conversionState.completedTaskId ?: return@LaunchedEffect
         val index = completed.indexOfFirst { it.id == id }
         if (index >= 0) {
-            listState.animateScrollToItem(index + 1)
+            listState.animateScrollToItem(index)
             highlightedTask = id
         }
     }
@@ -88,13 +87,6 @@ fun LibraryScreen(viewModel: LibraryViewModel = hiltViewModel(), initialTaskId: 
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        item {
-            Text(
-                "媒体按类型保存到系统 Downloads 的分类文件夹。",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
         conversionState.error?.let { message ->
             item {
                 Card(colors = androidx.compose.material3.CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
@@ -112,7 +104,6 @@ fun LibraryScreen(viewModel: LibraryViewModel = hiltViewModel(), initialTaskId: 
                     ) {
                         Icon(Icons.Outlined.VideoLibrary, contentDescription = null, modifier = Modifier.size(40.dp))
                         Text("媒体库为空", style = MaterialTheme.typography.titleMedium)
-                        Text("完成第一个下载后，媒体会出现在这里。", style = MaterialTheme.typography.bodySmall)
                     }
                 }
             }
@@ -203,7 +194,10 @@ fun LibraryScreen(viewModel: LibraryViewModel = hiltViewModel(), initialTaskId: 
                     selectedTask = null
                     selectedOutput = null
                 },
-                onConvert = { selectedAction = it },
+                onConvert = { action, resolvedOutput ->
+                    selectedOutput = resolvedOutput
+                    selectedAction = action
+                },
             )
         }
     }
@@ -212,7 +206,7 @@ fun LibraryScreen(viewModel: LibraryViewModel = hiltViewModel(), initialTaskId: 
         val task = selectedTask
         val output = selectedOutput
         if (task != null && output != null) {
-            val kind = if (task.request.mediaKind == MediaKind.GALLERY) MediaKind.IMAGE else task.request.mediaKind
+            val kind = LibraryMediaResolver.mediaKind(context, task, output)
             ConversionConfigDialog(
                 action = action,
                 kind = kind,

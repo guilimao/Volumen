@@ -13,6 +13,7 @@ class MediaSerializationTest {
         assertEquals("hls-590", format.formatId)
         assertEquals(590.864, format.bitrate!!, 0.001)
         assertEquals(568, format.height)
+        assertEquals("568p", format.resolution)
         assertNull(format.sizeBytes)
     }
 
@@ -56,7 +57,8 @@ class MediaSerializationTest {
                 "size_bytes": null,
                 "bitrate": 590.864,
                 "note": null,
-                "protocol": "m3u8_native"
+                "protocol": "m3u8_native",
+                "resolution": "568p"
               }]
             }
         """.trimIndent()

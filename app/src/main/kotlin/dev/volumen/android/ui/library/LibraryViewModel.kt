@@ -1,8 +1,10 @@
 package dev.volumen.android.ui.library
 
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
+import dagger.hilt.android.qualifiers.ApplicationContext
 import dev.volumen.data.downloads.DownloadRepository
 import dev.volumen.model.DownloadOutput
 import dev.volumen.model.DownloadStatus
@@ -16,11 +18,16 @@ import kotlinx.coroutines.launch
 
 @HiltViewModel
 class LibraryViewModel @Inject constructor(
+    @ApplicationContext private val context: Context,
     private val repository: DownloadRepository,
     private val conversionRepository: MediaConversionRepository,
 ) : ViewModel() {
     val completed: StateFlow<List<DownloadTask>> = repository.observeTasks()
-        .map { tasks -> tasks.filter { it.status == DownloadStatus.COMPLETED } }
+        .map { tasks ->
+            tasks.filter { it.status == DownloadStatus.COMPLETED }
+                .map { it.withLegacyOutput() }
+                .map { LibraryMediaResolver.resolveTask(context, it) }
+        }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
     val conversionState = conversionRepository.state
 
