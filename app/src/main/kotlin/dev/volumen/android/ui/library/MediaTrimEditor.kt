@@ -148,6 +148,24 @@ fun MediaTrimEditorDialog(
         }
     }
 
+    if (state.project != null && state.source?.kind == MediaKind.VIDEO) {
+        Dialog(
+            onDismissRequest = closeEditor,
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+        ) {
+            Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                NleEditorScreen(
+                    state = state,
+                    export = export,
+                    player = viewModel.previewPlayer,
+                    viewModel = viewModel,
+                    onDismiss = closeEditor,
+                )
+            }
+        }
+        return
+    }
+
     Dialog(
         onDismissRequest = closeEditor,
         properties = DialogProperties(usePlatformDefaultWidth = false),
@@ -1193,7 +1211,7 @@ private fun trimOutputFormat(kind: MediaKind): String = when (kind) {
     else -> kind.name
 }
 
-private fun formatTrimSpeed(speed: Float): String {
+internal fun formatTrimSpeed(speed: Float): String {
     val hundredths = (speed * 100).roundToInt()
     return if (hundredths % 100 == 0) {
         "${hundredths / 100}×"

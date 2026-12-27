@@ -22,6 +22,11 @@ import androidx.test.platform.app.InstrumentationRegistry
 import dagger.hilt.android.EntryPointAccessors
 import dev.volumen.android.ui.library.MediaCanvasItem
 import dev.volumen.android.ui.library.MediaCanvasType
+import dev.volumen.android.ui.library.NleClip
+import dev.volumen.android.ui.library.NleMediaSource
+import dev.volumen.android.ui.library.NleProject
+import dev.volumen.android.ui.library.NleTrack
+import dev.volumen.android.ui.library.NleTrackType
 import dev.volumen.android.ui.library.MediaTrimEntryPoint
 import dev.volumen.android.ui.library.MediaTrimExportKind
 import dev.volumen.android.ui.library.MediaTrimExportState
@@ -338,6 +343,73 @@ class MediaTrimFlowTest {
                         before.recycle()
                         during.recycle()
                     }
+                } finally {
+                    retriever.release()
+                }
+            } finally {
+                context.contentResolver.delete(uri, null, null)
+                result.completedTaskId?.let { entryPoint.downloadRepository().delete(it) }
+            }
+        } finally {
+            scenario.close()
+            input.delete()
+        }
+    }
+
+    @Test
+    fun exportsMultiTrackProjectWithOverlayVideoClip() = runBlocking {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        val entryPoint = EntryPointAccessors.fromApplication(context, MediaTrimEntryPoint::class.java)
+        val input = copyAsset(context, "sample.mp4")
+        val task = fixtureTask(input, MediaKind.VIDEO)
+        val output = task.outputs.single()
+        val source = NleMediaSource(
+            id = "sample",
+            name = input.name,
+            uri = output.uri,
+            mime = "video/mp4",
+            durationMs = 1_000,
+            width = 64,
+            height = 64,
+            hasVideo = true,
+            hasAudio = false,
+        )
+        val project = NleProject(
+            sources = listOf(source),
+            tracks = listOf(
+                NleTrack("overlay", NleTrackType.VIDEO, "Video 2"),
+                NleTrack("background", NleTrackType.VIDEO, "Video 1"),
+            ),
+            clips = listOf(
+                NleClip("base-clip", "sample", "background", 0, 0, 400),
+                NleClip("overlay-clip", "sample", "overlay", 100, 200, 400),
+            ),
+            width = 64,
+            height = 64,
+        )
+        val scenario = ActivityScenario.launch(MainActivity::class.java)
+        try {
+            val result = startAndAwait(
+                instrumentation = instrumentation,
+                repository = entryPoint.mediaTrimRepository(),
+                task = task,
+                output = output,
+                request = MediaTrimRequest(
+                    segments = listOf(TrimSegment("nle", 0, 400)),
+                    project = project,
+                ),
+            )
+            assertEquals(result.error, MediaTrimPhase.COMPLETED, result.phase)
+            val uri = Uri.parse(requireNotNull(result.outputUri))
+            try {
+                val retriever = MediaMetadataRetriever()
+                try {
+                    retriever.setDataSource(context, uri)
+                    assertEquals(64, retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toInt())
+                    assertEquals(64, retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toInt())
+                    val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLong()
+                    assertTrue("Unexpected multi-track duration: $durationMs", durationMs != null && durationMs in 350..500)
                 } finally {
                     retriever.release()
                 }

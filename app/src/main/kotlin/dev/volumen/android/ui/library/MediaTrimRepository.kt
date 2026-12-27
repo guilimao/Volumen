@@ -101,6 +101,7 @@ data class MediaTrimSource(
     val height: Int = 0,
     val fps: Double? = null,
     val hasAudio: Boolean = true,
+    val channelCount: Int = 0,
 )
 
 /**
@@ -195,19 +196,25 @@ class MediaTrimRepository(
             val fps = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE)
                 ?.toDoubleOrNull()
                 ?.takeIf { it.isFinite() && it > 0 }
-            val hasAudio = runCatching {
+            val (hasAudio, channelCount) = runCatching {
                 val extractor = MediaExtractor()
                 try {
                     extractor.setDataSource(context, Uri.parse(output.uri), null)
-                    (0 until extractor.trackCount).any { index ->
-                        extractor.getTrackFormat(index)
-                            .getString(MediaFormat.KEY_MIME)
-                            ?.startsWith("audio/", ignoreCase = true) == true
+                    var foundAudio = false
+                    var channels = 0
+                    for (index in 0 until extractor.trackCount) {
+                        val format = extractor.getTrackFormat(index)
+                        if (format.getString(MediaFormat.KEY_MIME)?.startsWith("audio/", ignoreCase = true) == true) {
+                            foundAudio = true
+                            channels = runCatching { format.getInteger(MediaFormat.KEY_CHANNEL_COUNT) }.getOrDefault(0)
+                            break
+                        }
                     }
+                    foundAudio to channels
                 } finally {
                     extractor.release()
                 }
-            }.getOrDefault(true)
+            }.getOrDefault(true to 0)
             MediaTrimSource(
                 output = output,
                 kind = MediaKind.VIDEO,
@@ -216,6 +223,7 @@ class MediaTrimRepository(
                 height = height,
                 fps = fps,
                 hasAudio = hasAudio,
+                channelCount = channelCount,
             )
         } catch (error: MediaTrimException) {
             throw error
@@ -314,17 +322,34 @@ class MediaTrimRepository(
             phase = MediaTrimPhase.PREPARING,
             status = "正在准备媒体…",
         )
-        val inspected = inspectSource(task, output)
+        val inspected = request.project?.let { project ->
+            MediaTrimSource(
+                output = output,
+                kind = MediaKind.VIDEO,
+                durationMs = project.durationMs,
+                width = project.width,
+                height = project.height,
+                hasAudio = project.sources.any { it.hasAudio },
+            )
+        } ?: inspectSource(task, output)
         val source = inspected.output
         val kind = inspected.kind
         val sourceDurationMs = requireNotNull(inspected.durationMs)
-        validateTrimRequest(request, sourceDurationMs)
+        if (request.project == null) {
+            validateTrimRequest(request, sourceDurationMs)
+        } else {
+            validateTrimRequest(request)
+        }
         val workDirectory = File(context.cacheDir, "media-trim/${UUID.randomUUID()}")
         var publishedUri: Uri? = null
         var createdTaskId: String? = null
         try {
-            val input = withContext(Dispatchers.IO) {
-                copyInput(source, workDirectory, if (kind == MediaKind.GIF) "gif" else null)
+            val input = if (request.project == null) {
+                withContext(Dispatchers.IO) {
+                    copyInput(source, workDirectory, if (kind == MediaKind.GIF) "gif" else null)
+                }
+            } else {
+                null
             }
             currentCoroutineContext().ensureActive()
             val outputDirectory = File(workDirectory, "output").apply { mkdirs() }
@@ -337,18 +362,24 @@ class MediaTrimRepository(
                     existingNames = existingDownloadNames() + reservedExportNames,
                 )
             }
-            val outputFile = when (kind) {
-                MediaKind.GIF -> exportGif(
+            val outputFile = when {
+                request.project != null && kind == MediaKind.VIDEO -> exportNleProject(
                     active = active,
-                    input = input,
+                    project = request.project,
+                    workDirectory = workDirectory,
+                    outputName = outputName,
+                )
+                kind == MediaKind.GIF -> exportGif(
+                    active = active,
+                    input = requireNotNull(input),
                     outputDirectory = outputDirectory,
                     segments = request.segments,
                     canvasItems = request.canvasItems,
                     outputName = outputName,
                 )
-                MediaKind.VIDEO -> exportVideo(
+                kind == MediaKind.VIDEO -> exportVideo(
                     active = active,
-                    input = input,
+                    input = requireNotNull(input),
                     outputDirectory = outputDirectory,
                     segments = request.segments,
                     canvasItems = request.canvasItems,
@@ -378,7 +409,9 @@ class MediaTrimRepository(
                     title = "${task.request.title} · " +
                         if (request.exportKind == MediaTrimExportKind.CLIP) "片段" else "剪辑",
                     formatSelector = "media3-trim",
-                    formatLabel = if (kind == MediaKind.GIF) {
+                    formatLabel = if (request.project != null) {
+                        "Media3 Composition 多轨剪辑"
+                    } else if (kind == MediaKind.GIF) {
                         "Media3 时间轴 · GIF 多段兼容导出"
                     } else {
                         "Media3 Composition 多段剪辑"
@@ -444,6 +477,41 @@ class MediaTrimRepository(
             ),
             output = output,
         )
+        if (!output.isFile || output.length() <= 0) throw MediaTrimException("Media3 未生成有效输出")
+        return output
+    }
+
+    private suspend fun exportNleProject(
+        active: ActiveTrim,
+        project: NleProject,
+        workDirectory: File,
+        outputName: String,
+    ): File {
+        val outputDirectory = File(workDirectory, "output").apply { mkdirs() }
+        val output = File(outputDirectory, outputName)
+        mutableState.value = mutableState.value.copy(
+            phase = MediaTrimPhase.EXPORTING,
+            progress = 0f,
+            status = "Media3 正在导出多轨视频…",
+        )
+        val sourceUris = withContext(Dispatchers.IO) {
+            val usedSourceIds = project.clips.map(NleClip::sourceId).toSet()
+            project.sources.filter { it.id in usedSourceIds }.mapIndexed { index, source ->
+                val copied = copyInput(
+                    output = DownloadOutput(source.name, source.uri),
+                    directory = File(workDirectory, "sources/$index"),
+                    forcedExtension = null,
+                )
+                source.id to Uri.fromFile(copied)
+            }.toMap()
+        }
+        currentCoroutineContext().ensureActive()
+        val composition = NleCompositionBuilder.build(
+            project = project,
+            sourceUris = sourceUris,
+            canvasItems = project.canvasItems,
+        )
+        exportWithTransformer(active = active, composition = composition, output = output)
         if (!output.isFile || output.length() <= 0) throw MediaTrimException("Media3 未生成有效输出")
         return output
     }
@@ -634,6 +702,20 @@ class MediaTrimRepository(
         if (request.segments.isEmpty()) throw MediaTrimException("请至少保留一个选段")
         if (sourceDurationMs != null && request.segments.any { it.sourceEndMs > sourceDurationMs }) {
             throw MediaTrimException("选段超出了源媒体时长，请重新裁切")
+        }
+        request.project?.let { project ->
+            if (project.clips.none { clip ->
+                    clip.videoEnabled &&
+                        project.track(clip.trackId)?.type == NleTrackType.VIDEO &&
+                        project.track(clip.trackId)?.hidden == false &&
+                        project.source(clip.sourceId)?.hasVideo == true
+                }
+            ) {
+                throw MediaTrimException("时间轴上没有可见的视频片段")
+            }
+            if (project.clips.any { clip -> project.source(clip.sourceId) == null }) {
+                throw MediaTrimException("时间轴引用了不存在的素材")
+            }
         }
     }
 

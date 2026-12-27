@@ -40,7 +40,10 @@
 - `MediaDetailsLayoutTest`：详情弹窗首帧稳定展开、异步加载/切换媒体不改变锚点、
    内部滚动不关闭、裁剪入口、GIF 原生参数默认值，以及内联高级设置与图集保序。
 - `MediaTrimFlowTest`：验证多段重排/变速视频导出、GIF 单段与重排变速、Composition 顺序、
-  原名后缀防重、原分辨率、逐帧可变时长、定时画布烧录、跨选段时间偏移和媒体库记录。
+  原名后缀防重、原分辨率、逐帧可变时长、定时画布烧录、跨选段时间偏移、多视频轨导出和媒体库记录。
+- `NleTimelineTest`：验证多轨片段移动、裁边、分割、关联音视频同步、分离与轨道显隐。
+- `NleCompositionTest`：验证多条 sequence、gap、源区间、变速、音视频开关与画布效果。
+- `MediaClipImporterTest`：验证视频/音频 content URI 导入、元数据、缓存副本与清理。
 - `MediaCanvasRendererTest`：验证透明画布、画笔/矩形/椭圆/文字像素、边界与拖动限制。
 - `MediaCanvasEditorTest`：验证画笔滑动、擦除点击和文字落点等 Compose 触摸交互。
 - `GifOutputTimelineTest`：验证小数变速下逐帧输出区间累计与选段总时长一致。

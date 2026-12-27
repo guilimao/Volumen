@@ -46,6 +46,13 @@ data class MediaTrimEditorState(
     val width: Int = 0,
     val height: Int = 0,
     val fps: Double? = null,
+    val project: NleProject? = null,
+    val selectedClipId: String? = null,
+    val selectedTrackId: String? = null,
+    val editorMode: NleEditorMode = NleEditorMode.EDIT,
+    val importing: Boolean = false,
+    val canUndoProject: Boolean = false,
+    val canRedoProject: Boolean = false,
     val canvasItems: List<MediaCanvasItem> = emptyList(),
     val selectedCanvasItemId: String? = null,
     val canvasTool: MediaCanvasTool = MediaCanvasTool.SELECT,
@@ -64,16 +71,22 @@ data class MediaTrimEditorState(
         get() = segments.firstOrNull { it.id == selectedSegmentId }
 
     val timelineDurationMs: Long
-        get() = segments.totalOutputDurationMs()
+        get() = project?.durationMs ?: segments.totalOutputDurationMs()
 
     val canSplitSelected: Boolean
-        get() {
-            val segment = selectedSegment ?: return false
-            val position = trimTimelinePositionAt(segments, playheadTimelineMs) ?: return false
-            return position.segment.id == segment.id &&
+        get() = selectedClip?.let { clip ->
+            val sourcePositionMs = clip.sourceStartMs +
+                ((playheadTimelineMs - clip.timelineStartMs).toDouble() * clip.speed).roundToLong()
+            playheadTimelineMs > clip.timelineStartMs &&
+                playheadTimelineMs < clip.timelineEndMs &&
+                sourcePositionMs - clip.sourceStartMs >= MEDIA_TRIM_MIN_SEGMENT_MS &&
+                clip.sourceEndMs - sourcePositionMs >= MEDIA_TRIM_MIN_SEGMENT_MS
+        } ?: selectedSegment?.let { segment ->
+            val position = trimTimelinePositionAt(segments, playheadTimelineMs) ?: return@let false
+            position.segment.id == segment.id &&
                 position.sourcePositionMs - segment.sourceStartMs >= MEDIA_TRIM_MIN_SEGMENT_MS &&
                 segment.sourceEndMs - position.sourcePositionMs >= MEDIA_TRIM_MIN_SEGMENT_MS
-        }
+        } ?: false
 
     // Kept as convenient read-only aliases for callers that still display the selected range.
     val startPositionMs: Long
@@ -84,6 +97,12 @@ data class MediaTrimEditorState(
 
     val selectedCanvasItem: MediaCanvasItem?
         get() = canvasItems.firstOrNull { it.id == selectedCanvasItemId }
+
+    val selectedClip: NleClip?
+        get() = project?.clip(selectedClipId.orEmpty())
+
+    val selectedTrack: NleTrack?
+        get() = project?.track(selectedTrackId.orEmpty())
 }
 
 @HiltViewModel
@@ -97,24 +116,31 @@ class MediaTrimViewModel @Inject constructor(
 
     private var player: CompositionPlayer? = null
     private var loadJob: Job? = null
+    private var importJob: Job? = null
     private var previewJob: Job? = null
     private var previewUpdateJob: Job? = null
     private var sourceTask: DownloadTask? = null
     private val canvasUndoStack = ArrayDeque<List<MediaCanvasItem>>()
     private val canvasRedoStack = ArrayDeque<List<MediaCanvasItem>>()
     private var canvasEditSnapshot: List<MediaCanvasItem>? = null
+    private val projectUndoStack = ArrayDeque<NleProject>()
+    private val projectRedoStack = ArrayDeque<NleProject>()
 
     val previewPlayer: CompositionPlayer?
         get() = player
 
     fun load(task: DownloadTask, output: DownloadOutput) {
         loadJob?.cancel()
+        importJob?.cancel()
         previewJob?.cancel()
         previewUpdateJob?.cancel()
         releasePlayer()
         canvasUndoStack.clear()
         canvasRedoStack.clear()
         canvasEditSnapshot = null
+        projectUndoStack.clear()
+        projectRedoStack.clear()
+        MediaClipImporter.cleanup(context)
         sourceTask = task
         repository.clearResult()
         mutableState.value = MediaTrimEditorState()
@@ -131,6 +157,24 @@ class MediaTrimViewModel @Inject constructor(
                     sourceStartMs = 0,
                     sourceEndMs = durationMs,
                 )
+                val project = if (source.kind == MediaKind.VIDEO) {
+                    nleProjectForSource(
+                        NleMediaSource(
+                            id = "base",
+                            name = output.name,
+                            uri = source.output.uri,
+                            mime = "video/*",
+                            durationMs = durationMs,
+                            width = source.width,
+                            height = source.height,
+                            hasVideo = true,
+                            hasAudio = source.hasAudio,
+                            channelCount = source.channelCount,
+                        ),
+                    )
+                } else {
+                    null
+                }
                 mutableState.value = MediaTrimEditorState(
                     loading = false,
                     ready = true,
@@ -141,8 +185,12 @@ class MediaTrimViewModel @Inject constructor(
                     width = source.width,
                     height = source.height,
                     fps = source.fps,
+                    project = project,
+                    selectedClipId = project?.clips?.firstOrNull()?.id,
+                    selectedTrackId = project?.tracks?.firstOrNull()?.id,
+                    canvasItems = project?.canvasItems.orEmpty(),
                     composition = if (source.kind == MediaKind.VIDEO) {
-                        buildComposition(source, listOf(initialSegment))
+                        project?.let(::buildProjectComposition)
                     } else {
                         null
                     },
@@ -164,6 +212,209 @@ class MediaTrimViewModel @Inject constructor(
         if (!current.ready || repository.state.value.running) return
         if (current.segments.none { it.id == segmentId }) return
         mutableState.update { it.copy(selectedSegmentId = segmentId, notice = null) }
+    }
+
+    fun setEditorMode(mode: NleEditorMode) {
+        if (repository.state.value.running) return
+        mutableState.update { it.copy(editorMode = mode, notice = null) }
+    }
+
+    fun selectClip(clipId: String?) {
+        val current = mutableState.value
+        if (repository.state.value.running) return
+        if (clipId != null && current.project?.clip(clipId) == null) return
+        mutableState.update {
+            it.copy(
+                selectedClipId = clipId,
+                selectedTrackId = clipId?.let { id -> it.project?.clip(id)?.trackId } ?: it.selectedTrackId,
+                selectedCanvasItemId = null,
+                selectedSegmentId = null,
+                notice = null,
+            )
+        }
+    }
+
+    fun selectTrack(trackId: String) {
+        val current = mutableState.value
+        if (current.project?.track(trackId) == null || repository.state.value.running) return
+        mutableState.update { it.copy(selectedTrackId = trackId, selectedClipId = null, notice = null) }
+    }
+
+    fun importClips(uris: List<Uri>) {
+        val current = mutableState.value
+        if (current.project == null || current.importing || repository.state.value.running) return
+        val before = current.project ?: return
+        val importTrackId = current.selectedTrackId
+        val importPlayheadMs = current.playheadTimelineMs
+        mutableState.update { it.copy(importing = true, notice = null) }
+        importJob = viewModelScope.launch {
+            try {
+                val imported = MediaClipImporter.import(context, uris)
+                if (imported.isEmpty()) {
+                    mutableState.update { it.copy(notice = "没有可导入的视频或音频片段") }
+                    return@launch
+                }
+                var project = before
+                var lastClipId: String? = null
+                for (source in imported) {
+                    val selectedTrack = project.track(importTrackId.orEmpty())
+                    val trackType = if (source.hasVideo) NleTrackType.VIDEO else NleTrackType.AUDIO
+                    var targetTrack = selectedTrack?.takeIf { it.type == trackType }
+                        ?: project.tracks.firstOrNull { it.type == trackType }
+                    if (targetTrack == null) {
+                        project = project.addTrack(trackType)
+                        targetTrack = project.tracks.last()
+                    }
+                    project = project.addSourceClip(source, targetTrack.id, importPlayheadMs)
+                    lastClipId = project.clips.lastOrNull { it.sourceId == source.id }?.id
+                }
+                commitProject(project, historySnapshot = before)
+                mutableState.update {
+                    it.copy(
+                        selectedClipId = lastClipId,
+                        selectedTrackId = lastClipId?.let { id -> project.clip(id)?.trackId } ?: it.selectedTrackId,
+                        notice = "已导入 ${imported.size} 个片段",
+                    )
+                }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                mutableState.update { it.copy(notice = error.message ?: "导入片段失败") }
+            } finally {
+                mutableState.update { it.copy(importing = false) }
+            }
+        }
+    }
+
+    fun addTrack(type: NleTrackType) {
+        val project = mutableState.value.project ?: return
+        if (project.tracks.count { it.type == type } >= 4) {
+            mutableState.update { it.copy(notice = "最多支持 4 条${if (type == NleTrackType.VIDEO) "视频" else "音频"}轨") }
+            return
+        }
+        updateProject(project.addTrack(type))
+    }
+
+    fun moveClip(clipId: String, timelineStartMs: Long, trackId: String? = null) {
+        val project = mutableState.value.project ?: return
+        updateProject(project.moveClip(clipId, timelineStartMs, trackId))
+    }
+
+    fun trimClipStart(clipId: String, timelineStartMs: Long) {
+        val project = mutableState.value.project ?: return
+        updateProject(project.trimClipStart(clipId, timelineStartMs))
+    }
+
+    fun trimClipEnd(clipId: String, timelineEndMs: Long) {
+        val project = mutableState.value.project ?: return
+        updateProject(project.trimClipEnd(clipId, timelineEndMs))
+    }
+
+    fun setClipSpeed(clipId: String, speed: Float) {
+        val project = mutableState.value.project ?: return
+        if (!speed.isFinite() || speed !in MEDIA_TRIM_MIN_SPEED..MEDIA_TRIM_MAX_SPEED) {
+            mutableState.update { it.copy(notice = "变速范围仅支持 0.25× – 4×") }
+            return
+        }
+        val target = project.clip(clipId) ?: return
+        val groupId = target.linkGroupId
+        val updated = project.copy(
+            clips = project.clips.map { clip ->
+                if (clip.id == clipId || (groupId != null && clip.linkGroupId == groupId)) {
+                    clip.copy(speed = speed)
+                } else {
+                    clip
+                }
+            },
+        )
+        val changedClips = updated.clips.filter { clip ->
+            clip.id == clipId || (groupId != null && clip.linkGroupId == groupId)
+        }
+        val overlaps = changedClips.any { changed ->
+            updated.clips.any { other ->
+                other.id != changed.id &&
+                    other.trackId == changed.trackId &&
+                    other.timelineStartMs < changed.timelineEndMs &&
+                    changed.timelineStartMs < other.timelineEndMs
+            }
+        }
+        if (overlaps) {
+            mutableState.update { it.copy(notice = "变速后会与同轨片段重叠，请先移动片段") }
+            return
+        }
+        updateProject(updated)
+    }
+
+    fun splitSelectedClip() {
+        val current = mutableState.value
+        val clipId = current.selectedClipId ?: return
+        val project = current.project ?: return
+        val updated = project.splitClipAt(clipId, current.playheadTimelineMs)
+        if (updated == project) {
+            mutableState.update { it.copy(notice = "请把播放头移到选中片段内部再分割") }
+            return
+        }
+        updateProject(updated)
+        mutableState.update {
+            it.copy(selectedClipId = updated.clips.firstOrNull { clip -> clip.id.startsWith("$clipId-a") }?.id)
+        }
+    }
+
+    fun duplicateSelectedClip() {
+        val clipId = mutableState.value.selectedClipId ?: return
+        val project = mutableState.value.project ?: return
+        updateProject(project.duplicateClip(clipId))
+    }
+
+    fun deleteSelectedClip() {
+        val clipId = mutableState.value.selectedClipId ?: return
+        val project = mutableState.value.project ?: return
+        val groupId = project.clip(clipId)?.linkGroupId
+        val updated = if (groupId == null) {
+            project.deleteClip(clipId)
+        } else {
+            project.copy(clips = project.clips.filterNot { it.linkGroupId == groupId })
+        }
+        updateProject(updated)
+        mutableState.update { it.copy(selectedClipId = null) }
+    }
+
+    fun separateSelectedClipAudioVideo() {
+        val clipId = mutableState.value.selectedClipId ?: return
+        val project = mutableState.value.project ?: return
+        val updated = project.separateClipAudioVideo(clipId)
+        if (updated == project) {
+            mutableState.update { it.copy(notice = "只有同时包含音视频的片段可以分离") }
+            return
+        }
+        updateProject(updated)
+        mutableState.update { it.copy(notice = "已分离为视频轨和音频轨") }
+    }
+
+    fun toggleSelectedTrackMuted() {
+        val trackId = mutableState.value.selectedTrackId ?: return
+        val project = mutableState.value.project ?: return
+        updateProject(project.toggleTrackMuted(trackId))
+    }
+
+    fun toggleSelectedTrackHidden() {
+        val trackId = mutableState.value.selectedTrackId ?: return
+        val project = mutableState.value.project ?: return
+        updateProject(project.toggleTrackHidden(trackId))
+    }
+
+    fun undoProject() {
+        if (repository.state.value.running) return
+        val previous = projectUndoStack.removeLastOrNull() ?: return
+        projectRedoStack.addLast(mutableState.value.project ?: return)
+        applyProjectHistory(previous)
+    }
+
+    fun redoProject() {
+        if (repository.state.value.running) return
+        val next = projectRedoStack.removeLastOrNull() ?: return
+        projectUndoStack.addLast(mutableState.value.project ?: return)
+        applyProjectHistory(next)
     }
 
     fun setCanvasTool(tool: MediaCanvasTool) {
@@ -476,14 +727,28 @@ class MediaTrimViewModel @Inject constructor(
         val current = mutableState.value
         val source = current.source ?: return
         if (!current.ready || repository.state.value.running) return
+        if (current.project != null && current.project.clips.none { clip ->
+                clip.videoEnabled &&
+                    current.project.track(clip.trackId)?.type == NleTrackType.VIDEO &&
+                    current.project.track(clip.trackId)?.hidden == false &&
+                    current.project.source(clip.sourceId)?.hasVideo == true
+            }
+        ) {
+            mutableState.update { it.copy(notice = "时间轴上至少需要一个可见视频片段") }
+            return
+        }
         val task = sourceTask ?: return
         pausePreview()
+        val canvasItems = normalizeCanvasItems(current.canvasItems, current.timelineDurationMs)
+        val project = current.project?.copy(canvasItems = canvasItems)
         repository.start(
             task,
             source.output,
             MediaTrimRequest(
-                current.segments,
-                canvasItems = normalizeCanvasItems(current.canvasItems, current.timelineDurationMs),
+                segments = current.project?.let { listOf(TrimSegment("nle", 0, it.durationMs)) }
+                    ?: current.segments,
+                canvasItems = canvasItems,
+                project = project,
             ),
         )
     }
@@ -527,6 +792,7 @@ class MediaTrimViewModel @Inject constructor(
 
     fun close() {
         loadJob?.cancel()
+        importJob?.cancel()
         previewJob?.cancel()
         previewUpdateJob?.cancel()
         releasePlayer()
@@ -537,9 +803,13 @@ class MediaTrimViewModel @Inject constructor(
 
     override fun onCleared() {
         loadJob?.cancel()
+        importJob?.cancel()
         previewJob?.cancel()
         previewUpdateJob?.cancel()
         releasePlayer()
+        projectUndoStack.clear()
+        projectRedoStack.clear()
+        MediaClipImporter.cleanup(context)
         super.onCleared()
     }
 
@@ -699,6 +969,75 @@ class MediaTrimViewModel @Inject constructor(
         }
     }
 
+    private fun updateProject(project: NleProject) {
+        commitProject(project)
+    }
+
+    private fun commitProject(
+        project: NleProject,
+        historySnapshot: NleProject? = null,
+    ) {
+        val current = mutableState.value
+        if (project == current.project) return
+        val before = historySnapshot ?: current.project
+        if (before != null) pushProjectHistory(before)
+        val canvasItems = normalizeCanvasItems(current.canvasItems, project.durationMs)
+        pausePreview()
+        repository.clearResult()
+        mutableState.update {
+            it.copy(
+                project = project,
+                selectedClipId = it.selectedClipId?.takeIf { id -> project.clip(id) != null },
+                selectedTrackId = it.selectedTrackId?.takeIf { id -> project.track(id) != null },
+                playheadTimelineMs = it.playheadTimelineMs.coerceIn(0L, project.durationMs),
+                canvasItems = canvasItems,
+                selectedCanvasItemId = it.selectedCanvasItemId?.takeIf { id ->
+                    canvasItems.any { item -> item.id == id }
+                },
+                composition = null,
+                previewReady = false,
+                canUndoProject = projectUndoStack.isNotEmpty(),
+                canRedoProject = false,
+                previewError = null,
+            )
+        }
+        schedulePreviewUpdate()
+    }
+
+    private fun pushProjectHistory(previous: NleProject) {
+        if (projectUndoStack.lastOrNull() == previous) return
+        projectUndoStack.addLast(previous)
+        while (projectUndoStack.size > MAX_CANVAS_HISTORY) projectUndoStack.removeFirst()
+        projectRedoStack.clear()
+    }
+
+    private fun applyProjectHistory(project: NleProject) {
+        val current = mutableState.value
+        val canvasItems = normalizeCanvasItems(current.canvasItems, project.durationMs)
+        repository.clearResult()
+        mutableState.update {
+            it.copy(
+                project = project,
+                selectedClipId = it.selectedClipId?.takeIf { id -> project.clip(id) != null },
+                selectedTrackId = it.selectedTrackId?.takeIf { id -> project.track(id) != null },
+                playheadTimelineMs = it.playheadTimelineMs.coerceIn(0L, project.durationMs),
+                canvasItems = canvasItems,
+                composition = null,
+                previewReady = false,
+                canUndoProject = projectUndoStack.isNotEmpty(),
+                canRedoProject = projectRedoStack.isNotEmpty(),
+                previewError = null,
+            )
+        }
+        schedulePreviewUpdate()
+    }
+
+    private fun buildProjectComposition(project: NleProject): Composition = NleCompositionBuilder.build(
+        project = project,
+        sourceUris = project.sources.associate { source -> source.id to Uri.parse(source.uri) },
+        canvasItems = emptyList(),
+    )
+
     private fun buildComposition(
         source: MediaTrimSource,
         segments: List<TrimSegment>,
@@ -735,7 +1074,8 @@ class MediaTrimViewModel @Inject constructor(
             val source = current.source ?: return@launch
             try {
                 val composition = withContext(Dispatchers.Default) {
-                    buildComposition(source, current.segments)
+                    current.project?.let(::buildProjectComposition)
+                        ?: buildComposition(source, current.segments)
                 }
                 mutableState.update { it.copy(composition = composition, previewReady = false) }
                 currentPlayer.setComposition(

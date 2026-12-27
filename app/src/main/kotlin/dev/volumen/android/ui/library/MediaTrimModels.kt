@@ -43,6 +43,7 @@ data class MediaTrimRequest(
     val segments: List<TrimSegment>,
     val exportKind: MediaTrimExportKind = MediaTrimExportKind.EDIT,
     val canvasItems: List<MediaCanvasItem> = emptyList(),
+    val project: NleProject? = null,
 ) {
     init {
         require(segments.isNotEmpty()) { "A trim export needs at least one segment" }
@@ -58,10 +59,26 @@ data class MediaTrimRequest(
         require(canvasItems.all { it.endMs <= outputDurationMs }) {
             "Canvas items must fit inside the output timeline"
         }
+        if (project != null) {
+            require(project.clips.any { clip ->
+                clip.videoEnabled &&
+                    project.track(clip.trackId)?.type == NleTrackType.VIDEO &&
+                    project.track(clip.trackId)?.hidden == false &&
+                    project.source(clip.sourceId)?.hasVideo == true
+            }) {
+                "A multi-track export needs at least one video clip"
+            }
+            require(project.clips.all { clip ->
+                val source = project.source(clip.sourceId)
+                source != null && clip.sourceEndMs <= source.durationMs
+            }) {
+                "Timeline clips must fit inside their source media"
+            }
+        }
     }
 
     val outputDurationMs: Long
-        get() = segments.totalOutputDurationMs()
+        get() = project?.durationMs ?: segments.totalOutputDurationMs()
 }
 
 data class TrimTimelinePosition(

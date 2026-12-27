@@ -101,8 +101,14 @@ shell，支持取消、超时、结构化进度和原子输出。工具只生成
 
 GIF 配置通过 `libffmpeg.so -i` 的只读元数据探测获取显示宽高、小数帧率和时长；
 原生分辨率不添加缩放，原生帧率直接写入 `fps` 滤镜，静态图使用安全回退帧率。
-多段视频剪辑使用 Media3 `ClippingConfiguration + EditedMediaItemSequence + Composition`，
-每个选段可设置 `SpeedProvider`，预览与导出共用同一 Composition，保留原分辨率。
+多轨视频剪辑使用 `NleProject` 描述素材、视频/音频轨和 `NleClip`。每条轨按时间排序后通过
+`EditedMediaItemSequence.addGap` 补齐空隙，片段使用 `ClippingConfiguration` 限制源区间、
+`SpeedProvider` 处理变速，并按 `videoEnabled/audioEnabled` 与轨道静音状态设置
+`removeVideo/removeAudio`。视频轨通过 `Presentation` 统一到项目输出尺寸；多条 sequence
+组成同一个 Media3 `Composition`，因此 CompositionPlayer 与 Transformer 共享多轨预览/导出模型。
+视频轨按界面从上到下的顺序注册，Media3 的第一个视频源位于最上层，因此上方轨道覆盖下方轨道。
+导入素材先复制到应用缓存并探测时长、尺寸与音视频轨，分离音视频时使用 `linkGroupId` 保持
+移动、裁剪、变速和分割同步。
 画布元素使用归一化坐标与输出时间轴的 `startMs/endMs` 描述；Compose 预览通过
 `MediaCanvasRenderer` 绘制活跃图层与 draft，`MediaCanvasOverlay` 则在导出时继承 Media3
 `CanvasOverlay`，在每帧 `onDraw` 中用同一渲染器按输出时间轴过滤并绘制。画布效果只挂在

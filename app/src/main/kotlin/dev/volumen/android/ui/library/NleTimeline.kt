@@ -1,0 +1,459 @@
+package dev.volumen.android.ui.library
+
+import kotlin.math.ceil
+import kotlin.math.roundToLong
+
+internal const val NLE_MIN_CLIP_DURATION_MS = 100L
+
+/** Adds media to a compatible track, moving the new clip to the track tail when it overlaps. */
+fun NleProject.addSourceClip(
+    source: NleMediaSource,
+    trackId: String,
+    timelineStartMs: Long,
+): NleProject {
+    if (timelineStartMs < 0L || source.durationMs <= 0L) return this
+    val track = track(trackId) ?: return this
+    val videoEnabled = track.type == NleTrackType.VIDEO && source.hasVideo
+    val audioEnabled = source.hasAudio
+    if (!videoEnabled && !audioEnabled) return this
+    if (track.type == NleTrackType.VIDEO && !source.hasVideo) return this
+    if (track.type == NleTrackType.AUDIO && !source.hasAudio) return this
+
+    val outputDurationMs = source.durationMs.coerceAtLeast(1L)
+    if (timelineStartMs > Long.MAX_VALUE - outputDurationMs) return this
+    val requestedEndMs = timelineStartMs + outputDurationMs
+    val startMs = if (hasOverlap(trackId, timelineStartMs, requestedEndMs)) {
+        trackEndMs(trackId)
+    } else {
+        timelineStartMs
+    }
+    if (startMs > Long.MAX_VALUE - outputDurationMs) return this
+    val clip = NleClip(
+        id = nextId("clip-${source.id}"),
+        sourceId = source.id,
+        trackId = trackId,
+        timelineStartMs = startMs,
+        sourceStartMs = 0L,
+        sourceEndMs = source.durationMs,
+        videoEnabled = videoEnabled,
+        audioEnabled = audioEnabled,
+    )
+    val sources = if (source(source.id) == null) this.sources + source else this.sources
+    return copy(sources = sources, clips = clips + clip)
+}
+
+/** Moves a clip and its linked group together, preserving every member's relative offset. */
+fun NleProject.moveClip(
+    clipId: String,
+    newStartMs: Long,
+    newTrackId: String? = null,
+): NleProject {
+    val clip = clip(clipId) ?: return this
+    if (newStartMs < 0L) return this
+    val destinationTrackId = newTrackId ?: clip.trackId
+    val destinationTrack = track(destinationTrackId) ?: return this
+    if (!canPlaceOnTrack(clip, destinationTrack)) return this
+    if (clip.timelineStartMs == newStartMs && clip.trackId == destinationTrackId) return this
+    val group = linkedClips(clip)
+    val groupIds = group.mapTo(mutableSetOf(), NleClip::id)
+    val deltaMs = newStartMs - clip.timelineStartMs
+    val moves = group.map { member ->
+        val memberStartMs = if (member.id == clip.id) {
+            newStartMs
+        } else {
+            shiftTime(member.timelineStartMs, deltaMs) ?: return this
+        }
+        if (memberStartMs < 0L || memberStartMs > Long.MAX_VALUE - member.outputDurationMs) return this
+        val memberTrackId = if (member.id == clip.id) destinationTrackId else member.trackId
+        val memberTrack = track(memberTrackId) ?: return this
+        if (!canPlaceOnTrack(member, memberTrack)) return this
+        if (hasOverlap(memberTrackId, memberStartMs, memberStartMs + member.outputDurationMs, groupIds)) {
+            return this
+        }
+        val source = source(member.sourceId) ?: return this
+        val normalizedMember = if (member.id == clip.id && member.trackId != memberTrackId) {
+            when (memberTrack.type) {
+                NleTrackType.VIDEO -> member.copy(
+                    videoEnabled = member.videoEnabled && source.hasVideo,
+                    audioEnabled = member.audioEnabled && source.hasAudio,
+                )
+
+                NleTrackType.AUDIO -> member.copy(
+                    videoEnabled = false,
+                    audioEnabled = member.audioEnabled && source.hasAudio,
+                )
+            }
+        } else {
+            member
+        }
+        member.id to normalizedMember.copy(timelineStartMs = memberStartMs, trackId = memberTrackId)
+    }.toMap()
+    if (group.map { moves.getValue(it.id) }.hasInternalOverlap()) return this
+    return copy(clips = clips.map { moves[it.id] ?: it })
+}
+
+/** Trims the left edge of a linked group while preserving every member's timeline end. */
+fun NleProject.trimClipStart(clipId: String, newTimelineStartMs: Long): NleProject {
+    val clip = clip(clipId) ?: return this
+    val group = linkedClips(clip)
+    if (!group.sharesSourceEdit(clip)) return this
+    val timelineEndMs = clip.timelineEndMs
+    if (newTimelineStartMs < 0L || newTimelineStartMs > timelineEndMs - NLE_MIN_CLIP_DURATION_MS) {
+        return this
+    }
+    if (newTimelineStartMs == clip.timelineStartMs) return this
+    val source = source(clip.sourceId) ?: return this
+    if (clip.sourceEndMs > source.durationMs) return this
+    val outputDurationMs = timelineEndMs - newTimelineStartMs
+    val durationRange = sourceDurationRange(outputDurationMs, clip.speed) ?: return this
+    val firstSourceStart = (clip.sourceEndMs - durationRange.last).coerceAtLeast(0L)
+    val lastSourceStart = clip.sourceEndMs - durationRange.first
+    if (firstSourceStart > lastSourceStart) return this
+    val preferredSourceStart = clip.sourceStartMs +
+        ((newTimelineStartMs - clip.timelineStartMs).toDouble() * clip.speed).roundToLong()
+    val sourceStartMs = matchingSourcePosition(
+        preferred = preferredSourceStart,
+        range = firstSourceStart..lastSourceStart,
+        sourceEndMs = clip.sourceEndMs,
+        speed = clip.speed,
+        outputDurationMs = outputDurationMs,
+    ) ?: return this
+    val groupIds = group.mapTo(mutableSetOf(), NleClip::id)
+    val deltaMs = newTimelineStartMs - clip.timelineStartMs
+    val trims = group.map { member ->
+        val memberStartMs = shiftTime(member.timelineStartMs, deltaMs) ?: return this
+        val memberEndMs = shiftTime(member.timelineEndMs, deltaMs) ?: return this
+        if (memberStartMs < 0L || memberEndMs - memberStartMs < NLE_MIN_CLIP_DURATION_MS) return this
+        if (hasOverlap(member.trackId, memberStartMs, memberEndMs, groupIds)) return this
+        member.id to member.copy(timelineStartMs = memberStartMs, sourceStartMs = sourceStartMs)
+    }.toMap()
+    return copy(
+        clips = clips.map {
+            trims[it.id] ?: it
+        },
+    )
+}
+
+/** Trims the right edge of a linked group while preserving every member's timeline start. */
+fun NleProject.trimClipEnd(clipId: String, newTimelineEndMs: Long): NleProject {
+    val clip = clip(clipId) ?: return this
+    val group = linkedClips(clip)
+    if (!group.sharesSourceEdit(clip)) return this
+    if (newTimelineEndMs < clip.timelineStartMs ||
+        newTimelineEndMs - clip.timelineStartMs < NLE_MIN_CLIP_DURATION_MS
+    ) {
+        return this
+    }
+    if (newTimelineEndMs == clip.timelineEndMs) return this
+    val source = source(clip.sourceId) ?: return this
+    if (clip.sourceEndMs > source.durationMs) return this
+    val outputDurationMs = newTimelineEndMs - clip.timelineStartMs
+    val durationRange = sourceDurationRange(outputDurationMs, clip.speed) ?: return this
+    if (clip.sourceStartMs > Long.MAX_VALUE - durationRange.first) return this
+    val firstSourceEnd = clip.sourceStartMs + durationRange.first
+    if (clip.sourceStartMs > Long.MAX_VALUE - durationRange.last) return this
+    val lastSourceEnd = minOf(source.durationMs, clip.sourceStartMs + durationRange.last)
+    if (firstSourceEnd > lastSourceEnd) return this
+    val preferredSourceEnd = clip.sourceStartMs + (outputDurationMs.toDouble() * clip.speed).roundToLong()
+    val sourceEndMs = matchingSourcePosition(
+        preferred = preferredSourceEnd,
+        range = firstSourceEnd..lastSourceEnd,
+        sourceStartMs = clip.sourceStartMs,
+        speed = clip.speed,
+        outputDurationMs = outputDurationMs,
+    ) ?: return this
+    val groupIds = group.mapTo(mutableSetOf(), NleClip::id)
+    val deltaMs = newTimelineEndMs - clip.timelineEndMs
+    val trims = group.map { member ->
+        val memberEndMs = shiftTime(member.timelineEndMs, deltaMs) ?: return this
+        if (memberEndMs < member.timelineStartMs ||
+            memberEndMs - member.timelineStartMs < NLE_MIN_CLIP_DURATION_MS
+        ) {
+            return this
+        }
+        if (hasOverlap(member.trackId, member.timelineStartMs, memberEndMs, groupIds)) return this
+        member.id to member.copy(sourceEndMs = sourceEndMs)
+    }.toMap()
+    return copy(
+        clips = clips.map {
+            trims[it.id] ?: it
+        },
+    )
+}
+
+/** Splits a clip and every member of its non-null link group at the same relative edit point. */
+fun NleProject.splitClipAt(clipId: String, timelinePositionMs: Long): NleProject {
+    val target = clip(clipId) ?: return this
+    val linkGroupId = target.linkGroupId
+    val linkedClips = if (linkGroupId == null) {
+        listOf(target)
+    } else {
+        clips.filter { it.linkGroupId == linkGroupId }
+    }
+    val splits = linkedClips.map { clip ->
+        val relativeOffsetMs = clip.timelineStartMs - target.timelineStartMs
+        if (relativeOffsetMs > 0L && timelinePositionMs > Long.MAX_VALUE - relativeOffsetMs) {
+            return this
+        }
+        if (relativeOffsetMs < 0L && timelinePositionMs < Long.MIN_VALUE - relativeOffsetMs) {
+            return this
+        }
+        val positionMs = timelinePositionMs + relativeOffsetMs
+        clip to (splitSourcePosition(clip, positionMs) ?: return this)
+    }
+    val usedIds = allIds().toMutableSet()
+    val nextLinkGroupId = linkGroupId?.let { freshId("link-$it-split", usedIds) }
+    val replacements = splits.associate { (clip, sourcePositionMs) ->
+        val firstId = freshId("${clip.id}-a", usedIds)
+        val secondId = freshId("${clip.id}-b", usedIds)
+        clip.id to listOf(
+            clip.copy(id = firstId, sourceEndMs = sourcePositionMs),
+            clip.copy(
+                id = secondId,
+                timelineStartMs = clip.timelineStartMs +
+                    ((sourcePositionMs - clip.sourceStartMs).toDouble() / clip.speed).roundToLong(),
+                sourceStartMs = sourcePositionMs,
+                linkGroupId = nextLinkGroupId,
+            ),
+        )
+    }
+    return copy(clips = clips.flatMap { replacements[it.id] ?: listOf(it) })
+}
+
+fun NleProject.deleteClip(clipId: String): NleProject {
+    if (clip(clipId) == null) return this
+    return copy(clips = clips.filterNot { it.id == clipId })
+}
+
+/** Duplicates a complete link group after the original when possible, otherwise appends the group. */
+fun NleProject.duplicateClip(clipId: String): NleProject {
+    val clip = clip(clipId) ?: return this
+    val group = linkedClips(clip)
+    val groupIds = group.mapTo(mutableSetOf(), NleClip::id)
+    val preferredStartMs = clip.timelineEndMs
+    fun placementsAt(targetStartMs: Long): List<Pair<NleClip, Long>>? {
+        val deltaMs = targetStartMs - clip.timelineStartMs
+        return group.map { member ->
+            val startMs = shiftTime(member.timelineStartMs, deltaMs) ?: return null
+            if (startMs < 0L || startMs > Long.MAX_VALUE - member.outputDurationMs) return null
+            member to startMs
+        }
+    }
+    fun collides(placements: List<Pair<NleClip, Long>>): Boolean = placements.any { (member, startMs) ->
+        hasOverlap(member.trackId, startMs, startMs + member.outputDurationMs, groupIds)
+    }
+
+    val preferredPlacements = placementsAt(preferredStartMs) ?: return this
+    val placements = if (collides(preferredPlacements)) {
+        val groupTailStartMs = group.maxOf { member ->
+            val relativeOffsetMs = member.timelineStartMs - clip.timelineStartMs
+            val trackEndMs = trackEndMs(member.trackId)
+            if (relativeOffsetMs < 0L && trackEndMs > Long.MAX_VALUE + relativeOffsetMs) return this
+            trackEndMs - relativeOffsetMs
+        }
+        placementsAt(groupTailStartMs) ?: return this
+    } else {
+        preferredPlacements
+    }
+    if (collides(placements)) return this
+
+    val usedIds = allIds().toMutableSet()
+    val newLinkGroupId = clip.linkGroupId?.let { freshId("link-$it-copy", usedIds) }
+    val duplicates = placements.map { (member, startMs) ->
+        member.copy(
+            id = freshId("${member.id}-copy", usedIds),
+            timelineStartMs = startMs,
+            linkGroupId = newLinkGroupId,
+        )
+    }
+    return copy(clips = clips + duplicates)
+}
+
+/** Splits an integrated video clip into linked video-only and audio-only clips on two tracks. */
+fun NleProject.separateClipAudioVideo(clipId: String): NleProject {
+    val clip = clip(clipId) ?: return this
+    val track = track(clip.trackId) ?: return this
+    val source = source(clip.sourceId) ?: return this
+    if (track.type != NleTrackType.VIDEO || !clip.videoEnabled || !clip.audioEnabled ||
+        !source.hasVideo || !source.hasAudio
+    ) {
+        return this
+    }
+    val usedIds = allIds().toMutableSet()
+    val audioTrackId = freshId("track-audio", usedIds)
+    val audioClipId = freshId("${clip.id}-audio", usedIds)
+    val linkGroupId = clip.linkGroupId ?: freshId("link-${clip.id}", usedIds)
+    val audioTrack = NleTrack(
+        id = audioTrackId,
+        type = NleTrackType.AUDIO,
+        name = "Audio",
+    )
+    val videoClip = clip.copy(audioEnabled = false, linkGroupId = linkGroupId)
+    val audioClip = clip.copy(
+        id = audioClipId,
+        trackId = audioTrackId,
+        videoEnabled = false,
+        linkGroupId = linkGroupId,
+    )
+    return copy(
+        tracks = tracks + audioTrack,
+        clips = clips.flatMap { if (it.id == clip.id) listOf(videoClip, audioClip) else listOf(it) },
+    )
+}
+
+fun NleProject.addTrack(type: NleTrackType): NleProject = copy(
+    tracks = tracks + NleTrack(
+        id = nextId("track-${type.name.lowercase()}"),
+        type = type,
+        name = if (type == NleTrackType.VIDEO) "Video" else "Audio",
+    ),
+)
+
+fun NleProject.toggleTrackMuted(trackId: String): NleProject {
+    if (track(trackId) == null) return this
+    return copy(tracks = tracks.map { if (it.id == trackId) it.copy(muted = !it.muted) else it })
+}
+
+fun NleProject.toggleTrackHidden(trackId: String): NleProject {
+    if (track(trackId) == null) return this
+    return copy(tracks = tracks.map { if (it.id == trackId) it.copy(hidden = !it.hidden) else it })
+}
+
+private fun NleProject.canPlaceOnTrack(clip: NleClip, track: NleTrack): Boolean {
+    val source = source(clip.sourceId) ?: return false
+    return when (track.type) {
+        NleTrackType.VIDEO -> source.hasVideo
+        NleTrackType.AUDIO -> source.hasAudio
+    }
+}
+
+private fun NleProject.linkedClips(clip: NleClip): List<NleClip> {
+    val linkGroupId = clip.linkGroupId ?: return listOf(clip)
+    return clips.filter { it.linkGroupId == linkGroupId }
+}
+
+private fun List<NleClip>.sharesSourceEdit(target: NleClip): Boolean = all { clip ->
+    clip.sourceId == target.sourceId && clip.sourceStartMs == target.sourceStartMs &&
+        clip.sourceEndMs == target.sourceEndMs && clip.speed == target.speed
+}
+
+private fun List<NleClip>.hasInternalOverlap(): Boolean {
+    for (firstIndex in indices) {
+        val first = this[firstIndex]
+        for (secondIndex in firstIndex + 1 until size) {
+            val second = this[secondIndex]
+            if (first.trackId == second.trackId &&
+                first.timelineStartMs < second.timelineEndMs &&
+                second.timelineStartMs < first.timelineEndMs
+            ) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+private fun shiftTime(timeMs: Long, deltaMs: Long): Long? {
+    if (deltaMs > 0L && timeMs > Long.MAX_VALUE - deltaMs) return null
+    if (deltaMs < 0L && timeMs < Long.MIN_VALUE - deltaMs) return null
+    return timeMs + deltaMs
+}
+
+private fun NleProject.hasOverlap(
+    trackId: String,
+    startMs: Long,
+    endMs: Long,
+    excludingClipIds: Set<String> = emptySet(),
+): Boolean = clips.any { clip ->
+    clip.id !in excludingClipIds && clip.trackId == trackId &&
+        startMs < clip.timelineEndMs && clip.timelineStartMs < endMs
+}
+
+private fun NleProject.trackEndMs(trackId: String): Long =
+    clips.filter { it.trackId == trackId }.maxOfOrNull(NleClip::timelineEndMs) ?: 0L
+
+private fun NleProject.allIds(): Set<String> = buildSet {
+    addAll(sources.map(NleMediaSource::id))
+    addAll(tracks.map(NleTrack::id))
+    addAll(clips.map(NleClip::id))
+    addAll(canvasItems.map(MediaCanvasItem::id))
+    addAll(clips.mapNotNull(NleClip::linkGroupId))
+}
+
+private fun NleProject.nextId(prefix: String): String = freshId(prefix, allIds())
+
+private fun freshId(prefix: String, usedIds: Set<String>): String {
+    if (prefix !in usedIds) return prefix
+    var suffix = 2
+    while ("$prefix-$suffix" in usedIds) suffix++
+    return "$prefix-$suffix"
+}
+
+/**
+ * Integer source durations that round to the requested output duration at [speed]. The upper
+ * bound is exclusive before conversion because Kotlin rounds exact positive halves upward.
+ */
+private fun sourceDurationRange(outputDurationMs: Long, speed: Float): LongRange? {
+    if (outputDurationMs <= 0L) return null
+    val first = ceil((outputDurationMs - 0.5) * speed).toLong().coerceAtLeast(1L)
+    val afterLast = ceil((outputDurationMs + 0.5) * speed).toLong()
+    val last = (afterLast - 1L).coerceAtLeast(first)
+    if (last < first) return null
+    return first..last
+}
+
+private fun matchingSourcePosition(
+    preferred: Long,
+    range: LongRange,
+    speed: Float,
+    outputDurationMs: Long,
+    sourceStartMs: Long = 0L,
+    sourceEndMs: Long? = null,
+): Long? {
+    val clamped = preferred.coerceIn(range.first, range.last)
+    val candidates = buildList {
+        add(clamped)
+        if (clamped > range.first) add(clamped - 1L)
+        if (clamped < range.last) add(clamped + 1L)
+        add(range.first)
+        add(range.last)
+    }
+    return candidates.distinct().firstOrNull { candidate ->
+        val duration = if (sourceEndMs != null) {
+            sourceEndMs - candidate
+        } else {
+            candidate - sourceStartMs
+        }
+        duration > 0L && (duration.toDouble() / speed).roundToLong() == outputDurationMs
+    }
+}
+
+private fun splitSourcePosition(clip: NleClip, timelinePositionMs: Long): Long? {
+    val firstOutputDurationMs = timelinePositionMs - clip.timelineStartMs
+    val secondOutputDurationMs = clip.timelineEndMs - timelinePositionMs
+    if (firstOutputDurationMs < NLE_MIN_CLIP_DURATION_MS ||
+        secondOutputDurationMs < NLE_MIN_CLIP_DURATION_MS
+    ) {
+        return null
+    }
+    val firstRange = sourceDurationRange(firstOutputDurationMs, clip.speed) ?: return null
+    val secondRange = sourceDurationRange(secondOutputDurationMs, clip.speed) ?: return null
+    if (clip.sourceStartMs > Long.MAX_VALUE - firstRange.first ||
+        clip.sourceEndMs > Long.MAX_VALUE - secondRange.last
+    ) {
+        return null
+    }
+    val firstPosition = maxOf(clip.sourceStartMs + firstRange.first, clip.sourceEndMs - secondRange.last)
+    val lastPosition = minOf(clip.sourceStartMs + firstRange.last, clip.sourceEndMs - secondRange.first)
+    if (firstPosition > lastPosition) return null
+    val preferred = clip.sourceStartMs + (firstOutputDurationMs.toDouble() * clip.speed).roundToLong()
+    val clamped = preferred.coerceIn(firstPosition, lastPosition)
+    val candidates = listOf(clamped, firstPosition, lastPosition)
+    return candidates.distinct().firstOrNull { position ->
+        val firstDuration = position - clip.sourceStartMs
+        val secondDuration = clip.sourceEndMs - position
+        firstDuration > 0L && secondDuration > 0L &&
+            (firstDuration.toDouble() / clip.speed).roundToLong() == firstOutputDurationMs &&
+            (secondDuration.toDouble() / clip.speed).roundToLong() == secondOutputDurationMs
+    }
+}
