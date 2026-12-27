@@ -1,6 +1,7 @@
 package dev.volumen.android.ui.library
 
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import dev.volumen.converter.ConversionCancellation
 import dev.volumen.converter.ConversionException
 import java.io.File
@@ -24,6 +25,26 @@ internal data class GifTrimFrames(
     val averageFps: Int,
 )
 
+/** Maps one source-frame overlap using cumulative segment boundaries, avoiding per-frame round drift. */
+internal fun gifFrameOutputRange(
+    segment: TrimSegment,
+    segmentOutputStartMs: Long,
+    overlapStartMs: Long,
+    overlapEndMs: Long,
+): LongRange? {
+    val startMs = segmentOutputStartMs + (
+        (overlapStartMs - segment.sourceStartMs).toDouble() / segment.speed
+        ).roundToLong()
+    val endMs = if (overlapEndMs == segment.sourceEndMs) {
+        segmentOutputStartMs + segment.outputDurationMs
+    } else {
+        segmentOutputStartMs + (
+            (overlapEndMs - segment.sourceStartMs).toDouble() / segment.speed
+            ).roundToLong()
+    }
+    return if (endMs > startMs) startMs until endMs else null
+}
+
 /**
  * Decodes the ordered GIF edit into PNG frames. The bundled FFmpeg build only exposes the first
  * frame of GIF inputs, so animation-preserving exports decode with GifDrawable and let FFmpeg
@@ -31,6 +52,7 @@ internal data class GifTrimFrames(
  * before the existing converter path writes the GIF.
  */
 internal object GifFrameExporter {
+    internal const val MAX_SOURCE_FRAMES = 10_000
     private const val MAX_INPUT_BYTES = 256L * 1024 * 1024
     private const val MAX_SELECTED_FRAMES = 300
     private const val MAX_FRAME_PIXELS = 16_777_216L
@@ -41,11 +63,12 @@ internal object GifFrameExporter {
         input: File,
         outputDirectory: File,
         segments: List<TrimSegment>,
+        canvasItems: List<MediaCanvasItem> = emptyList(),
         fallbackFps: Int,
         cancellation: ConversionCancellation?,
     ): GifTrimFrames {
         require(segments.isNotEmpty()) { "Invalid empty GIF edit" }
-        return extractFrames(input, outputDirectory, segments, fallbackFps, cancellation)
+        return extractFrames(input, outputDirectory, segments, canvasItems, fallbackFps, cancellation)
     }
 
     suspend fun extract(
@@ -67,6 +90,7 @@ internal object GifFrameExporter {
         input: File,
         outputDirectory: File,
         segments: List<TrimSegment>,
+        canvasItems: List<MediaCanvasItem>,
         fallbackFps: Int,
         cancellation: ConversionCancellation?,
     ): GifTrimFrames = withContext(Dispatchers.IO) {
@@ -86,6 +110,9 @@ internal object GifFrameExporter {
         try {
             val frameCount = drawable.numberOfFrames
             if (frameCount <= 0) throw MediaTrimException("GIF 中没有可用的动画帧")
+            if (frameCount > MAX_SOURCE_FRAMES) {
+                throw MediaTrimException("GIF 帧数过多，请先压缩后再剪辑")
+            }
             val width = drawable.intrinsicWidth
             val height = drawable.intrinsicHeight
             if (width <= 0 || height <= 0) throw MediaTrimException("无法读取 GIF 尺寸")
@@ -93,11 +120,8 @@ internal object GifFrameExporter {
             if (framePixels > MAX_FRAME_PIXELS) {
                 throw MediaTrimException("GIF 单帧分辨率过大，请先压缩后再裁剪")
             }
-            val fallbackDurationMs = if (fallbackFps > 0) {
-                (1_000.0 / fallbackFps).roundToLong().coerceIn(1L, 60_000L)
-            } else {
-                100L
-            }
+            // Keep the preview and exporter on the same timeline for malformed zero-delay GIFs.
+            val fallbackDurationMs = 100L
             val sourceFrames = buildList {
                 var frameStartMs = 0L
                 for (index in 0 until frameCount) {
@@ -110,20 +134,51 @@ internal object GifFrameExporter {
                 }
             }
             val selected = mutableListOf<SelectedFrame>()
+            var segmentOutputStartMs = 0L
             for (segment in segments) {
+                val segmentOutputEndMs = segmentOutputStartMs + segment.outputDurationMs
                 for (sourceFrame in sourceFrames) {
                     currentCoroutineContext().ensureActive()
                     ensureNotCancelled(cancellation)
                     val overlapStartMs = maxOf(sourceFrame.startMs, segment.sourceStartMs)
                     val overlapEndMs = minOf(sourceFrame.endMs, segment.sourceEndMs)
                     if (overlapEndMs > overlapStartMs) {
-                        val outputDurationMs = (
-                            (overlapEndMs - overlapStartMs).toDouble() / segment.speed
-                            ).roundToLong().coerceAtLeast(1L)
-                        selected += SelectedFrame(sourceFrame.index, outputDurationMs)
+                        val outputRange = gifFrameOutputRange(
+                            segment = segment,
+                            segmentOutputStartMs = segmentOutputStartMs,
+                            overlapStartMs = overlapStartMs,
+                            overlapEndMs = overlapEndMs,
+                        ) ?: continue
+                        val frameOutputStartMs = outputRange.first
+                        val frameOutputEndMs = outputRange.last + 1
+                        val outputDurationMs = frameOutputEndMs - frameOutputStartMs
+                        if (outputDurationMs <= 0L) continue
+                        if (outputDurationMs > 60_000L) {
+                            throw MediaTrimException("GIF 单帧显示时长不能超过 60 秒，请缩短选段")
+                        }
+                        val boundaries = sortedSetOf(frameOutputStartMs, frameOutputEndMs)
+                        for (item in canvasItems) {
+                            if (item.startMs > frameOutputStartMs && item.startMs < frameOutputEndMs) {
+                                boundaries += item.startMs
+                            }
+                            if (item.endMs > frameOutputStartMs && item.endMs < frameOutputEndMs) {
+                                boundaries += item.endMs
+                            }
+                        }
+                        val boundaryList = boundaries.toList()
+                        for (index in 0 until boundaryList.lastIndex) {
+                            val pieceStartMs = boundaryList[index]
+                            val pieceEndMs = boundaryList[index + 1]
+                            selected += SelectedFrame(
+                                index = sourceFrame.index,
+                                durationMillis = pieceEndMs - pieceStartMs,
+                                outputStartMs = pieceStartMs,
+                            )
+                        }
                     }
                     if (sourceFrame.startMs >= segment.sourceEndMs) break
                 }
+                segmentOutputStartMs = segmentOutputEndMs
             }
             if (selected.isEmpty()) throw MediaTrimException("所选区间不包含 GIF 动画帧")
             if (selected.size > MAX_SELECTED_FRAMES) {
@@ -141,18 +196,35 @@ internal object GifFrameExporter {
                 currentCoroutineContext().ensureActive()
                 ensureNotCancelled(cancellation)
                 val bitmap = drawable.seekToFrameAndGet(selectedFrame.index)
+                val activeCanvasItems = canvasItems.filter {
+                    it.isActiveAt(selectedFrame.outputStartMs + selectedFrame.durationMillis / 2L)
+                }
+                val renderedBitmap = if (activeCanvasItems.isEmpty()) {
+                    bitmap
+                } else {
+                    val composed = bitmap.copy(Bitmap.Config.ARGB_8888, true) ?: bitmap
+                    try {
+                        MediaCanvasRenderer.draw(Canvas(composed), activeCanvasItems, width, height)
+                    } catch (error: Exception) {
+                        if (composed !== bitmap) composed.recycle()
+                        bitmap.recycle()
+                        throw error
+                    }
+                    composed
+                }
                 val frameFile = File(
                     outputDirectory,
                     String.format(Locale.US, "frame-%04d.png", outputIndex),
                 )
                 try {
                     val wrote = frameFile.outputStream().use { output ->
-                        bitmap.compress(Bitmap.CompressFormat.PNG, 100, output)
+                        renderedBitmap.compress(Bitmap.CompressFormat.PNG, 100, output)
                     }
                     if (!wrote) throw MediaTrimException("无法导出 GIF 帧")
                     check(frameFile.setLastModified(BASE_EPOCH_MS + outputStartMs))
                 } finally {
-                    bitmap.recycle()
+                    renderedBitmap.recycle()
+                    if (renderedBitmap !== bitmap) bitmap.recycle()
                 }
                 outputStartMs += selectedFrame.durationMillis
                 GifTrimFrame(frameFile, selectedFrame.durationMillis)
@@ -183,5 +255,6 @@ internal object GifFrameExporter {
     private data class SelectedFrame(
         val index: Int,
         val durationMillis: Long,
+        val outputStartMs: Long,
     )
 }

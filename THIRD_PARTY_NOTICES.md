@@ -31,6 +31,11 @@ Reference projects consulted for design evidence include
 [Now in Android](https://github.com/android/nowinandroid). Their source code is
 not included in Volumen.
 
+[AkariDroid](https://github.com/takusan23/AkariDroid) (Apache-2.0) was also
+consulted for timed canvas layers, touch editing, undo/redo, and the principle
+of sharing one render model between preview and export. Volumen implements the
+feature with AndroidX Media3 `CanvasOverlay`; no AkariDroid source is included.
+
 Before publishing a release, review the licenses of all resolved Gradle/Python
 dependencies and retain their notices in the distributed application.
 

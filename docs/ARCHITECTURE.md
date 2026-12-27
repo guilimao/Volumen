@@ -10,7 +10,7 @@
 - `:core:ytdlp` 管理版本目录、原子 active 指针、Chaquopy Python 桥接和更新状态机。
 - `:core:downloader` 实现 Binder IPC、前台 Service、队列、取消与进度节流。
 - `:core:converter` 实现轻量 FFmpeg 转换、取消、进度与错误映射。
-- Media3 Transformer 在 app 层实现视频 `Composition`/`EditedMediaItem` 剪辑、预览和 MP4 导出。
+- Media3 Transformer 在 app 层实现视频 `Composition`/`EditedMediaItem` 剪辑、定时画布图层、预览和 MP4 导出。
 - `:core:native` 只打包 APK 内置的 QuickJS/FFmpeg 可执行文件。
 
 ## 2. 进程模型
@@ -103,8 +103,15 @@ GIF 配置通过 `libffmpeg.so -i` 的只读元数据探测获取显示宽高、
 原生分辨率不添加缩放，原生帧率直接写入 `fps` 滤镜，静态图使用安全回退帧率。
 多段视频剪辑使用 Media3 `ClippingConfiguration + EditedMediaItemSequence + Composition`，
 每个选段可设置 `SpeedProvider`，预览与导出共用同一 Composition，保留原分辨率。
+画布元素使用归一化坐标与输出时间轴的 `startMs/endMs` 描述；Compose 预览通过
+`MediaCanvasRenderer` 绘制活跃图层与 draft，`MediaCanvasOverlay` 则在导出时继承 Media3
+`CanvasOverlay`，在每帧 `onDraw` 中用同一渲染器按输出时间轴过滤并绘制。画布效果只挂在
+Transformer 的 Composition 级，避免预览重复烧录，也避免选段边界偏移和 GL 管线重建。
+预览、单段导出和整条时间轴导出共享相同的数据模型与绘制逻辑，不需要自研 OpenGL/MediaCodec 管线。
 由于 Media3 默认只能读取 GIF 的单帧且没有 GIF 编码器，动图剪辑共享同一选段顺序/区间/变速模型，
-使用 GifDrawable 按顺序解码帧并保留帧时长，再通过 FFmpeg `makeGif(List<File>)` 兼容导出 GIF。
+使用 GifDrawable 按顺序解码帧、在对应输出帧时间合成活跃画布元素并保留帧时长，再通过
+FFmpeg `makeGif(List<File>)` 兼容导出 GIF。预览和导出都将零时长帧按 100ms 处理，并在解码前
+限制源 GIF 总帧数，避免帧炸弹导致内存耗尽。
 导出使用 image2 纳秒文件时间戳与末尾哨兵帧保留可变帧率，并限制帧数、像素和临时磁盘预算。
 内置 FFmpeg 对 GIF 输入只能输出首帧，因此不能直接用 `makeGif(File)` 处理动画 GIF。
 

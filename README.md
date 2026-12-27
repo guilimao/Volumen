@@ -23,6 +23,8 @@ yt-dlp 应用内独立更新。
 - 支持 arm64-v8a 与 x86_64，最低 Android 8.0（API 26）。
 - 可配置保存目录，默认按 `Video`、`Audio`、`Images` 分类到 `Download/Volumen`。
 - 媒体库附带轻量压缩、转码、动图制作与音频调整；动图制作支持 GIF/APNG/WebP/MP4、完整或自选片段、自定义尺寸与裁剪、原生/常用/手动帧率、调色板与抖动、循环、变速和图片序列排序，结果作为新媒体记录保存。
+- 视频和动图支持多段非线性剪辑（分割、排序、变速、单段/拼接导出），结果作为新媒体记录保存。
+- 视频/动图剪辑器支持定时画布图层：自由画笔、文字、矩形、椭圆，可选颜色/粗细、拖动与缩放、撤销/重做；预览与 MP4/GIF 导出按同一时间轴逐帧烧录。
 - 自动增量扫描保存目录中的已有媒体并加入媒体库，按 URI、大小和修改时间去重，不将本地扫描记录混入下载队列。
 
 ## 架构
@@ -41,7 +43,7 @@ yt-dlp 应用内独立更新。
 UI 进程从不导入 yt-dlp。媒体解析与下载通过 Binder 交给独立的
 `:downloader` 进程；更新器只操作纯 Python ZIP/wheel，不下载或执行原生代码。详细设计见
 [架构文档](docs/ARCHITECTURE.md) 和 [更新安全文档](docs/UPDATING_YTDLP.md)。
-视频剪辑在 app 层使用 Media3 `CompositionPlayer`/Transformer 的 `Composition`/`EditedMediaItem` 模型。
+视频剪辑在 app 层使用 Media3 `CompositionPlayer`/Transformer 的 `Composition`/`EditedMediaItem` 模型；Compose 预览与 `CanvasOverlay.onDraw` 编码共用时间轴模型和 `MediaCanvasRenderer`。
 
 ## 构建
 
@@ -97,9 +99,9 @@ chmod”不是可接受的更新方案。
 - 附带转换使用内置 FFmpeg 原生编码器：图像为 JPEG/PNG/GIF/APNG，WebP 使用
   静态链接的 libwebp，视频为 MP4（MPEG-4 Part 2），音频为 M4A/AAC；不包含
   H.264、WebM、MP3 编码以保持轻量。
-- 视频裁剪使用 Media3 Transformer 输出 H.264/AAC MP4。Media3 不支持 GIF 多帧
-  解码/编码，因此动图裁剪使用同一 Media3 剪辑模型选择区间，由 GifDrawable 解码所选帧后
-  交给 FFmpeg 兼容导出 GIF。
+- 视频裁剪使用 Media3 Transformer 输出 H.264/AAC MP4，画布图层在输出分辨率逐帧烧录。
+  Media3 不支持 GIF 多帧解码/编码，因此动图剪辑使用同一时间轴模型选择区间，由
+  GifDrawable 解码所选帧、合成画布图层后交给 FFmpeg 兼容导出 GIF。
 
 ## 测试与许可
 

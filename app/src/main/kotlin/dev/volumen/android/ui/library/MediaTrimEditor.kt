@@ -106,7 +106,13 @@ import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import pl.droidsonroids.gif.GifDrawable
 
 /** Full-screen non-linear media editor. The caller owns the selected task/output pair. */
@@ -122,6 +128,7 @@ fun MediaTrimEditorDialog(
     val export by viewModel.exportState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     var speedTargetId by remember { mutableStateOf<String?>(null) }
+    var textTarget by remember { mutableStateOf<Pair<MediaCanvasItem?, CanvasPoint?>?>(null) }
     val speedTarget = state.segments.firstOrNull { it.id == speedTargetId }
 
     LaunchedEffect(task.id, output.name, output.uri) {
@@ -205,7 +212,19 @@ fun MediaTrimEditorDialog(
                             }
                         }
                         else -> {
-                            TrimPreview(state = state, player = viewModel.previewPlayer)
+                            TrimPreview(state = state, player = viewModel.previewPlayer) {
+                                MediaCanvasDrawingLayer(
+                                    state = state,
+                                    enabled = state.ready && !export.running,
+                                    onAddItem = viewModel::addCanvasItem,
+                                    onSelectItem = viewModel::selectCanvasItem,
+                                    onDeleteItem = viewModel::deleteCanvasItem,
+                                    onBeginEdit = viewModel::beginCanvasEdit,
+                                    onUpdateDraft = viewModel::updateCanvasItemDraft,
+                                    onEndEdit = viewModel::endCanvasEdit,
+                                    onAddTextAt = { point -> textTarget = null to point },
+                                )
+                            }
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -248,6 +267,15 @@ fun MediaTrimEditorDialog(
                                 onValueChange = viewModel::onPreviewPositionChange,
                                 onScrubbingChanged = viewModel::onScrubbingChanged,
                             )
+                            MediaCanvasToolBar(
+                                state = state,
+                                enabled = state.ready && !export.running,
+                                onToolChange = viewModel::setCanvasTool,
+                                onColorChange = viewModel::setCanvasColor,
+                                onStrokeWidthChange = viewModel::setCanvasStrokeWidth,
+                                onUndo = viewModel::undoCanvas,
+                                onRedo = viewModel::redoCanvas,
+                            )
                             state.previewError?.let { message ->
                                 TrimMessageCard(
                                     title = "预览不可用",
@@ -289,18 +317,29 @@ fun MediaTrimEditorDialog(
                                     onExport = { viewModel.exportSegment(segment.id) },
                                 )
                             }
+                            state.selectedCanvasItem?.let { item ->
+                                MediaCanvasItemEditor(
+                                    state = state,
+                                    enabled = state.ready && !export.running,
+                                    onBeginEdit = viewModel::beginCanvasEdit,
+                                    onUpdateDraft = viewModel::updateCanvasItemDraft,
+                                    onEndEdit = viewModel::endCanvasEdit,
+                                    onDelete = viewModel::deleteCanvasItem,
+                                    onEditText = { textTarget = it to null },
+                                )
+                            }
                             TrimMessageCard(
                                 title = if (state.source?.kind == MediaKind.GIF) {
                                     "GIF 多段兼容导出"
                                 } else {
-                                    "Media3 原分辨率导出"
+                                    "Media3 原分辨率画布导出"
                                 },
                                 message = if (state.source?.kind == MediaKind.GIF) {
                                     "预览与导出都按选段顺序、源区间和变速映射动画帧；" +
                                         "导出使用 GifDrawable 解码与 FFmpeg 编码。"
                                 } else {
-                                    "预览和导出共用 CompositionPlayer / Transformer 的同一 " +
-                                        "EditedMediaItemSequence，不添加缩放效果，输出 MP4。"
+                                    "预览和导出共用时间轴与 MediaCanvasRenderer；MP4 导出通过 " +
+                                        "Media3 CanvasOverlay 逐帧烧录画布元素。"
                                 },
                                 error = false,
                             )
@@ -330,37 +369,67 @@ fun MediaTrimEditorDialog(
             },
         )
     }
+
+    textTarget?.let { (existingItem, position) ->
+        MediaCanvasTextDialog(
+            state = state,
+            existingItem = existingItem,
+            position = position,
+            onDismiss = { textTarget = null },
+            onConfirm = { item ->
+                if (existingItem == null) viewModel.addCanvasItem(item) else viewModel.updateCanvasItem(item)
+                textTarget = null
+            },
+        )
+    }
 }
 
 @Composable
-private fun TrimPreview(state: MediaTrimEditorState, player: androidx.media3.transformer.CompositionPlayer?) {
-    Box(
+private fun TrimPreview(
+    state: MediaTrimEditorState,
+    player: androidx.media3.transformer.CompositionPlayer?,
+    canvasOverlay: @Composable () -> Unit,
+) {
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxWidth()
-            .height(220.dp)
-            .clip(RoundedCornerShape(14.dp))
-            .background(Color.Black),
+            .height(260.dp),
         contentAlignment = Alignment.Center,
     ) {
-        val source = state.source
-        if (source?.kind == MediaKind.GIF) {
-            GifTrimPreview(state = state)
+        val sourceRatio = if (state.width > 0 && state.height > 0) {
+            state.width.toFloat() / state.height
         } else {
-            AndroidView(
-                modifier = Modifier.fillMaxSize(),
-                factory = { context ->
-                    PlayerView(context).apply {
-                        useController = false
-                        resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-                        setShutterBackgroundColor(android.graphics.Color.BLACK)
-                    }
-                },
-                update = { view -> view.player = player },
-                onRelease = { view -> view.player = null },
-            )
-            if (!state.previewReady && state.previewError == null) {
+            16f / 9f
+        }
+        val contentWidth = if (maxWidth / maxHeight > sourceRatio) maxHeight * sourceRatio else maxWidth
+        val contentHeight = if (maxWidth / maxHeight > sourceRatio) maxHeight else maxWidth / sourceRatio
+        Box(
+            modifier = Modifier
+                .size(contentWidth, contentHeight)
+                .clip(RoundedCornerShape(14.dp))
+                .background(Color.Black),
+        ) {
+            val source = state.source
+            if (source?.kind == MediaKind.GIF) {
+                GifTrimPreview(state = state)
+            } else {
+                AndroidView(
+                    modifier = Modifier.fillMaxSize(),
+                    factory = { context ->
+                        PlayerView(context).apply {
+                            useController = false
+                            resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                            setShutterBackgroundColor(android.graphics.Color.BLACK)
+                        }
+                    },
+                    update = { view -> view.player = player },
+                    onRelease = { view -> view.player = null },
+                )
+            }
+            if (!state.previewReady && state.previewError == null && source?.kind != MediaKind.GIF) {
                 CircularProgressIndicator(color = Color.White)
             }
+            canvasOverlay()
         }
     }
 }
@@ -374,24 +443,51 @@ private fun GifTrimPreview(state: MediaTrimEditorState) {
     var previewFile by remember(uri) { mutableStateOf<File?>(null) }
     var decodeFailed by remember(uri) { mutableStateOf(false) }
     var previewBitmap by remember(uri) { mutableStateOf<Bitmap?>(null) }
+    val decodeMutex = remember(uri) { Mutex() }
+    var disposed by remember(uri) { mutableStateOf(false) }
 
     LaunchedEffect(uri) {
+        disposed = false
         decodeFailed = false
         drawable = withContext(Dispatchers.IO) {
             try {
                 val sourceUri = Uri.parse(uri)
                 val file = if (sourceUri.scheme == "file") {
-                    sourceUri.path?.let(::File)
+                    sourceUri.path?.let(::File)?.also { sourceFile ->
+                        if (sourceFile.length() > 256L * 1024 * 1024) {
+                            throw IOException("GIF 文件过大，请先压缩后再剪辑")
+                        }
+                    }
                 } else {
+                    context.contentResolver.openAssetFileDescriptor(sourceUri, "r")?.use { descriptor ->
+                        if (descriptor.length > 256L * 1024 * 1024) {
+                            throw IOException("GIF 文件过大，请先压缩后再剪辑")
+                        }
+                    }
                     File.createTempFile("gif-trim-preview-", ".gif", context.cacheDir).also { destination ->
                         previewFile = destination
                         context.contentResolver.openInputStream(sourceUri)?.use { input ->
-                            destination.outputStream().use { output -> input.copyTo(output) }
+                            destination.outputStream().use { output ->
+                                val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                                var totalBytes = 0L
+                                while (true) {
+                                    val read = input.read(buffer)
+                                    if (read < 0) break
+                                    totalBytes += read
+                                    if (totalBytes > 256L * 1024 * 1024) {
+                                        throw IOException("GIF 文件过大，请先压缩后再剪辑")
+                                    }
+                                    output.write(buffer, 0, read)
+                                }
+                            }
                         } ?: throw IOException("无法读取 GIF")
                     }
                 }
                 val gif = file?.let(::GifDrawable) ?: throw IOException("无法读取 GIF")
                 if (gif.numberOfFrames <= 0) throw IOException("GIF 中没有动画帧")
+                if (gif.numberOfFrames > GifFrameExporter.MAX_SOURCE_FRAMES) {
+                    throw IOException("GIF 帧数过多，请先压缩后再剪辑")
+                }
                 var elapsedMs = 0L
                 val ends = LongArray(gif.numberOfFrames) { index ->
                     elapsedMs += gif.getFrameDuration(index).toLong().takeIf { it > 0 } ?: 100L
@@ -411,7 +507,13 @@ private fun GifTrimPreview(state: MediaTrimEditorState) {
 
     DisposableEffect(uri) {
         onDispose {
-            runCatching { drawable?.recycle() }
+            disposed = true
+            val gif = drawable
+            if (gif != null) {
+                CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                    decodeMutex.withLock { runCatching { gif.recycle() } }
+                }
+            }
             runCatching { previewFile?.delete() }
         }
     }
@@ -423,11 +525,16 @@ private fun GifTrimPreview(state: MediaTrimEditorState) {
         val ends = frameEnds ?: return@LaunchedEffect
         val frameIndex = ends.indices.firstOrNull { sourcePositionMs < ends[it] }
             ?: ends.lastIndex
-        val bitmap = withContext(Dispatchers.IO) {
-            runCatching { gif.seekToFrameAndGet(frameIndex) }.getOrNull()
-        }
-        if (bitmap != null) {
-            previewBitmap = bitmap
+        decodeMutex.withLock {
+            if (disposed) return@withLock
+            val bitmap = withContext(Dispatchers.IO + NonCancellable) {
+                runCatching { gif.seekToFrameAndGet(frameIndex) }.getOrNull()
+            }
+            if (bitmap != null && !disposed) {
+                previewBitmap = bitmap
+            } else {
+                bitmap?.recycle()
+            }
         }
     }
 
@@ -1097,7 +1204,7 @@ private fun formatTrimSpeed(speed: Float): String {
     }
 }
 
-private fun formatTrimTime(timeMs: Long): String {
+internal fun formatTrimTime(timeMs: Long): String {
     val safeMs = timeMs.coerceAtLeast(0)
     val tenths = (safeMs + 50) / 100
     val hours = tenths / 36_000

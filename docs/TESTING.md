@@ -40,7 +40,10 @@
 - `MediaDetailsLayoutTest`：详情弹窗首帧稳定展开、异步加载/切换媒体不改变锚点、
    内部滚动不关闭、裁剪入口、GIF 原生参数默认值，以及内联高级设置与图集保序。
 - `MediaTrimFlowTest`：验证多段重排/变速视频导出、GIF 单段与重排变速、Composition 顺序、
-  原名后缀防重、原分辨率、逐帧可变时长和媒体库记录。
+  原名后缀防重、原分辨率、逐帧可变时长、定时画布烧录、跨选段时间偏移和媒体库记录。
+- `MediaCanvasRendererTest`：验证透明画布、画笔/矩形/椭圆/文字像素、边界与拖动限制。
+- `MediaCanvasEditorTest`：验证画笔滑动、擦除点击和文字落点等 Compose 触摸交互。
+- `GifOutputTimelineTest`：验证小数变速下逐帧输出区间累计与选段总时长一致。
 - `MediaScanFlowTest`：验证保存目录增量扫描、重复扫描零新增、删除不复活和下载队列隔离。
 
 ## 手动矩阵
@@ -61,6 +64,7 @@
 | 存储 | 自定义保存目录、Video/Audio/Images 分类、重名文件 |
 | 工具 | 图片压缩/转码、GIF/APNG/WebP/MP4 动图、音频压缩/调整 |
 | 工具 | 完整/自选范围、尺寸/裁剪、原生/手动帧率、颜色/抖动、循环/变速、图片序列 |
+| 工具 | 视频 Media3 裁剪、动图兼容裁剪、定时画布图层与撤销重做 |
 | 更新 | yt-dlp GPG 更新、gallery-dl PyPI 更新、版本切换与回滚 |
 | 队列 | 多个任务、暂停/继续、取消、失败重试、进程杀死后重开应用 |
 | 存储 | MediaStore 导出、重名文件、打开/分享、卸载后公共文件保留 |
@@ -74,6 +78,6 @@
 
 ## CI
 
-`.github/workflows/android.yml` 在 PR 与 main 分支运行 JDK 17 + Python 3.13 +
+`.github/workflows/android.yml` 在 PR 与 main 分支运行 JDK 17 + Python 3.11 +
 Android SDK 36 的 `lintDebug`、`testDebugUnitTest` 和 `assembleDebug`，并上传测试
 报告与 APK。原生二进制已提交，CI 不需要安装 NDK。

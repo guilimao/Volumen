@@ -9,6 +9,7 @@ import android.app.Instrumentation
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Color
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
@@ -19,6 +20,8 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import dagger.hilt.android.EntryPointAccessors
+import dev.volumen.android.ui.library.MediaCanvasItem
+import dev.volumen.android.ui.library.MediaCanvasType
 import dev.volumen.android.ui.library.MediaTrimEntryPoint
 import dev.volumen.android.ui.library.MediaTrimExportKind
 import dev.volumen.android.ui.library.MediaTrimExportState
@@ -45,6 +48,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -282,6 +286,135 @@ class MediaTrimFlowTest {
     }
 
     @Test
+    fun burnsTimedCanvasTextIntoVideoAtAbsoluteTimelinePosition() = runBlocking {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        val entryPoint = EntryPointAccessors.fromApplication(context, MediaTrimEntryPoint::class.java)
+        val input = copyAsset(context, "sample.mp4")
+        val task = fixtureTask(input, MediaKind.VIDEO)
+        val output = task.outputs.single()
+        val scenario = ActivityScenario.launch(MainActivity::class.java)
+        try {
+            val result = startAndAwait(
+                instrumentation = instrumentation,
+                repository = entryPoint.mediaTrimRepository(),
+                task = task,
+                output = output,
+                request = MediaTrimRequest(
+                    segments = listOf(
+                        TrimSegment("first", 0, 300),
+                        TrimSegment("second", 400, 700, speed = 2f),
+                    ),
+                    canvasItems = listOf(
+                        MediaCanvasItem(
+                            id = "title",
+                            type = MediaCanvasType.TEXT,
+                            startMs = 300,
+                            endMs = 450,
+                            color = Color.MAGENTA,
+                            x = 0.05f,
+                            y = 0.1f,
+                            width = 0.9f,
+                            height = 0.8f,
+                            text = "HELLO",
+                        ),
+                    ),
+                ),
+            )
+            assertEquals(result.error, MediaTrimPhase.COMPLETED, result.phase)
+            val uri = Uri.parse(requireNotNull(result.outputUri))
+            try {
+                val retriever = MediaMetadataRetriever()
+                try {
+                    retriever.setDataSource(context, uri)
+                    val before = requireNotNull(retriever.getFrameAtTime(100_000, MediaMetadataRetriever.OPTION_CLOSEST))
+                    val during = requireNotNull(retriever.getFrameAtTime(400_000, MediaMetadataRetriever.OPTION_CLOSEST))
+                    try {
+                        assertTrue(
+                            "Canvas text was not burned into the second segment at its absolute timeline offset",
+                            magentaPixelCount(during) > magentaPixelCount(before) + 10,
+                        )
+                    } finally {
+                        before.recycle()
+                        during.recycle()
+                    }
+                } finally {
+                    retriever.release()
+                }
+            } finally {
+                context.contentResolver.delete(uri, null, null)
+                result.completedTaskId?.let { entryPoint.downloadRepository().delete(it) }
+            }
+        } finally {
+            scenario.close()
+            input.delete()
+        }
+    }
+
+    @Test
+    fun burnsTimedCanvasLayersIntoGifAtLayerBoundaries() = runBlocking {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        val entryPoint = EntryPointAccessors.fromApplication(context, MediaTrimEntryPoint::class.java)
+        val input = copyAsset(context, "test.gif")
+        val task = fixtureTask(input, MediaKind.GIF)
+        val output = task.outputs.single()
+        val scenario = ActivityScenario.launch(MainActivity::class.java)
+        try {
+            val result = startAndAwait(
+                instrumentation = instrumentation,
+                repository = entryPoint.mediaTrimRepository(),
+                task = task,
+                output = output,
+                request = MediaTrimRequest(
+                    segments = listOf(TrimSegment("gif", 0, 300)),
+                    canvasItems = listOf(
+                        MediaCanvasItem(
+                            id = "frame-overlay",
+                            type = MediaCanvasType.RECTANGLE,
+                            startMs = 0,
+                            endMs = 100,
+                            color = Color.MAGENTA,
+                            strokeWidth = 0.08f,
+                            x = 0.1f,
+                            y = 0.1f,
+                            width = 0.8f,
+                            height = 0.8f,
+                        ),
+                    ),
+                ),
+            )
+            assertEquals(result.error, MediaTrimPhase.COMPLETED, result.phase)
+            val uri = Uri.parse(requireNotNull(result.outputUri))
+            try {
+                val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    ?: error("无法读取带画布的 GIF")
+                val drawable = GifDrawable(bytes)
+                try {
+                    assertEquals(3, drawable.numberOfFrames)
+                    assertEquals(100, drawable.getFrameDuration(0))
+                    assertEquals(100, drawable.getFrameDuration(1))
+                    assertEquals(100, drawable.getFrameDuration(2))
+                    val first = drawable.seekToFrameAndGet(0)
+                    val second = drawable.seekToFrameAndGet(1)
+                    assertTrue(
+                        "Canvas layer should only affect the first timed GIF frame",
+                        magentaPixelCount(first) > magentaPixelCount(second) + 5,
+                    )
+                } finally {
+                    drawable.recycle()
+                }
+            } finally {
+                context.contentResolver.delete(uri, null, null)
+                result.completedTaskId?.let { entryPoint.downloadRepository().delete(it) }
+            }
+        } finally {
+            scenario.close()
+            input.delete()
+        }
+    }
+
+    @Test
     fun compositionPreservesOrderClippingDurationAndSpeed() {
         val uri = Uri.parse("content://media/external/video/media/1")
         val composition = mediaTrimComposition(
@@ -339,6 +472,9 @@ class MediaTrimFlowTest {
             "a_b_edit_01.gif",
             mediaTrimOutputFileName("a/b.gif", "gif", MediaTrimExportKind.EDIT, emptySet()),
         )
+        val longName = mediaTrimOutputFileName("${"汉".repeat(200)}.mp4", "mp4", MediaTrimExportKind.EDIT, emptySet())
+        assertTrue(longName.toByteArray(Charsets.UTF_8).size <= 255)
+        assertFalse(longName.endsWith("\uFFFD"))
     }
 
     private suspend fun startAndAwait(
@@ -381,6 +517,17 @@ class MediaTrimFlowTest {
             y += 4
         }
         return total.toDouble() / count
+    }
+
+    private fun magentaPixelCount(bitmap: Bitmap): Int {
+        val pixels = IntArray(bitmap.width * bitmap.height)
+        bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+        return pixels.count { pixel ->
+            val red = pixel shr 16 and 0xFF
+            val green = pixel shr 8 and 0xFF
+            val blue = pixel and 0xFF
+            red > 180 && blue > 180 && green < 100
+        }
     }
 
     private fun copyAsset(context: Context, name: String): File {

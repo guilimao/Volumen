@@ -17,9 +17,12 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.SpeedParameters
 import androidx.media3.common.audio.SpeedProvider
+import androidx.media3.common.Effect
+import androidx.media3.effect.OverlayEffect
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.EditedMediaItem
 import androidx.media3.transformer.EditedMediaItemSequence
+import androidx.media3.transformer.Effects
 import androidx.media3.transformer.ExportException
 import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.ProgressHolder
@@ -63,6 +66,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import pl.droidsonroids.gif.GifDrawable
 
 enum class MediaTrimPhase {
     IDLE,
@@ -131,15 +135,26 @@ class MediaTrimRepository(
         }
 
         val probeDirectory = File(context.cacheDir, "media-trim-probe/${UUID.randomUUID()}")
-        val metadata = withContext(Dispatchers.IO) {
+        val (metadata, frameCount) = withContext(Dispatchers.IO) {
             try {
                 val input = copyInput(inspected.output, probeDirectory, "gif")
-                converter.probeMetadata(input)
+                val probe = converter.probeMetadata(input)
+                    ?: throw MediaTrimException("无法探测 GIF 元数据，请确认文件有效且 FFmpeg 可用")
+                val gif = GifDrawable(input)
+                try {
+                    probe to gif.numberOfFrames
+                } finally {
+                    gif.recycle()
+                }
             } finally {
                 probeDirectory.deleteRecursively()
             }
-        } ?: throw MediaTrimException("无法探测 GIF 元数据，请确认文件有效且 FFmpeg 可用")
+        }
         if (metadata.isStillImage) throw MediaTrimException("这是静态图片，不是可裁剪的 GIF 动图")
+        if (frameCount <= 1) throw MediaTrimException("这是单帧 GIF，不是可裁剪的动画")
+        if (frameCount > GifFrameExporter.MAX_SOURCE_FRAMES) {
+            throw MediaTrimException("GIF 帧数过多，请先压缩后再剪辑")
+        }
         val durationMs = metadata.durationSeconds
             ?.takeIf { it.isFinite() && it > 0 }
             ?.let { (it * 1_000).roundToLong() }
@@ -328,6 +343,7 @@ class MediaTrimRepository(
                     input = input,
                     outputDirectory = outputDirectory,
                     segments = request.segments,
+                    canvasItems = request.canvasItems,
                     outputName = outputName,
                 )
                 MediaKind.VIDEO -> exportVideo(
@@ -335,6 +351,7 @@ class MediaTrimRepository(
                     input = input,
                     outputDirectory = outputDirectory,
                     segments = request.segments,
+                    canvasItems = request.canvasItems,
                     sourceDurationMs = sourceDurationMs,
                     hasAudio = inspected.hasAudio,
                     maximumFrameRate = inspected.fps?.roundToInt()?.coerceIn(1, 60) ?: 60,
@@ -403,6 +420,7 @@ class MediaTrimRepository(
         input: File,
         outputDirectory: File,
         segments: List<TrimSegment>,
+        canvasItems: List<MediaCanvasItem>,
         sourceDurationMs: Long,
         hasAudio: Boolean,
         maximumFrameRate: Int,
@@ -419,6 +437,7 @@ class MediaTrimRepository(
             composition = mediaTrimComposition(
                 uri = Uri.fromFile(input),
                 segments = segments,
+                canvasItems = canvasItems,
                 sourceDurationMs = sourceDurationMs,
                 hasAudio = hasAudio,
                 maximumFrameRate = maximumFrameRate,
@@ -434,6 +453,7 @@ class MediaTrimRepository(
         input: File,
         outputDirectory: File,
         segments: List<TrimSegment>,
+        canvasItems: List<MediaCanvasItem>,
         outputName: String,
     ): File {
         mutableState.value = mutableState.value.copy(
@@ -446,6 +466,7 @@ class MediaTrimRepository(
             input = input,
             outputDirectory = frameDirectory,
             segments = segments,
+            canvasItems = canvasItems,
             fallbackFps = 15,
             cancellation = active.conversionCancellation,
         )
@@ -717,6 +738,7 @@ internal fun mediaTrimComposition(
     sourceDurationMs: Long,
     hasAudio: Boolean = true,
     maximumFrameRate: Int = 60,
+    canvasItems: List<MediaCanvasItem> = emptyList(),
 ): Composition {
     require(segments.isNotEmpty()) { "A Composition needs at least one trim segment" }
     require(sourceDurationMs > 0L) { "A Composition needs a source duration" }
@@ -755,5 +777,17 @@ internal fun mediaTrimComposition(
     val sequence = EditedMediaItemSequence.Builder(trackTypes)
         .addItems(editedMediaItems)
         .build()
-    return Composition.Builder(sequence).build()
+    val compositionBuilder = Composition.Builder(sequence)
+    if (canvasItems.isNotEmpty()) {
+        // Composition-level effects run after sequence compositing and receive the same global
+        // output timestamp in CompositionPlayer and Transformer. One overlay also avoids rebuilding
+        // the GL effect pipeline at every trim-segment boundary.
+        compositionBuilder.setEffects(
+            Effects(
+                emptyList(),
+                listOf<Effect>(OverlayEffect(listOf(MediaCanvasOverlay(canvasItems)))),
+            ),
+        )
+    }
+    return compositionBuilder.build()
 }

@@ -1,0 +1,182 @@
+package dev.volumen.android.ui.library
+
+/** A point in normalized canvas coordinates, where (0, 0) is the top-left corner. */
+data class CanvasPoint(val x: Float, val y: Float) {
+    init {
+        require(x.isFinite() && x in 0f..1f) { "CanvasPoint.x must be finite and in 0..1" }
+        require(y.isFinite() && y in 0f..1f) { "CanvasPoint.y must be finite and in 0..1" }
+    }
+}
+
+enum class MediaCanvasType { STROKE, RECTANGLE, ELLIPSE, TEXT }
+
+enum class MediaCanvasTool { SELECT, PEN, TEXT, RECTANGLE, ELLIPSE, ERASER }
+
+/**
+ * A timed canvas layer. Times are absolute positions on the edited output timeline.
+ * Shape geometry and stroke points are stored in normalized canvas coordinates.
+ */
+data class MediaCanvasItem(
+    val id: String,
+    val type: MediaCanvasType,
+    val startMs: Long,
+    val endMs: Long,
+    val color: Int = 0xFFFFFFFF.toInt(),
+    val strokeWidth: Float = 0.008f,
+    val points: List<CanvasPoint> = emptyList(),
+    val x: Float = 0f,
+    val y: Float = 0f,
+    val width: Float = 0f,
+    val height: Float = 0f,
+    val text: String = "",
+) {
+    init {
+        require(id.isNotBlank()) { "A canvas item needs an id" }
+        require(startMs >= 0L && endMs > startMs) {
+            "Invalid timeline range for canvas item $id"
+        }
+        require(strokeWidth.isFinite() && strokeWidth in 0.001f..0.1f) {
+            "Canvas stroke width must be between 0.001 and 0.1"
+        }
+        require(x.isFinite() && y.isFinite() && width.isFinite() && height.isFinite()) {
+            "Canvas geometry must be finite"
+        }
+        require(x in 0f..1f && y in 0f..1f) {
+            "Canvas geometry must use normalized coordinates"
+        }
+
+        when (type) {
+            MediaCanvasType.STROKE -> {
+                require(points.size >= 2) { "A stroke needs at least two points" }
+                require(width == 0f && height == 0f) { "A stroke cannot have width or height" }
+            }
+
+            MediaCanvasType.TEXT -> {
+                require(text.isNotBlank()) { "Text canvas item $id needs text" }
+                requirePositiveNormalizedSize()
+            }
+
+            MediaCanvasType.RECTANGLE,
+            MediaCanvasType.ELLIPSE,
+            -> requirePositiveNormalizedSize()
+        }
+    }
+
+    /** Visual bounds, expanded by half a stroke width on every side. */
+    val bounds: CanvasBounds?
+        get() = geometryBounds.expandedBy(strokeWidth / 2f)
+
+    /** Selection/hit bounds in normalized coordinates for a specific output aspect ratio. */
+    fun boundsForVideo(width: Int, height: Int): CanvasBounds? {
+        if (width <= 0 || height <= 0) return bounds
+        val minimumDimension = minOf(width, height).toFloat()
+        return geometryBounds.expandedBy(
+            horizontal = strokeWidth * minimumDimension / (2f * width),
+            vertical = strokeWidth * minimumDimension / (2f * height),
+        )
+    }
+
+    /** Timeline activity is start-inclusive and end-exclusive. */
+    fun isActiveAt(timelinePositionMs: Long): Boolean =
+        timelinePositionMs >= startMs && timelinePositionMs < endMs
+
+    /**
+     * Translates the layer and clamps the translation so its geometry remains inside the canvas.
+     * Stroke caps may still extend to the canvas edge because [bounds] includes stroke width.
+     */
+    fun movedBy(dx: Float, dy: Float): MediaCanvasItem {
+        require(dx.isFinite() && dy.isFinite()) { "Canvas movement must be finite" }
+        if (dx == 0f && dy == 0f) return this
+
+        val currentBounds = geometryBounds
+        val maxDx = (1f - currentBounds.right).coerceAtLeast(0f)
+        val maxDy = (1f - currentBounds.bottom).coerceAtLeast(0f)
+        val constrainedDx = dx.coerceIn(-currentBounds.left, maxDx)
+        val constrainedDy = dy.coerceIn(-currentBounds.top, maxDy)
+
+        return when (type) {
+            MediaCanvasType.STROKE -> copy(
+                points = points.map { point ->
+                    CanvasPoint(
+                        x = (point.x + constrainedDx).coerceIn(0f, 1f),
+                        y = (point.y + constrainedDy).coerceIn(0f, 1f),
+                    )
+                },
+            )
+
+            else -> copy(
+                x = (x + constrainedDx).coerceIn(0f, 1f),
+                y = (y + constrainedDy).coerceIn(0f, 1f),
+            )
+        }
+    }
+
+    /** Resizes a shape or text layer, clamping it to the space available inside the canvas. */
+    fun resizedTo(width: Float, height: Float): MediaCanvasItem {
+        require(type != MediaCanvasType.STROKE) { "A stroke cannot be resized by width and height" }
+        require(width.isFinite() && height.isFinite() && width > 0f && height > 0f) {
+            "Canvas size must be finite and positive"
+        }
+        return copy(
+            width = width.coerceAtMost(1f - x),
+            height = height.coerceAtMost(1f - y),
+        )
+    }
+
+    private val geometryBounds: CanvasBounds
+        get() = when (type) {
+            MediaCanvasType.STROKE -> {
+                var left = points.first().x
+                var top = points.first().y
+                var right = left
+                var bottom = top
+                for (point in points) {
+                    left = minOf(left, point.x)
+                    top = minOf(top, point.y)
+                    right = maxOf(right, point.x)
+                    bottom = maxOf(bottom, point.y)
+                }
+                CanvasBounds(left = left, top = top, right = right, bottom = bottom)
+            }
+
+            else -> CanvasBounds(
+                left = x,
+                top = y,
+                right = x + width,
+                bottom = y + height,
+            )
+        }
+
+    private fun requirePositiveNormalizedSize() {
+        require(width > 0f && height > 0f) { "Canvas item $id needs positive width and height" }
+        require(x < 1f && y < 1f) { "Canvas item $id must start inside the canvas" }
+        // A small tolerance avoids rejecting decimal values such as 0.2f + 0.8f because of
+        // binary floating-point representation, while still rejecting meaningful overflow.
+        val tolerance = 0.000001
+        require(x.toDouble() + width.toDouble() <= 1.0 + tolerance) {
+            "Canvas item $id extends beyond the right edge"
+        }
+        require(y.toDouble() + height.toDouble() <= 1.0 + tolerance) {
+            "Canvas item $id extends beyond the bottom edge"
+        }
+    }
+}
+
+data class CanvasBounds(val left: Float, val top: Float, val right: Float, val bottom: Float) {
+    init {
+        require(left.isFinite() && top.isFinite() && right.isFinite() && bottom.isFinite()) {
+            "Canvas bounds must be finite"
+        }
+        require(left <= right && top <= bottom) { "Canvas bounds must be ordered" }
+    }
+}
+
+private fun CanvasBounds.expandedBy(amount: Float): CanvasBounds =
+    expandedBy(horizontal = amount, vertical = amount)
+
+private fun CanvasBounds.expandedBy(horizontal: Float, vertical: Float): CanvasBounds = CanvasBounds(
+    left = left - horizontal,
+    top = top - vertical,
+    right = right + horizontal,
+    bottom = bottom + vertical,
+)

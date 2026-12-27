@@ -42,6 +42,7 @@ enum class MediaTrimExportKind {
 data class MediaTrimRequest(
     val segments: List<TrimSegment>,
     val exportKind: MediaTrimExportKind = MediaTrimExportKind.EDIT,
+    val canvasItems: List<MediaCanvasItem> = emptyList(),
 ) {
     init {
         require(segments.isNotEmpty()) { "A trim export needs at least one segment" }
@@ -50,6 +51,12 @@ data class MediaTrimRequest(
         }
         require(exportKind != MediaTrimExportKind.CLIP || segments.size == 1) {
             "A clip export contains exactly one segment"
+        }
+        require(canvasItems.map(MediaCanvasItem::id).distinct().size == canvasItems.size) {
+            "Canvas item ids must be unique"
+        }
+        require(canvasItems.all { it.endMs <= outputDurationMs }) {
+            "Canvas items must fit inside the output timeline"
         }
     }
 
@@ -167,7 +174,7 @@ internal fun mediaTrimOutputFileName(
     val originalBase = originalName.substringBeforeLast('.', originalName)
         .replace(Regex("[\\\\/:*?\"<>|\\u0000-\\u001F]"), "_")
         .trim()
-        .take(100)
+        .takeUtf8Bytes(180)
         .ifBlank { "media" }
     val suffix = if (exportKind == MediaTrimExportKind.CLIP) "clip" else "edit"
     var index = 1
@@ -176,4 +183,20 @@ internal fun mediaTrimOutputFileName(
         if (existingNames.none { it.equals(candidate, ignoreCase = true) }) return candidate
         index++
     }
+}
+
+/** Truncates on a Unicode code-point boundary so the file name also fits NAME_MAX in UTF-8. */
+private fun String.takeUtf8Bytes(maximumBytes: Int): String {
+    if (toByteArray(Charsets.UTF_8).size <= maximumBytes) return this
+    var endIndex = 0
+    var usedBytes = 0
+    while (endIndex < length) {
+        val codePoint = codePointAt(endIndex)
+        val nextIndex = endIndex + Character.charCount(codePoint)
+        val pointBytes = substring(endIndex, nextIndex).toByteArray(Charsets.UTF_8).size
+        if (usedBytes + pointBytes > maximumBytes) break
+        usedBytes += pointBytes
+        endIndex = nextIndex
+    }
+    return substring(0, endIndex)
 }

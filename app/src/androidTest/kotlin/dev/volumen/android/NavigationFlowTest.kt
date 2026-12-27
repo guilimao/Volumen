@@ -56,6 +56,8 @@ class NavigationFlowTest {
             compose.waitUntil(timeoutMillis = 10_000) {
                 compose.onAllNodesWithText("分享").fetchSemanticsNodes().isNotEmpty()
             }
+            // Other instrumented tests may leave completed library records behind. Navigation only
+            // needs a visible share action, not an ambiguous global text match.
             compose.onAllNodesWithText("分享")[0].performScrollTo().assertIsDisplayed()
 
             compose.onNodeWithText("下载").performClick()

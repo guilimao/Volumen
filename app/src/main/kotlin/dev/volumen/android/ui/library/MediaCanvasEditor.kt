@@ -1,0 +1,628 @@
+package dev.volumen.android.ui.library
+
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.drag
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Create
+import androidx.compose.material.icons.filled.CropSquare
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.OpenInFull
+import androidx.compose.material.icons.filled.PanoramaFishEye
+import androidx.compose.material.icons.filled.TextFields
+import androidx.compose.material.icons.filled.TouchApp
+import androidx.compose.material.icons.automirrored.filled.Backspace
+import androidx.compose.material.icons.automirrored.filled.Redo
+import androidx.compose.material.icons.automirrored.filled.Undo
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Card
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.Image
+import java.util.UUID
+import kotlin.math.abs
+import kotlin.math.roundToInt
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+
+private val canvasPalette = listOf(
+    Color.White,
+    Color.Black,
+    Color(0xFFFF3B30),
+    Color(0xFFFF9500),
+    Color(0xFFFFCC00),
+    Color(0xFF34C759),
+    Color(0xFF00C7BE),
+    Color(0xFF007AFF),
+    Color(0xFFAF52DE),
+)
+
+private const val MAX_CANVAS_STROKE_POINTS = 600
+private const val MIN_CANVAS_STROKE_STEP = 0.0015f
+
+@Composable
+internal fun MediaCanvasToolBar(
+    state: MediaTrimEditorState,
+    enabled: Boolean,
+    onToolChange: (MediaCanvasTool) -> Unit,
+    onColorChange: (Int) -> Unit,
+    onStrokeWidthChange: (Float) -> Unit,
+    onUndo: () -> Unit,
+    onRedo: () -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            CanvasToolChip(MediaCanvasTool.SELECT, "选择", Icons.Default.TouchApp, state.canvasTool, enabled, onToolChange)
+            CanvasToolChip(MediaCanvasTool.PEN, "画笔", Icons.Default.Create, state.canvasTool, enabled, onToolChange)
+            CanvasToolChip(MediaCanvasTool.TEXT, "文字", Icons.Default.TextFields, state.canvasTool, enabled, onToolChange)
+            CanvasToolChip(MediaCanvasTool.RECTANGLE, "矩形", Icons.Default.CropSquare, state.canvasTool, enabled, onToolChange)
+            CanvasToolChip(MediaCanvasTool.ELLIPSE, "椭圆", Icons.Default.PanoramaFishEye, state.canvasTool, enabled, onToolChange)
+            CanvasToolChip(MediaCanvasTool.ERASER, "擦除", Icons.AutoMirrored.Filled.Backspace, state.canvasTool, enabled, onToolChange)
+            IconButton(onClick = onUndo, enabled = enabled && state.canUndoCanvas) {
+                Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = "撤销画布编辑")
+            }
+            IconButton(onClick = onRedo, enabled = enabled && state.canRedoCanvas) {
+                Icon(Icons.AutoMirrored.Filled.Redo, contentDescription = "重做画布编辑")
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            canvasPalette.forEach { color ->
+                val selected = state.canvasColor == color.toArgb()
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .background(color)
+                        .border(
+                            width = if (selected) 3.dp else 1.dp,
+                            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
+                            shape = CircleShape,
+                        )
+                        .clickable(enabled = enabled) { onColorChange(color.toArgb()) },
+                )
+            }
+        }
+        if (state.canvasTool in setOf(MediaCanvasTool.PEN, MediaCanvasTool.RECTANGLE, MediaCanvasTool.ELLIPSE)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("粗细", style = MaterialTheme.typography.labelMedium)
+                Slider(
+                    value = state.canvasStrokeWidth,
+                    onValueChange = onStrokeWidthChange,
+                    valueRange = 0.001f..0.1f,
+                    enabled = enabled,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    "${(state.canvasStrokeWidth * 100).roundToInt()}%",
+                    style = MaterialTheme.typography.labelMedium,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CanvasToolChip(
+    tool: MediaCanvasTool,
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    selectedTool: MediaCanvasTool,
+    enabled: Boolean,
+    onSelect: (MediaCanvasTool) -> Unit,
+) {
+    FilterChip(
+        selected = selectedTool == tool,
+        onClick = { onSelect(tool) },
+        enabled = enabled,
+        label = { Text(label) },
+        leadingIcon = { Icon(icon, contentDescription = null, modifier = Modifier.size(18.dp)) },
+    )
+}
+
+@Composable
+internal fun MediaCanvasDrawingLayer(
+    state: MediaTrimEditorState,
+    enabled: Boolean,
+    onAddItem: (MediaCanvasItem) -> Unit,
+    onSelectItem: (String?) -> Unit,
+    onDeleteItem: (String) -> Unit,
+    onBeginEdit: () -> Unit,
+    onUpdateDraft: (MediaCanvasItem) -> Unit,
+    onEndEdit: () -> Unit,
+    onAddTextAt: (CanvasPoint) -> Unit,
+) {
+    val currentState by rememberUpdatedState(state)
+    val currentOnAddTextAt by rememberUpdatedState(onAddTextAt)
+    var draft by remember(state.canvasTool) { mutableStateOf<MediaCanvasItem?>(null) }
+    var layerSize by remember { mutableStateOf(IntSize.Zero) }
+    val activeItems = state.canvasItems.filter { it.isActiveAt(state.playheadTimelineMs) }
+    // Preview composition deliberately contains no canvas effect. Compose renders the same scene
+    // as the export-time CanvasOverlay, including live drafts, without double-burning video layers.
+    val composeActiveItems = activeItems
+    val renderItems = draft?.let { draftItem ->
+        if (composeActiveItems.any { it.id == draftItem.id }) {
+            composeActiveItems
+        } else {
+            composeActiveItems + draftItem
+        }
+    } ?: composeActiveItems
+    var overlayBitmap by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
+    val renderMutex = remember { Mutex() }
+    LaunchedEffect(renderItems, state.width, state.height) {
+        if (state.width <= 0 || state.height <= 0) {
+            overlayBitmap = null
+            return@LaunchedEffect
+        }
+        renderMutex.withLock {
+            var rendered: android.graphics.Bitmap? = null
+            try {
+                rendered = withContext(Dispatchers.Default + NonCancellable) {
+                    val scale = (1_280f / maxOf(state.width, state.height)).coerceAtMost(1f)
+                    MediaCanvasRenderer.render(
+                        items = renderItems,
+                        width = (state.width * scale).roundToInt().coerceAtLeast(1),
+                        height = (state.height * scale).roundToInt().coerceAtLeast(1),
+                    )
+                }
+                overlayBitmap = rendered
+                rendered = null
+            } finally {
+                rendered?.recycle()
+            }
+        }
+    }
+    val displayedBitmap = overlayBitmap
+    DisposableEffect(displayedBitmap) {
+        onDispose { displayedBitmap?.recycle() }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("media-canvas-layer")
+            .onSizeChanged { layerSize = it }
+            .pointerInput(state.canvasTool, enabled, layerSize) {
+                if (!enabled || layerSize.width <= 0 || layerSize.height <= 0) return@pointerInput
+                awaitEachGesture {
+                    val down = awaitFirstDown()
+                    val start = down.position.toCanvasPoint(layerSize)
+                    val snapshot = currentState
+                    when (snapshot.canvasTool) {
+                        MediaCanvasTool.TEXT -> {
+                            if (waitForUpOrCancellation() != null) currentOnAddTextAt(start)
+                        }
+                        MediaCanvasTool.ERASER -> {
+                            if (waitForUpOrCancellation() != null) {
+                                hitTestCanvasItem(
+                                    items = snapshot.canvasItems,
+                                    timelinePositionMs = snapshot.playheadTimelineMs,
+                                    point = start,
+                                    videoWidth = snapshot.width,
+                                    videoHeight = snapshot.height,
+                                )
+                                    ?.let { onDeleteItem(it.id) }
+                            }
+                        }
+                        MediaCanvasTool.PEN -> {
+                            var item = newCanvasItem(
+                                snapshot = snapshot,
+                                type = MediaCanvasType.STROKE,
+                                start = start,
+                            )
+                            draft = item
+                            drag(down.id) { change ->
+                                val point = change.position.toCanvasPoint(layerSize)
+                                val previous = item.points.last()
+                                val dx = point.x - previous.x
+                                val dy = point.y - previous.y
+                                if (
+                                    item.points.size < MAX_CANVAS_STROKE_POINTS &&
+                                    dx * dx + dy * dy >= MIN_CANVAS_STROKE_STEP * MIN_CANVAS_STROKE_STEP
+                                ) {
+                                    item = item.copy(points = item.points + point)
+                                    draft = item
+                                }
+                                change.consume()
+                            }
+                            draft = null
+                            if (item.points.any { it != item.points.first() }) onAddItem(item)
+                        }
+                        MediaCanvasTool.RECTANGLE, MediaCanvasTool.ELLIPSE -> {
+                            var item = newCanvasItem(
+                                snapshot = snapshot,
+                                type = if (snapshot.canvasTool == MediaCanvasTool.RECTANGLE) {
+                                    MediaCanvasType.RECTANGLE
+                                } else {
+                                    MediaCanvasType.ELLIPSE
+                                },
+                                start = start,
+                            )
+                            draft = item
+                            drag(down.id) { change ->
+                                val point = change.position.toCanvasPoint(layerSize)
+                                item = item.copy(
+                                    x = minOf(start.x, point.x),
+                                    y = minOf(start.y, point.y),
+                                    width = abs(point.x - start.x).coerceAtLeast(0.001f),
+                                    height = abs(point.y - start.y).coerceAtLeast(0.001f),
+                                )
+                                draft = item
+                                change.consume()
+                            }
+                            draft = null
+                            if (item.width >= 0.005f && item.height >= 0.005f) onAddItem(item)
+                        }
+                        MediaCanvasTool.SELECT -> {
+                            val hit = hitTestCanvasItem(
+                                items = snapshot.canvasItems,
+                                timelinePositionMs = snapshot.playheadTimelineMs,
+                                point = start,
+                                videoWidth = snapshot.width,
+                                videoHeight = snapshot.height,
+                            )
+                            if (hit == null) {
+                                onSelectItem(null)
+                                waitForUpOrCancellation()
+                                return@awaitEachGesture
+                            }
+                            val selectedHit = requireNotNull(hit)
+                            onSelectItem(selectedHit.id)
+                            onBeginEdit()
+                            var moved = selectedHit
+                            drag(down.id) { change ->
+                                moved = moved.movedBy(
+                                    dx = change.positionChange().x / layerSize.width,
+                                    dy = change.positionChange().y / layerSize.height,
+                                )
+                                draft = moved
+                                onUpdateDraft(moved)
+                                change.consume()
+                            }
+                            draft = null
+                            onEndEdit()
+                        }
+                    }
+                }
+            },
+    ) {
+        overlayBitmap?.let { bitmap ->
+            Image(
+                bitmap = bitmap.asImageBitmap(),
+                contentDescription = null,
+                modifier = Modifier.fillMaxSize(),
+                contentScale = ContentScale.FillBounds,
+            )
+        }
+        val selected = state.selectedCanvasItem?.takeIf { it.isActiveAt(state.playheadTimelineMs) }
+        selected?.boundsForVideo(state.width, state.height)?.let { bounds ->
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                drawRect(
+                    color = Color(0xFF00C7BE),
+                    topLeft = Offset(bounds.left * size.width, bounds.top * size.height),
+                    size = Size(
+                        (bounds.right - bounds.left) * size.width,
+                        (bounds.bottom - bounds.top) * size.height,
+                    ),
+                    style = Stroke(width = 2.dp.toPx()),
+                )
+            }
+            if (
+                selected.type != MediaCanvasType.STROKE &&
+                state.canvasTool == MediaCanvasTool.SELECT &&
+                layerSize.width > 0
+            ) {
+                CanvasResizeHandle(
+                    item = selected,
+                    bounds = bounds,
+                    layerSize = layerSize,
+                    enabled = enabled,
+                    onBegin = onBeginEdit,
+                    onResize = { width, height ->
+                        val resized = selected.resizedTo(width, height)
+                        draft = resized
+                        onUpdateDraft(resized)
+                    },
+                    onEnd = {
+                        draft = null
+                        onEndEdit()
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CanvasResizeHandle(
+    item: MediaCanvasItem,
+    bounds: CanvasBounds,
+    layerSize: IntSize,
+    enabled: Boolean,
+    onBegin: () -> Unit,
+    onResize: (Float, Float) -> Unit,
+    onEnd: () -> Unit,
+) {
+    val density = LocalDensity.current
+    val handleSize = with(density) { 30.dp.roundToPx() }
+    val currentItem by rememberUpdatedState(item)
+    val currentOnResize by rememberUpdatedState(onResize)
+    var originalSize by remember(item.id) { mutableStateOf(Size(0f, 0f)) }
+    var dragDelta by remember(item.id) { mutableStateOf(Offset.Zero) }
+    Box(
+        modifier = Modifier
+            .offset {
+                IntOffset(
+                    (bounds.right * layerSize.width).roundToInt() - handleSize / 2,
+                    (bounds.bottom * layerSize.height).roundToInt() - handleSize / 2,
+                )
+            }
+            .size(30.dp)
+            .clip(CircleShape)
+            .background(MaterialTheme.colorScheme.primary)
+            .pointerInput(item.id, enabled) {
+                if (!enabled) return@pointerInput
+                awaitEachGesture {
+                    val down = awaitFirstDown()
+                    val selected = currentItem
+                    originalSize = Size(selected.width, selected.height)
+                    dragDelta = Offset.Zero
+                    onBegin()
+                    drag(down.id) { change ->
+                        dragDelta += change.positionChange()
+                        currentOnResize(
+                            (originalSize.width + dragDelta.x / layerSize.width).coerceAtLeast(0.02f),
+                            (originalSize.height + dragDelta.y / layerSize.height).coerceAtLeast(0.02f),
+                        )
+                        change.consume()
+                    }
+                    onEnd()
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            Icons.Default.OpenInFull,
+            contentDescription = "拖动调整画布元素大小",
+            tint = MaterialTheme.colorScheme.onPrimary,
+            modifier = Modifier.size(18.dp),
+        )
+    }
+}
+
+@Composable
+internal fun MediaCanvasItemEditor(
+    state: MediaTrimEditorState,
+    enabled: Boolean,
+    onBeginEdit: () -> Unit,
+    onUpdateDraft: (MediaCanvasItem) -> Unit,
+    onEndEdit: () -> Unit,
+    onDelete: (String) -> Unit,
+    onEditText: (MediaCanvasItem) -> Unit,
+) {
+    val item = state.selectedCanvasItem ?: return
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "画布 · ${canvasTypeLabel(item.type)}",
+                    style = MaterialTheme.typography.titleSmall,
+                    modifier = Modifier.weight(1f),
+                )
+                if (item.type == MediaCanvasType.TEXT) {
+                    TextButton(onClick = { onEditText(item) }, enabled = enabled) {
+                        Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Text("编辑文字")
+                    }
+                }
+                IconButton(onClick = { onDelete(item.id) }, enabled = enabled) {
+                    Icon(Icons.Default.Delete, contentDescription = "删除画布元素")
+                }
+            }
+            Text(
+                "显示 ${formatTrimTime(item.startMs)} – ${formatTrimTime(item.endMs)}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Slider(
+                value = item.startMs.toFloat(),
+                onValueChange = { position ->
+                    onBeginEdit()
+                    onUpdateDraft(item.copy(startMs = position.toLong().coerceAtMost(item.endMs - 1L)))
+                },
+                onValueChangeFinished = onEndEdit,
+                valueRange = 0f..(item.endMs - 1L).coerceAtLeast(1L).toFloat(),
+                enabled = enabled,
+            )
+            Slider(
+                value = item.endMs.toFloat(),
+                onValueChange = { position ->
+                    onBeginEdit()
+                    onUpdateDraft(item.copy(endMs = position.toLong().coerceAtLeast(item.startMs + 1L)))
+                },
+                onValueChangeFinished = onEndEdit,
+                valueRange = (item.startMs + 1L).toFloat()..state.timelineDurationMs.coerceAtLeast(1L).toFloat(),
+                enabled = enabled,
+            )
+            Text(
+                if (item.type == MediaCanvasType.TEXT) {
+                    "拖动文字移动，拖右下角手柄缩放；时间范围控制烧录出现时段。"
+                } else {
+                    "选择工具可拖动元素；时间范围控制烧录出现时段。"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@Composable
+internal fun MediaCanvasTextDialog(
+    state: MediaTrimEditorState,
+    existingItem: MediaCanvasItem?,
+    position: CanvasPoint?,
+    onDismiss: () -> Unit,
+    onConfirm: (MediaCanvasItem) -> Unit,
+) {
+    var text by remember(existingItem?.id, position) { mutableStateOf(existingItem?.text.orEmpty()) }
+    val width = existingItem?.width ?: 0.7f
+    val height = existingItem?.height ?: 0.22f
+    val startMs = existingItem?.startMs ?: state.playheadTimelineMs.coerceAtMost((state.timelineDurationMs - 1L).coerceAtLeast(0L))
+    val endMs = existingItem?.endMs ?: (startMs + 5_000L).coerceAtMost(state.timelineDurationMs).coerceAtLeast(startMs + 1L)
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (existingItem == null) "添加文字" else "编辑文字") },
+        text = {
+            OutlinedTextField(
+                value = text,
+                onValueChange = { if (it.length <= 500) text = it },
+                label = { Text("文字内容") },
+                minLines = 2,
+                maxLines = 6,
+            )
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    if (text.isNotBlank()) {
+                        val item = existingItem?.copy(text = text.trim()) ?: MediaCanvasItem(
+                            id = UUID.randomUUID().toString(),
+                            type = MediaCanvasType.TEXT,
+                            startMs = startMs,
+                            endMs = endMs,
+                            color = state.canvasColor,
+                            x = (position?.x ?: 0.1f).coerceIn(0f, (1f - width).coerceAtLeast(0f)),
+                            y = (position?.y ?: 0.1f).coerceIn(0f, (1f - height).coerceAtLeast(0f)),
+                            width = width,
+                            height = height,
+                            text = text.trim(),
+                        )
+                        onConfirm(item)
+                    }
+                },
+                enabled = text.isNotBlank(),
+            ) { Text("应用") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+    )
+}
+
+private fun newCanvasItem(
+    snapshot: MediaTrimEditorState,
+    type: MediaCanvasType,
+    start: CanvasPoint,
+): MediaCanvasItem {
+    val startMs = snapshot.playheadTimelineMs.coerceAtMost((snapshot.timelineDurationMs - 1L).coerceAtLeast(0L))
+    val endMs = (startMs + 5_000L).coerceAtMost(snapshot.timelineDurationMs).coerceAtLeast(startMs + 1L)
+    return MediaCanvasItem(
+        id = UUID.randomUUID().toString(),
+        type = type,
+        startMs = startMs,
+        endMs = endMs,
+        color = snapshot.canvasColor,
+        strokeWidth = snapshot.canvasStrokeWidth,
+        points = if (type == MediaCanvasType.STROKE) listOf(start, start) else emptyList(),
+        x = if (type == MediaCanvasType.STROKE) 0f else start.x.coerceAtMost(0.999f),
+        y = if (type == MediaCanvasType.STROKE) 0f else start.y.coerceAtMost(0.999f),
+        width = if (type == MediaCanvasType.STROKE) 0f else 0.001f,
+        height = if (type == MediaCanvasType.STROKE) 0f else 0.001f,
+    )
+}
+
+private fun Offset.toCanvasPoint(size: IntSize): CanvasPoint = CanvasPoint(
+    x = (x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f),
+    y = (y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f),
+)
+
+private fun hitTestCanvasItem(
+    items: List<MediaCanvasItem>,
+    timelinePositionMs: Long,
+    point: CanvasPoint,
+    videoWidth: Int,
+    videoHeight: Int,
+): MediaCanvasItem? = items.lastOrNull {
+    it.isActiveAt(timelinePositionMs) &&
+        it.boundsForVideo(videoWidth, videoHeight)?.let { bounds ->
+            point.x in bounds.left..bounds.right && point.y in bounds.top..bounds.bottom
+        } == true
+}
+
+private fun canvasTypeLabel(type: MediaCanvasType): String = when (type) {
+    MediaCanvasType.STROKE -> "画笔"
+    MediaCanvasType.RECTANGLE -> "矩形"
+    MediaCanvasType.ELLIPSE -> "椭圆"
+    MediaCanvasType.TEXT -> "文字"
+}
