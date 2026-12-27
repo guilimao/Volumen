@@ -33,6 +33,7 @@ import dev.volumen.android.ui.library.LibraryMediaInfo
 import dev.volumen.android.ui.library.ConversionAction
 import dev.volumen.android.ui.library.ConversionConfig
 import dev.volumen.android.ui.library.ConversionConfigDialog
+import dev.volumen.android.ui.library.GifConversionConfig
 import dev.volumen.android.ui.library.MEDIA_DETAILS_SCROLL_TAG
 import dev.volumen.android.ui.library.MEDIA_DETAILS_SHEET_TAG
 import dev.volumen.android.ui.library.MediaDetailsSheet
@@ -164,6 +165,45 @@ class MediaDetailsLayoutTest {
             assertEquals(false, config.gifNativeFrameRate)
             assertEquals(720, config.gifWidth)
             assertEquals(30, config.gifFps)
+        }
+    }
+
+    @Test
+    fun gifAdvancedSettingsStayInlineAndPreserveSequenceOrder() {
+        val outputs = (1..3).map { DownloadOutput("$it.png", "content://gallery/$it.png") }
+        val task = testTask("gallery", outputs.first(), MediaKind.IMAGE).copy(outputs = outputs)
+        var started by mutableStateOf<Pair<GifConversionConfig, List<DownloadOutput>>?>(null)
+
+        showContent {
+            MediaDetailsSheet(
+                task = task,
+                output = outputs.first(),
+                onDismiss = {},
+                onConvert = { _, _ -> },
+                mediaLoader = { _, selectedOutput ->
+                    LibraryMediaInfo(selectedOutput, MediaKind.IMAGE, exists = true)
+                },
+                onStartGif = { config, orderedOutputs -> started = config to orderedOutputs },
+            )
+        }
+        compose.waitUntil(timeoutMillis = 10_000) {
+            compose.onAllNodesWithText("制作动图").fetchSemanticsNodes().isNotEmpty()
+        }
+
+        compose.onNodeWithText("制作动图").performScrollTo().performClick()
+        compose.onNodeWithTag(MEDIA_DETAILS_SCROLL_TAG).performScrollToNode(hasText("动图高级设置"))
+        compose.onNodeWithText("完整渲染").assertIsDisplayed()
+        compose.onNodeWithTag(MEDIA_DETAILS_SCROLL_TAG).performScrollToNode(hasText("2.png"))
+        compose.onAllNodesWithText("下移")[1].performClick()
+        compose.onNodeWithTag(MEDIA_DETAILS_SCROLL_TAG).performScrollToNode(hasText("开始制作"))
+        compose.onNodeWithText("开始制作").performClick()
+
+        compose.runOnIdle {
+            val result = requireNotNull(started)
+            assertTrue(result.first.fullRange)
+            assertTrue(result.first.nativeFrameRate)
+            assertEquals(dev.volumen.converter.AnimationLoopMode.INFINITE, result.first.loopMode)
+            assertEquals(listOf(outputs[0], outputs[2], outputs[1]), result.second)
         }
     }
 

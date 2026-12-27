@@ -138,7 +138,11 @@ class LibraryViewModel @Inject constructor(
     }
 
     fun convert(task: DownloadTask, output: DownloadOutput, action: ConversionAction, config: ConversionConfig) {
-        conversionRepository.start(task, output, action, config)
+        convert(task, listOf(output), action, config)
+    }
+
+    fun convert(task: DownloadTask, outputs: List<DownloadOutput>, action: ConversionAction, config: ConversionConfig) {
+        conversionRepository.start(task, outputs, action, config)
     }
 
     suspend fun probeGifMetadata(output: DownloadOutput): MediaMetadata? =

@@ -14,6 +14,7 @@ constraints.
 | CPython 3.11 | Python runtime | PSF License Agreement; https://docs.python.org/3/license.html |
 | QuickJS 2026-06-04 | Offline JavaScript runtime for EJS | MIT; `core/native/licenses/QuickJS-LICENSE.txt` |
 | FFmpeg 8.1.2 | Local merge/remux/audio post-processing | LGPL 2.1+; `core/native/licenses/` and `core/native/NOTICE.md` |
+| libwebp 1.6.0 | Animated WebP encoding | BSD 3-Clause; `core/native/licenses/libwebp-LICENSE.txt` |
 | OkHttp 4.12.0 | HTTPS release metadata and runtime downloads | Apache-2.0 |
 | Bouncy Castle 1.87 | OpenPGP signature verification | MIT-style Bouncy Castle license |
 | Jetpack Compose / Material 3 / Navigation / Lifecycle / Room / DataStore / WorkManager | Android UI and persistence | Apache-2.0 |

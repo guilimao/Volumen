@@ -24,8 +24,17 @@ trusted `nativeLibraryDir`; they are not loaded as JNI libraries.
 - Enabled functionality is intentionally limited to local post-processing used
   by yt-dlp and the optional media tools: MP4/MKV/WebM remuxing, common
   demuxers/parsers, H.264/HEVC/VP8/VP9/AV1 decoding, native AAC/FLAC/PCM/MPEG-4/
-  MJPEG/PNG/GIF encoding, and a small scale/palette/concat filter set. No GPL or
-  nonfree external libraries are enabled.
+  MJPEG/PNG/GIF/APNG encoding, libwebp WebP encoding, and a small
+  scale/pad/crop/setpts/trim/palette/concat filter set. No GPL or nonfree
+  external libraries are enabled.
+
+## libwebp 1.6.0
+
+- Upstream: https://developers.google.com/speed/webp/
+- Source archive: `libwebp-1.6.0.tar.gz`
+- Source SHA-256: `e4ab7009bf0629fd11982d4c2aa83964cf244cffba7347ecd39019a9e38c4564`
+- License: BSD 3-Clause; see `licenses/libwebp-LICENSE.txt`.
+- Build: NDK r30.0.16248370, API 26, static library linked into FFmpeg.
 
 Both binaries are rebuilt by `tools/build-native-runtimes.sh`. The script
 verifies the source archive hashes, compiles arm64-v8a and x86_64, strips the

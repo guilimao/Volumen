@@ -58,6 +58,16 @@ class ImageSnifferTest {
     }
 
     @Test
+    fun `detects APNG animation chunk before IDAT`() {
+        val source = temporaryFolder.newFile("animation.png")
+        val ihdr = byteArrayOf(0, 0, 0, 13) + "IHDR".toByteArray() + ByteArray(13) + ByteArray(4)
+        val actl = byteArrayOf(0, 0, 0, 8) + "acTL".toByteArray() + ByteArray(8) + ByteArray(4)
+        source.writeBytes(headers.getValue(ImageFormat.PNG) + ihdr + actl)
+
+        assertEquals(ImageFormat.APNG, ImageSniffer.detect(source))
+    }
+
+    @Test
     fun `rejects truncated headers and empty files`() {
         headers.forEach { (_, header) ->
             assertNull(ImageSniffer.detect(header.copyOf(header.size - 1)))
@@ -90,6 +100,7 @@ class ImageSnifferTest {
             "jpe" to ImageFormat.JPEG,
             "jfif" to ImageFormat.JPEG,
             ".png" to ImageFormat.PNG,
+            "apng" to ImageFormat.APNG,
             " WEBP " to ImageFormat.WEBP,
         )
 
@@ -102,6 +113,8 @@ class ImageSnifferTest {
         assertEquals("image/jpeg", ImageFormat.JPEG.mimeType)
         assertEquals("png", ImageFormat.PNG.extension)
         assertEquals("image/png", ImageFormat.PNG.mimeType)
+        assertEquals("apng", ImageFormat.APNG.extension)
+        assertEquals("image/png", ImageFormat.APNG.mimeType)
         assertEquals("webp", ImageFormat.WEBP.extension)
         assertEquals("image/webp", ImageFormat.WEBP.mimeType)
     }

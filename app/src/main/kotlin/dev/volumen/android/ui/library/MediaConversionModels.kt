@@ -15,6 +15,7 @@ data class ConversionConfig(
     val gifNativeResolution: Boolean = true,
     val gifNativeFrameRate: Boolean = true,
     val gifFps: Int = 15,
+    val gifConfig: GifConversionConfig? = null,
     val audioVolume: Float = 1f,
     val fadeSeconds: Int = 0,
     val extractAudio: Boolean = false,

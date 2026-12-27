@@ -74,6 +74,7 @@ fun LibraryScreen(viewModel: LibraryViewModel = hiltViewModel(), initialTaskId: 
     var trimOutputName by rememberSaveable { mutableStateOf<String?>(null) }
     var trimOutputUri by rememberSaveable { mutableStateOf<String?>(null) }
     var gifMetadata by remember(selectedOutput) { mutableStateOf<MediaMetadata?>(null) }
+    var gifProbeRequested by remember(selectedOutput) { mutableStateOf(false) }
     val listState = rememberLazyListState()
     var highlightedTask by remember { mutableStateOf(initialTaskId) }
 
@@ -105,8 +106,8 @@ fun LibraryScreen(viewModel: LibraryViewModel = hiltViewModel(), initialTaskId: 
         }
     }
 
-    LaunchedEffect(selectedAction, selectedOutput) {
-        if (selectedAction == ConversionAction.MAKE_GIF) {
+    LaunchedEffect(selectedAction, selectedOutput, gifProbeRequested) {
+        if (gifProbeRequested || selectedAction == ConversionAction.MAKE_GIF) {
             gifMetadata = selectedOutput?.let { viewModel.probeGifMetadata(it) }
         }
     }
@@ -319,6 +320,18 @@ fun LibraryScreen(viewModel: LibraryViewModel = hiltViewModel(), initialTaskId: 
                     trimOutputName = resolvedOutput.name
                     trimOutputUri = resolvedOutput.uri
                 },
+                sourceMetadata = gifMetadata,
+                onStartGif = { config, outputs ->
+                    viewModel.convert(
+                        task,
+                        outputs,
+                        ConversionAction.MAKE_GIF,
+                        config.applyTo(ConversionConfig(format = config.format.extension)),
+                    )
+                    selectedTask = null
+                    selectedOutput = null
+                },
+                onGifSettingsOpened = { gifProbeRequested = true },
             )
         }
     }

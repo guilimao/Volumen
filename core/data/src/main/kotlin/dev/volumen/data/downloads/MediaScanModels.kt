@@ -36,7 +36,7 @@ data class ScannedOutputUpdate(
 
 const val SCANNED_TASK_PREFIX = "scan:"
 
-private val imageExtensions = setOf("jpg", "jpeg", "png", "webp", "bmp", "heic", "heif", "avif")
+private val imageExtensions = setOf("jpg", "jpeg", "png", "apng", "webp", "bmp", "heic", "heif", "avif")
 private val audioExtensions = setOf("m4a", "m4b", "mp3", "aac", "ogg", "oga", "opus", "flac", "wav", "mka")
 private val videoExtensions = setOf("mp4", "m4v", "mkv", "webm", "mov", "avi", "mpeg", "mpg", "3gp", "ts")
 

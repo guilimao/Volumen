@@ -32,12 +32,13 @@
 - `ImageFlowTest`：验证直接 PNG/GIF 的识别、下载、MediaStore MIME 与导出。
 - `ImageFlowTest` 的图集用例：验证 yt-dlp 失败后回退 gallery-dl、两项图片下载与
   多输出记录。
-- `ConversionFlowTest`：使用真实内置 FFmpeg 将已下载 PNG 压缩为 JPEG、制作 GIF，
-  并验证 MediaStore MIME 与新媒体库记录。
+- `ConversionFlowTest`：使用真实内置 FFmpeg 将已下载 PNG 压缩为 JPEG，制作
+  GIF/APNG/WebP/MP4 与有序图片序列，验证 APNG 输入保帧、MP4 序列有限循环时长、
+  MediaStore MIME 与新媒体库记录。
 - `FormatSelectionTest`：图像多选/全选、分类左右滑动与标签切换、视频/音轨独立选择、
   短格式列表不保留最大分页高度。
 - `MediaDetailsLayoutTest`：详情弹窗首帧稳定展开、异步加载/切换媒体不改变锚点、
-  内部滚动不关闭，以及裁剪入口和 GIF 原生参数默认值。
+   内部滚动不关闭、裁剪入口、GIF 原生参数默认值，以及内联高级设置与图集保序。
 - `MediaTrimFlowTest`：验证多段重排/变速视频导出、GIF 单段与重排变速、Composition 顺序、
   原名后缀防重、原分辨率、逐帧可变时长和媒体库记录。
 - `MediaScanFlowTest`：验证保存目录增量扫描、重复扫描零新增、删除不复活和下载队列隔离。
@@ -58,8 +59,8 @@
 | 并发 | 下载运行期间解析、yt-dlp 与 gallery-dl 并行发现 |
 | 导航 | 下载队列跳转媒体库后返回下载页 |
 | 存储 | 自定义保存目录、Video/Audio/Images 分类、重名文件 |
-| 工具 | 图片压缩/转码/GIF、视频压缩/转码/GIF、音频压缩/调整 |
-| 工具 | GIF 原生分辨率/帧率、视频 Media3 裁剪、动图兼容裁剪 |
+| 工具 | 图片压缩/转码、GIF/APNG/WebP/MP4 动图、音频压缩/调整 |
+| 工具 | 完整/自选范围、尺寸/裁剪、原生/手动帧率、颜色/抖动、循环/变速、图片序列 |
 | 更新 | yt-dlp GPG 更新、gallery-dl PyPI 更新、版本切换与回滚 |
 | 队列 | 多个任务、暂停/继续、取消、失败重试、进程杀死后重开应用 |
 | 存储 | MediaStore 导出、重名文件、打开/分享、卸载后公共文件保留 |

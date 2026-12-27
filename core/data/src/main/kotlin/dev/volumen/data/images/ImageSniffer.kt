@@ -1,6 +1,7 @@
 package dev.volumen.data.images
 
 import java.io.File
+import java.io.DataInputStream
 
 /** Detects supported image formats from their bytes instead of trusting a filename or MIME header. */
 object ImageSniffer {
@@ -16,7 +17,8 @@ object ImageSniffer {
                 if (read == -1) break
                 count += read
             }
-            detect(if (count == header.size) header else header.copyOf(count))
+            val format = detect(if (count == header.size) header else header.copyOf(count))
+            if (format == ImageFormat.PNG && isApng(file)) ImageFormat.APNG else format
         }
     }
 
@@ -27,6 +29,27 @@ object ImageSniffer {
         header.matchesAscii(0, "RIFF") && header.matchesAscii(8, "WEBP") -> ImageFormat.WEBP
         else -> null
     }
+
+    private fun isApng(file: File): Boolean = runCatching {
+        DataInputStream(file.inputStream()).use { input ->
+            input.skipBytes(8)
+            repeat(32) {
+                val length = input.readInt()
+                if (length < 0) return@use false
+                val type = ByteArray(4)
+                input.readFully(type)
+                if (type.matchesAscii(0, "acTL")) return@use true
+                if (type.matchesAscii(0, "IDAT")) return@use false
+                var remaining = length.toLong() + 4
+                while (remaining > 0) {
+                    val skipped = input.skip(remaining)
+                    if (skipped <= 0) return@use false
+                    remaining -= skipped
+                }
+            }
+            false
+        }
+    }.getOrDefault(false)
 
     private fun ByteArray.matchesAscii(offset: Int, value: String): Boolean {
         if (size < offset + value.length) return false

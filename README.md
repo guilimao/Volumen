@@ -22,7 +22,7 @@ yt-dlp 应用内独立更新。
 - 内置精简 FFmpeg，用于本地合并、重封装、M4A 提取和附带媒体工具。
 - 支持 arm64-v8a 与 x86_64，最低 Android 8.0（API 26）。
 - 可配置保存目录，默认按 `Video`、`Audio`、`Images` 分类到 `Download/Volumen`。
-- 媒体库附带轻量压缩、转码、GIF 制作与音频调整；GIF 制作支持原生分辨率/帧率，视频和动图支持多段非线性剪辑（分割、排序、变速、单段/拼接导出），结果作为新媒体记录保存。
+- 媒体库附带轻量压缩、转码、动图制作与音频调整；动图制作支持 GIF/APNG/WebP/MP4、完整或自选片段、自定义尺寸与裁剪、原生/常用/手动帧率、调色板与抖动、循环、变速和图片序列排序，结果作为新媒体记录保存。
 - 自动增量扫描保存目录中的已有媒体并加入媒体库，按 URI、大小和修改时间去重，不将本地扫描记录混入下载队列。
 
 ## 架构
@@ -34,7 +34,7 @@ yt-dlp 应用内独立更新。
   ├─ :core:network       GitHub Releases、HTTPS 下载、OpenPGP 验签
   ├─ :core:ytdlp         运行时安装/更新、Chaquopy Python 桥接
   ├─ :core:downloader    :downloader 进程、IPC、前台下载队列
-  ├─ :core:converter     轻量 FFmpeg 压缩/转码/GIF/音频调整
+  ├─ :core:converter     轻量 FFmpeg 压缩/转码/动图/音频调整
   └─ :core:native        APK 内置 QuickJS / FFmpeg 可执行文件
 ```
 
@@ -94,8 +94,9 @@ chmod”不是可接受的更新方案。
 - FFmpeg 为精简构建，不包含 MP3 编码器、网络协议或 GPL/nonfree 组件；M4A 使用
   内置 AAC 编码器。
 - 站点兼容性由 yt-dlp 决定；站点变更、登录、地区或反自动化策略可能导致失败。
-- 附带转换使用内置 FFmpeg 原生编码器：图像为 JPEG/PNG/GIF，视频为 MP4
-  （MPEG-4 Part 2），音频为 M4A/AAC；不包含 H.264、WebM、MP3 编码以保持轻量。
+- 附带转换使用内置 FFmpeg 原生编码器：图像为 JPEG/PNG/GIF/APNG，WebP 使用
+  静态链接的 libwebp，视频为 MP4（MPEG-4 Part 2），音频为 M4A/AAC；不包含
+  H.264、WebM、MP3 编码以保持轻量。
 - 视频裁剪使用 Media3 Transformer 输出 H.264/AAC MP4。Media3 不支持 GIF 多帧
   解码/编码，因此动图裁剪使用同一 Media3 剪辑模型选择区间，由 GifDrawable 解码所选帧后
   交给 FFmpeg 兼容导出 GIF。

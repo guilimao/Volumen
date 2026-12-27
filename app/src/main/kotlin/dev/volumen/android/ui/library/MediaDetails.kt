@@ -70,6 +70,9 @@ fun MediaDetailsSheet(
     onDismiss: () -> Unit,
     onConvert: (ConversionAction, DownloadOutput) -> Unit,
     onTrim: (DownloadOutput) -> Unit = {},
+    sourceMetadata: MediaMetadata? = null,
+    onStartGif: (GifConversionConfig, List<DownloadOutput>) -> Unit = { _, _ -> },
+    onGifSettingsOpened: () -> Unit = {},
 ) {
     val context = LocalContext.current
     MediaDetailsSheet(
@@ -78,6 +81,9 @@ fun MediaDetailsSheet(
         onDismiss = onDismiss,
         onConvert = onConvert,
         onTrim = onTrim,
+        sourceMetadata = sourceMetadata,
+        onStartGif = onStartGif,
+        onGifSettingsOpened = onGifSettingsOpened,
         mediaLoader = { selectedTask, selectedOutput ->
             LibraryMediaResolver.inspect(context, selectedTask, selectedOutput)
         },
@@ -93,6 +99,9 @@ internal fun MediaDetailsSheet(
     onConvert: (ConversionAction, DownloadOutput) -> Unit,
     mediaLoader: suspend (DownloadTask, DownloadOutput) -> LibraryMediaInfo?,
     onTrim: (DownloadOutput) -> Unit = {},
+    sourceMetadata: MediaMetadata? = null,
+    onStartGif: (GifConversionConfig, List<DownloadOutput>) -> Unit = { _, _ -> },
+    onGifSettingsOpened: () -> Unit = {},
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
@@ -126,6 +135,9 @@ internal fun MediaDetailsSheet(
                     scrollState = scrollState,
                     onConvert = onConvert,
                     onTrim = onTrim,
+                    sourceMetadata = sourceMetadata,
+                    onStartGif = onStartGif,
+                    onGifSettingsOpened = onGifSettingsOpened,
                 )
             }
         }
@@ -140,12 +152,29 @@ private fun MediaDetailsSheetContent(
     scrollState: ScrollState,
     onConvert: (ConversionAction, DownloadOutput) -> Unit,
     onTrim: (DownloadOutput) -> Unit,
+    sourceMetadata: MediaMetadata?,
+    onStartGif: (GifConversionConfig, List<DownloadOutput>) -> Unit,
+    onGifSettingsOpened: () -> Unit,
 ) {
     val context = LocalContext.current
     val resolvedOutput = media?.output ?: output
     val kind = media?.kind ?: LibraryMediaResolver.mediaKind(context, task, resolvedOutput)
     val previewTask = task.copy(outputName = resolvedOutput.name, outputUri = resolvedOutput.uri)
     val previewModel = if (kind == MediaKind.IMAGE || kind == MediaKind.GIF) resolvedOutput.uri else task.request.thumbnail
+    var showGifSettings by remember { mutableStateOf(false) }
+    var gifConfig by remember { mutableStateOf(GifConversionConfig()) }
+    val sequenceCandidates = remember(task.outputs, kind) {
+        if (kind == MediaKind.IMAGE || kind == MediaKind.GALLERY) {
+            task.outputs.filter { output ->
+                output.name.substringAfterLast('.', "").lowercase() in setOf("jpg", "jpeg", "png", "webp")
+            }
+        } else {
+            emptyList()
+        }
+    }
+    var sequenceSelection by remember(sequenceCandidates) {
+        mutableStateOf(GifSequenceSelection(sequenceCandidates))
+    }
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -235,7 +264,14 @@ private fun MediaDetailsSheetContent(
                     Card(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { onConvert(action, resolvedOutput) },
+                            .clickable {
+                                if (action == ConversionAction.MAKE_GIF) {
+                                    onGifSettingsOpened()
+                                    showGifSettings = true
+                                } else {
+                                    onConvert(action, resolvedOutput)
+                                }
+                            },
                         colors = CardDefaults.cardColors(
                             containerColor = MaterialTheme.colorScheme.surfaceVariant,
                         ),
@@ -247,6 +283,40 @@ private fun MediaDetailsSheetContent(
                         ) {
                             Icon(action.icon(), contentDescription = null)
                             Text(action.label, style = MaterialTheme.typography.titleSmall)
+                        }
+                    }
+                }
+                if (showGifSettings) {
+                    val selectedSequence = sequenceSelection.selectedOutputs()
+                    val gifError = gifConfig.validationError()
+                    Card(
+                        modifier = Modifier.fillMaxWidth().testTag("gif-settings-card"),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Text("动图高级设置", style = MaterialTheme.typography.titleMedium)
+                            GifConversionConfigSection(
+                                config = gifConfig,
+                                onConfigChange = { gifConfig = it },
+                                sourceMetadata = sourceMetadata,
+                                sequenceOutputs = sequenceCandidates,
+                                sequenceSelection = sequenceSelection,
+                                onSequenceSelectionChange = { sequenceSelection = it },
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                TextButton(onClick = { showGifSettings = false }) { Text("收起") }
+                                TextButton(
+                                    enabled = gifError == null && (sequenceCandidates.size <= 1 || selectedSequence.isNotEmpty()),
+                                    onClick = {
+                                        val outputs = if (sequenceCandidates.size > 1) selectedSequence else listOf(resolvedOutput)
+                                        onStartGif(gifConfig, outputs)
+                                    },
+                                ) { Text("开始制作") }
+                            }
+                            gifError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                         }
                     }
                 }
@@ -310,6 +380,7 @@ fun ConversionConfigDialog(
                         onConfigChange = { gifConfig = it },
                         sourceMetadata = sourceMetadata,
                     )
+                    gifConfig.validationError()?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 }
                 if (action == ConversionAction.ADJUST_AUDIO) {
                     Text("音量", style = MaterialTheme.typography.labelLarge)
@@ -340,14 +411,14 @@ fun ConversionConfigDialog(
                 onStart(
                     gifConfig.applyTo(
                         ConversionConfig(
-                            format = format,
+                            format = if (action == ConversionAction.MAKE_GIF) gifConfig.format.extension else format,
                             qualityPreset = quality,
                             audioVolume = volume,
                             fadeSeconds = fade,
                         ),
                     ),
                 )
-            }) { Text("开始") }
+            }, enabled = action != ConversionAction.MAKE_GIF || gifConfig.validationError() == null) { Text("开始") }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("取消") }

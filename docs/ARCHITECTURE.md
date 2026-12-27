@@ -93,8 +93,9 @@ QUEUED → RUNNING → COMPLETED
 
 `:core:converter` 直接调用 `nativeLibraryDir/libffmpeg.so`，使用参数数组而非
 shell，支持取消、超时、结构化进度和原子输出。工具只生成新文件并发布为新的
-媒体库记录，不修改原文件；图像为 JPEG/PNG/GIF，视频为 MPEG-4 Part 2 MP4，
-音频为 AAC M4A。
+媒体库记录，不修改原文件；图像为 JPEG/PNG/GIF/APNG/WebP，视频为 MPEG-4 Part 2 MP4，
+音频为 AAC M4A。动图高级设置保留原生时间轴，并按需应用裁剪、变速、帧率、
+调色板/抖动和循环；图集使用有序静态图片序列，最多 300 帧。
 转换任务运行在单例仓库的应用级作用域中，离开媒体库不会取消；界面使用内联
 进度条展示，不弹出阻塞对话框。
 

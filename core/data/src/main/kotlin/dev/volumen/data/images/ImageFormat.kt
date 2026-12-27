@@ -7,6 +7,7 @@ enum class ImageFormat(
     GIF("gif", "image/gif"),
     JPEG("jpg", "image/jpeg"),
     PNG("png", "image/png"),
+    APNG("apng", "image/png"),
     WEBP("webp", "image/webp"),
     ;
 
@@ -16,6 +17,7 @@ enum class ImageFormat(
                 "gif" -> GIF
                 "jpg", "jpeg", "jpe", "jfif" -> JPEG
                 "png" -> PNG
+                "apng" -> APNG
                 "webp" -> WEBP
                 else -> null
             }

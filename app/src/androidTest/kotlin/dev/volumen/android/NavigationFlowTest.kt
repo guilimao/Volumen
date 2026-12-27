@@ -4,7 +4,6 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.hasSetTextAction
-import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
@@ -57,7 +56,7 @@ class NavigationFlowTest {
             compose.waitUntil(timeoutMillis = 10_000) {
                 compose.onAllNodesWithText("分享").fetchSemanticsNodes().isNotEmpty()
             }
-            compose.onNode(hasText("分享")).performScrollTo().assertIsDisplayed()
+            compose.onAllNodesWithText("分享")[0].performScrollTo().assertIsDisplayed()
 
             compose.onNodeWithText("下载").performClick()
 

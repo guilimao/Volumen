@@ -94,7 +94,7 @@ internal object LibraryMediaResolver {
     }
 
     private fun kindFromExtension(extension: String): MediaKind? = when (extension) {
-        "jpg", "jpeg", "png", "webp", "bmp", "heic", "heif" -> MediaKind.IMAGE
+        "jpg", "jpeg", "png", "apng", "webp", "bmp", "heic", "heif" -> MediaKind.IMAGE
         "gif" -> MediaKind.GIF
         "m4a", "mp3", "aac", "ogg", "opus", "flac", "wav" -> MediaKind.AUDIO
         "mp4", "m4v", "mkv", "webm", "mov", "avi", "mpeg", "mpg", "3gp", "ts" -> MediaKind.VIDEO

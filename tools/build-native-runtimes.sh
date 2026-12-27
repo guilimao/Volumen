@@ -10,8 +10,10 @@ NDK="${ANDROID_NDK_HOME:-${ANDROID_HOME:-$HOME/Android/Sdk}/ndk/30.0.16248370}"
 API=26
 QUICKJS_VERSION=2026-06-04
 FFMPEG_VERSION=8.1.2
+LIBWEBP_VERSION=1.6.0
 QUICKJS_SHA=b376e839b322978313d929fd20663b11ba58b75df5a46c126dd19ea2fa70ad2a
 FFMPEG_SHA=464beb5e7bf0c311e68b45ae2f04e9cc2af88851abb4082231742a74d97b524c
+LIBWEBP_SHA=e4ab7009bf0629fd11982d4c2aa83964cf244cffba7347ecd39019a9e38c4564
 JOBS="${JOBS:-4}"
 
 mkdir -p "$WORK/src" "$WORK/build"
@@ -29,12 +31,17 @@ fetch "https://bellard.org/quickjs/quickjs-$QUICKJS_VERSION.tar.xz" \
     "$WORK/src/quickjs-$QUICKJS_VERSION.tar.xz" "$QUICKJS_SHA"
 fetch "https://ffmpeg.org/releases/ffmpeg-$FFMPEG_VERSION.tar.xz" \
     "$WORK/src/ffmpeg-$FFMPEG_VERSION.tar.xz" "$FFMPEG_SHA"
+fetch "https://storage.googleapis.com/downloads.webmproject.org/releases/webp/libwebp-$LIBWEBP_VERSION.tar.gz" \
+    "$WORK/src/libwebp-$LIBWEBP_VERSION.tar.gz" "$LIBWEBP_SHA"
 
 if [[ ! -d "$WORK/src/quickjs-$QUICKJS_VERSION" ]]; then
     tar -xJf "$WORK/src/quickjs-$QUICKJS_VERSION.tar.xz" -C "$WORK/src"
 fi
 if [[ ! -d "$WORK/src/ffmpeg-$FFMPEG_VERSION" ]]; then
     tar -xJf "$WORK/src/ffmpeg-$FFMPEG_VERSION.tar.xz" -C "$WORK/src"
+fi
+if [[ ! -d "$WORK/src/libwebp-$LIBWEBP_VERSION" ]]; then
+    tar -xzf "$WORK/src/libwebp-$LIBWEBP_VERSION.tar.gz" -C "$WORK/src"
 fi
 
 check_alignment() {
@@ -65,8 +72,29 @@ build_abi() {
 
     local fbuild="$WORK/build/ffmpeg-$abi"
     mkdir -p "$fbuild"
+    local wbuild="$WORK/build/webp-$abi"
+    local wprefix="$wbuild/install"
+    mkdir -p "$wbuild"
+    (
+        cd "$wbuild"
+        CC="$TOOLCHAIN/bin/${triple}${API}-clang" \
+        CXX="$TOOLCHAIN/bin/${triple}${API}-clang++" \
+        AR="$TOOLCHAIN/bin/llvm-ar" \
+        RANLIB="$TOOLCHAIN/bin/llvm-ranlib" \
+        CFLAGS="-Os -fPIC" \
+        LDFLAGS="-Wl,-z,max-page-size=16384" \
+        "$WORK/src/libwebp-$LIBWEBP_VERSION/configure" \
+            --host="$triple" --prefix="$wprefix" \
+            --enable-static --disable-shared --enable-pic \
+            --disable-libwebpdecoder --disable-libwebpextras --disable-libwebpmux --disable-libwebpdemux \
+            --disable-png --disable-jpeg --disable-tiff --disable-gif \
+            --disable-sdl --disable-gl --disable-threading
+        make -j"$JOBS"
+        make install
+    )
     (
         cd "$fbuild"
+        PKG_CONFIG_PATH="$wprefix/lib/pkgconfig" \
         "$WORK/src/ffmpeg-$FFMPEG_VERSION/configure" \
             --prefix="$fbuild/install" \
             --target-os=android --arch="$android_arch" --cpu="$cpu" \
@@ -83,17 +111,19 @@ build_abi() {
             --disable-version3 --disable-everything --enable-small \
             --disable-x86asm \
             --enable-protocol=file,pipe \
-            --enable-demuxer=mov,matroska,webm,flac,mp3,ogg,wav,aac,hls,image2,image2pipe,gif \
-            --enable-decoder=aac,ac3,eac3,mp3,flac,vorbis,opus,h264,hevc,vp8,vp9,av1,pcm_s16le,pcm_s24le,mjpeg,png,gif \
-            --enable-encoder=aac,flac,pcm_s16le,pcm_s24le,mjpeg,png,mpeg4,gif \
-            --enable-muxer=mp4,webm,matroska,mpegts,adts,ogg,flac,wav,mp3,gif,image2,image2pipe \
+            --enable-demuxer=mov,matroska,webm,flac,mp3,ogg,wav,aac,hls,image2,image2pipe,gif,apng,image_webp_pipe \
+            --enable-decoder=aac,ac3,eac3,mp3,flac,vorbis,opus,h264,hevc,vp8,vp9,av1,pcm_s16le,pcm_s24le,mjpeg,png,gif,apng,webp \
+            --enable-encoder=aac,flac,pcm_s16le,pcm_s24le,mjpeg,png,mpeg4,gif,apng,libwebp \
+            --enable-muxer=mp4,webm,matroska,mpegts,adts,ogg,flac,wav,mp3,gif,image2,image2pipe,apng,webp \
             --enable-parser=aac,ac3,mpegaudio,mpegvideo,h264,hevc,vp8,vp9,av1,flac,opus,vorbis,png,mjpeg \
-            --enable-bsf=aac_adtstoasc,h264_mp4toannexb,hevc_mp4toannexb,extract_extradata,vp9_superframe \
-            --enable-filter=aresample,anull,null,scale,pad,setsar,format,fps,split,palettegen,paletteuse,concat \
+            --enable-bsf=aac_adtstoasc,h264_mp4toannexb,hevc_mp4toannexb,extract_extradata,vp9_superframe,setts \
+            --enable-filter=aresample,anull,null,scale,pad,setsar,format,fps,split,palettegen,paletteuse,concat,crop,setpts,trim \
             --enable-swscale \
             --enable-zlib \
-            --extra-cflags="-Os -fPIC" \
-            --extra-ldflags="-pie -static-libstdc++ -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384"
+            --enable-libwebp --pkg-config-flags=--static \
+            --extra-cflags="-Os -fPIC -I$wprefix/include" \
+            --extra-ldflags="-pie -static-libstdc++ -L$wprefix/lib -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384" \
+            --extra-libs="-lwebp -lsharpyuv -lm"
         make -j"$JOBS"
     )
     cp "$fbuild/ffmpeg" "$out/libffmpeg.so"

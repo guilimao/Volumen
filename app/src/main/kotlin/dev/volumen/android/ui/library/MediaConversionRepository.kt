@@ -24,6 +24,7 @@ import dev.volumen.model.DownloadOutput
 import dev.volumen.model.DownloadRequest
 import dev.volumen.model.MediaKind
 import java.io.File
+import java.util.Locale
 import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -53,15 +54,28 @@ class MediaConversionRepository @Inject constructor(
         output: DownloadOutput,
         action: ConversionAction,
         config: ConversionConfig,
+    ): String = convert(task, listOf(output), action, config)
+
+    suspend fun convert(
+        task: dev.volumen.model.DownloadTask,
+        outputs: List<DownloadOutput>,
+        action: ConversionAction,
+        config: ConversionConfig,
     ): String = withContext(Dispatchers.IO) {
+        require(outputs.isNotEmpty()) { "没有可转换的媒体文件" }
         if (mutableState.value.running) error("已有转换任务正在进行")
         val token = ConversionCancellation()
         cancellation = token
         mutableState.value = ConversionUiState(running = true, status = "正在准备媒体…")
         val workDir = File(context.cacheDir, "conversion/${UUID.randomUUID()}").apply { mkdirs() }
         try {
-            val input = copyInput(output, workDir)
-            val kind = detectKind(input, output)
+            val inputs = if (action == ConversionAction.MAKE_GIF && outputs.size > 1) {
+                copyInputs(outputs, workDir, token)
+            } else {
+                listOf(copyInput(outputs.single(), workDir))
+            }
+            val input = inputs.first()
+            val kind = detectKind(input, outputs.first())
             val outputDir = File(workDir, "output").apply { mkdirs() }
             val result = when (action) {
                 ConversionAction.COMPRESS -> when (kind) {
@@ -121,13 +135,15 @@ class MediaConversionRepository @Inject constructor(
                     )
                     else -> error("不支持的媒体类型")
                 }
-                ConversionAction.MAKE_GIF -> converter.makeGif(
-                    input,
-                    outputDir,
-                    config.toGifOptions(),
-                    token,
-                    onProgress = ::publishProgress,
-                )
+                ConversionAction.MAKE_GIF -> {
+                    val options = config.toGifOptions()
+                    if (inputs.size > 1) {
+                        validateImageSequence(inputs, token)
+                        converter.makeGif(inputs, outputDir, options, token, onProgress = ::publishProgress)
+                    } else {
+                        converter.makeGif(input, outputDir, options, token, onProgress = ::publishProgress)
+                    }
+                }
                 ConversionAction.ADJUST_AUDIO -> converter.adjustAudio(
                     input,
                     outputDir,
@@ -145,7 +161,7 @@ class MediaConversionRepository @Inject constructor(
             val uri = publisher.publish(result.outputFile)
             val created = downloads.enqueue(
                 DownloadRequest(
-                    url = output.uri,
+                    url = outputs.first().uri,
                     title = "${task.request.title} · ${action.label}",
                     formatSelector = "conversion",
                     formatLabel = action.label,
@@ -175,7 +191,7 @@ class MediaConversionRepository @Inject constructor(
                 ConversionException.Kind.UNSUPPORTED_MEDIA -> "暂不支持处理这种媒体"
                 ConversionException.Kind.TIMED_OUT -> "转换超时，请尝试更短的时长或更小的尺寸"
                 ConversionException.Kind.PERMISSION_DENIED -> "没有读取或保存媒体的权限"
-                ConversionException.Kind.INVALID_INPUT -> "源文件无效或无法读取"
+                ConversionException.Kind.INVALID_INPUT -> error.message ?: "转换参数无效"
                 ConversionException.Kind.INVALID_OUTPUT -> "输出文件已存在或路径无效"
                 else -> error.message ?: "转换失败，请稍后重试"
             }
@@ -209,9 +225,13 @@ class MediaConversionRepository @Inject constructor(
     }
 
     fun start(task: dev.volumen.model.DownloadTask, output: DownloadOutput, action: ConversionAction, config: ConversionConfig) {
+        start(task, listOf(output), action, config)
+    }
+
+    fun start(task: dev.volumen.model.DownloadTask, outputs: List<DownloadOutput>, action: ConversionAction, config: ConversionConfig) {
         if (mutableState.value.running) return
         scope.launch {
-            runCatching { convert(task, output, action, config) }
+            runCatching { convert(task, outputs, action, config) }
         }
     }
 
@@ -223,9 +243,44 @@ class MediaConversionRepository @Inject constructor(
         )
     }
 
-    private fun copyInput(output: DownloadOutput, workDir: File): File {
+    private fun copyInputs(outputs: List<DownloadOutput>, workDir: File, token: ConversionCancellation): List<File> {
+        if (outputs.size > MAX_IMAGE_SEQUENCE_INPUTS) {
+            throw ConversionException(
+                ConversionException.Kind.INVALID_INPUT,
+                "图片序列最多支持 $MAX_IMAGE_SEQUENCE_INPUTS 张",
+            )
+        }
+        return outputs.mapIndexed { index, output ->
+            if (token.isCancelled) throw ConversionException(ConversionException.Kind.CANCELLED, "转换已取消")
+            mutableState.value = mutableState.value.copy(status = "正在准备第 ${index + 1}/${outputs.size} 张图片…")
+            copyInput(output, workDir, "input-${String.format(Locale.ROOT, "%04d", index)}")
+        }
+    }
+
+    private suspend fun validateImageSequence(inputs: List<File>, token: ConversionCancellation) {
+        inputs.forEach { file ->
+            val format = ImageSniffer.detect(file)
+            if (format == null || format == dev.volumen.data.images.ImageFormat.GIF ||
+                format == dev.volumen.data.images.ImageFormat.APNG
+            ) {
+                throw ConversionException(
+                    ConversionException.Kind.INVALID_INPUT,
+                    "图片序列只支持静态 JPEG、PNG 或 WebP 图片",
+                )
+            }
+            val metadata = converter.probeMetadata(file, token)
+            if (metadata?.isStillImage != true) {
+                throw ConversionException(
+                    ConversionException.Kind.INVALID_INPUT,
+                    "图片序列不能包含动画图片",
+                )
+            }
+        }
+    }
+
+    private fun copyInput(output: DownloadOutput, workDir: File, baseName: String? = null): File {
         val extension = output.name.substringAfterLast('.', "").lowercase().takeIf { it.matches(Regex("[a-z0-9]{1,8}")) } ?: "media"
-        val destination = File(workDir, "input.$extension")
+        val destination = File(workDir, "${baseName ?: "input"}.$extension")
         val uri = Uri.parse(output.uri)
         if (uri.scheme == "file") {
             val source = File(requireNotNull(uri.path))
@@ -259,10 +314,14 @@ class MediaConversionRepository @Inject constructor(
         AudioFormat.entries.firstOrNull { it.extension.equals(value, true) } ?: AudioFormat.M4A
 
     private fun ConversionConfig.toGifOptions(): GifOptions = GifOptions(
-        fps = gifFps.takeUnless { gifNativeFrameRate },
+        fps = gifFps.takeUnless { gifNativeFrameRate }?.toDouble(),
         maxWidth = gifWidth.takeUnless { gifNativeResolution },
         maxHeight = gifWidth.takeUnless { gifNativeResolution },
         durationSeconds = gifSeconds,
         fallbackFps = gifFps,
-    )
+    ).let { legacy -> gifConfig?.toGifOptions() ?: legacy }
+
+    private companion object {
+        const val MAX_IMAGE_SEQUENCE_INPUTS = 300
+    }
 }

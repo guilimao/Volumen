@@ -97,7 +97,7 @@ class FfmpegCommandBuilderTest {
         val command = builder.gifFromImages(
             images,
             output,
-            GifOptions(fps = 12, maxWidth = 320, maxHeight = 240, frameDurationMillis = 150),
+            GifOptions(fps = 12.0, maxWidth = 320, maxHeight = 240, frameDurationMillis = 150),
         )
 
         assertCommonArguments(command, output)
@@ -118,10 +118,21 @@ class FfmpegCommandBuilderTest {
         val command = builder.gifFromImages(
             listOf(File("/input/1.png"), File("/input/2.png")),
             File("/output/variable-timing.gif"),
-            GifOptions(fps = 5, frameDurationMillis = 200),
+            GifOptions(fps = 5.0, frameDurationMillis = 200),
         )
 
         assertEquals(listOf("0.200", "0.200"), command.windowed(2).filter { it[0] == "-t" }.map { it[1] })
+    }
+
+    @Test
+    fun `native image sequence frame rate follows per-frame duration`() {
+        val command = builder.gifFromImages(
+            listOf(File("/input/1.png"), File("/input/2.png")),
+            File("/output/native-sequence.gif"),
+            GifOptions(frameDurationMillis = 200),
+        )
+
+        assertTrue(valueAfter(command, "-filter_complex").contains("fps=5.000"))
     }
 
     @Test
@@ -163,7 +174,7 @@ class FfmpegCommandBuilderTest {
             GifOptions(
                 startSeconds = 1.25,
                 durationSeconds = 3.5,
-                fps = 10,
+                fps = 10.0,
                 maxWidth = 480,
                 maxHeight = 480,
             ),
@@ -255,7 +266,7 @@ class FfmpegCommandBuilderTest {
         val command = builder.gifFromMedia(
             File("/input/animation.gif"),
             File("/output/fixed-rate.gif"),
-            GifOptions(fps = 10, durationSeconds = 2.0),
+            GifOptions(fps = 10.0, durationSeconds = 2.0),
             MediaMetadata(width = 320, height = 240, fps = 20.0, durationSeconds = 5.0),
         )
 
@@ -287,6 +298,187 @@ class FfmpegCommandBuilderTest {
         }
 
         assertEquals(ConversionException.Kind.INVALID_INPUT, error.kind)
+    }
+
+    @Test
+    fun `animation options add speed crop fractional fps dither and loop controls`() {
+        val command = builder.gifFromMedia(
+            File("/input/clip.mp4"),
+            File("/output/clip.gif"),
+            GifOptions(
+                fps = 23.976,
+                maxWidth = 640,
+                maxHeight = 360,
+                durationSeconds = 2.0,
+                crop = AnimationCrop(10, 20, 320, 180),
+                dither = AnimationDither.FLOYD_STEINBERG,
+                loopMode = AnimationLoopMode.CUSTOM,
+                loopCount = 3,
+                speed = 1.5,
+            ),
+        )
+        val graph = valueAfter(command, "-filter_complex")
+
+        assertTrue(graph.contains("setpts=(PTS-STARTPTS)/1.500"))
+        assertTrue(graph.contains("crop=w=320:h=180:x=10:y=20:exact=1"))
+        assertTrue(graph.contains("fps=23.976"))
+        assertTrue(graph.contains("paletteuse=dither=floyd_steinberg"))
+        assertEquals("2", valueAfter(command, "-loop"))
+    }
+
+    @Test
+    fun `APNG output uses native APNG encoder and play count`() {
+        val command = builder.gifFromMedia(
+            File("/input/clip.mp4"),
+            File("/output/clip.apng"),
+            GifOptions(format = AnimationFormat.APNG, loopMode = AnimationLoopMode.ONCE),
+        )
+
+        assertEquals("apng", valueAfter(command, "-c:v"))
+        assertEquals("apng", valueAfter(command, "-f"))
+        assertEquals("1", valueAfter(command, "-plays"))
+        assertFalse(valueAfter(command, "-filter_complex").contains("palettegen"))
+    }
+
+    @Test
+    fun `WebP output uses libwebp encoder and infinite loop metadata`() {
+        val command = builder.gifFromMedia(
+            File("/input/clip.mp4"),
+            File("/output/clip.webp"),
+            GifOptions(format = AnimationFormat.WEBP),
+        )
+
+        assertEquals("libwebp", valueAfter(command, "-c:v"))
+        assertEquals("webp", valueAfter(command, "-f"))
+        assertEquals("0", valueAfter(command, "-loop"))
+    }
+
+    @Test
+    fun `MP4 output repeats finite loops through input stream looping`() {
+        val command = builder.gifFromMedia(
+            File("/input/clip.mp4"),
+            File("/output/clip.mp4"),
+            GifOptions(format = AnimationFormat.MP4, loopMode = AnimationLoopMode.CUSTOM, loopCount = 2),
+        )
+
+        assertEquals("1", valueAfter(command, "-stream_loop"))
+        assertEquals("mpeg4", valueAfter(command, "-c:v"))
+        assertEquals("mp4", valueAfter(command, "-f"))
+        assertFalse(command.contains("-loop"))
+    }
+
+    @Test
+    fun `MP4 rejects infinite loops`() {
+        val error = assertThrows(ConversionException::class.java) {
+            builder.gifFromMedia(
+                File("/input/clip.mp4"),
+                File("/output/clip.mp4"),
+                GifOptions(format = AnimationFormat.MP4),
+            )
+        }
+
+        assertEquals(ConversionException.Kind.INVALID_INPUT, error.kind)
+    }
+
+    @Test
+    fun `MP4 still image finite loop extends held duration`() {
+        val command = builder.gifFromMedia(
+            File("/input/photo.png"),
+            File("/output/photo.mp4"),
+            GifOptions(
+                format = AnimationFormat.MP4,
+                loopMode = AnimationLoopMode.CUSTOM,
+                loopCount = 3,
+                durationSeconds = 1.0,
+            ),
+            MediaMetadata(width = 640, height = 480, isStillImage = true),
+        )
+
+        assertFalse(command.contains("-stream_loop"))
+        assertEquals("3.000", valueAfter(command, "-t"))
+    }
+
+    @Test
+    fun `MP4 selected duration is multiplied by finite loop count`() {
+        val command = builder.gifFromMedia(
+            File("/input/clip.mp4"),
+            File("/output/clip.mp4"),
+            GifOptions(
+                format = AnimationFormat.MP4,
+                loopMode = AnimationLoopMode.CUSTOM,
+                loopCount = 2,
+                durationSeconds = 0.5,
+            ),
+        )
+
+        assertEquals("1", valueAfter(command, "-stream_loop"))
+        assertEquals("1.000", valueAfter(command, "-t"))
+    }
+
+    @Test
+    fun `MP4 image sequence trims before finite looping handoff`() {
+        val command = builder.gifFromImages(
+            listOf(File("/input/1.png"), File("/input/2.png")),
+            File("/output/sequence.mp4"),
+            GifOptions(
+                format = AnimationFormat.MP4,
+                loopMode = AnimationLoopMode.ONCE,
+                startSeconds = 0.1,
+                durationSeconds = 0.2,
+                maxWidth = 320,
+                maxHeight = 240,
+            ),
+        )
+        val graph = valueAfter(command, "-filter_complex")
+
+        assertTrue(graph.contains("concat=n=2:v=1:a=0[base]"))
+        assertTrue(graph.contains("trim=start=0.100:duration=0.200"))
+        assertFalse(graph.contains("split=2"))
+
+        val loopCommand = builder.mp4Loop(File("/output/sequence-base.mp4"), File("/output/sequence.mp4"), 2)
+        assertEquals("1", valueAfter(loopCommand, "-stream_loop"))
+        assertEquals("copy", valueAfter(loopCommand, "-c"))
+    }
+
+    @Test
+    fun `timestamped GIF slow playback keeps full selected duration`() {
+        val directory = Files.createTempDirectory("volumen-gif-speed").toFile()
+        try {
+            val first = File(directory, "frame-0000.png")
+            val second = File(directory, "frame-0001.png")
+            first.writeText("")
+            second.writeText("")
+            check(first.setLastModified(1_600_000_000_000L))
+            check(second.setLastModified(1_600_000_000_200L))
+            val command = builder.gifFromTimestampedImages(
+                listOf(first, second),
+                File(directory, "out.gif"),
+                GifOptions(frameDurationsMillis = listOf(200, 200), speed = 0.5),
+            )
+
+            assertEquals("0.800", valueAfter(command, "-t"))
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `image sequence trims output timeline and applies speed after concat`() {
+        val command = builder.gifFromImages(
+            listOf(File("/input/1.png"), File("/input/2.png")),
+            File("/output/sequence.gif"),
+            GifOptions(
+                startSeconds = 0.1,
+                durationSeconds = 0.2,
+                speed = 2.0,
+                maxWidth = 320,
+                maxHeight = 240,
+            ),
+        )
+        val graph = valueAfter(command, "-filter_complex")
+
+        assertTrue("graph=$graph", graph.contains("concat=n=2:v=1:a=0[base];[base]trim=start=0.100:duration=0.200,setpts=PTS-STARTPTS"))
+        assertTrue(graph.contains("setpts=(PTS-STARTPTS)/2.000"))
     }
 
     @Test

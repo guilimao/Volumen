@@ -33,7 +33,8 @@ sizeBytes, elapsedMillis)` after the output has been published. `onProgress` rec
   `AudioCompressOptions`.
 - `transcode`: overloads for `ImageTranscodeOptions`, `VideoTranscodeOptions`, and
   `AudioTranscodeOptions`.
-- `makeGif(File, ...)`: short video or animated/multi-frame image input.
+- `makeGif(File, ...)`: video or animated/multi-frame image input with optional range, size,
+  crop, frame rate, palette/dither, loop and speed controls.
 - `makeGif(List<File>, ...)`: ordered JPEG/PNG/WebP still-image input sequence.
 - `adjustAudio`: volume, fade-in/fade-out, M4A encoding, and audio extraction from video.
 
@@ -41,13 +42,13 @@ sizeBytes, elapsedMillis)` after the output has been published. `onProgress` rec
 
 The bundled FFmpeg build is intentionally native-codec-only:
 
-- Images: JPEG (`mjpeg`) and PNG (`png`).
+- Images: JPEG (`mjpeg`), PNG (`png`), GIF, APNG and WebP.
 - Video: MP4 container with native `mpeg4` video and `aac` audio.
 - Audio: M4A with `aac`.
-- GIF: native `gif` encoder with `palettegen`/`paletteuse`.
+- Animation: native `gif`/`apng` encoders and statically linked `libwebp` for WebP.
 
-WebP, WebM, and MP3 outputs are not exposed because their encoders are absent from the bundled
-binary. Video `quality` is a 1–100 value mapped to FFmpeg's native MPEG-4 `qscale` range.
+WebM and MP3 outputs are not exposed because their encoders are absent from the bundled binary.
+Video `quality` is a 1–100 value mapped to FFmpeg's native MPEG-4 `qscale` range.
 
 Outputs are written to `outputDirectory`; `outputFileName` is optional and must use the selected
 format extension. Existing outputs are never overwritten. FFmpeg writes to a temporary sibling
@@ -61,6 +62,5 @@ Failures throw `ConversionException` with a stable `kind` and bounded `diagnosti
 - Runtime: `org.jetbrains.kotlinx:kotlinx-coroutines-android` (already in the version catalog).
 - Test: JUnit 4.
 - Native executable: existing `:core:native` `libffmpeg.so`; no FFmpeg binary is bundled here.
-
-The module is intentionally not wired into `app/build.gradle.kts`; a backend consumer can add
-`implementation(project(":core:converter"))` when integration is requested.
+- WebP support uses the BSD-licensed static libwebp build configured in
+  `tools/build-native-runtimes.sh`.

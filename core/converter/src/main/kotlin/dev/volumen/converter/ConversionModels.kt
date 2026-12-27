@@ -75,7 +75,8 @@ data class AudioTranscodeOptions(
  * [fallbackFps] is used when native fps is requested but unavailable (including still images).
  */
 data class GifOptions(
-    val fps: Int? = null,
+    val format: AnimationFormat = AnimationFormat.GIF,
+    val fps: Double? = null,
     val maxWidth: Int? = null,
     val maxHeight: Int? = null,
     val colors: Int = 256,
@@ -87,6 +88,12 @@ data class GifOptions(
     val useNativeFrameRate: Boolean = fps == null,
     val useNativeResolution: Boolean = maxWidth == null && maxHeight == null,
     val fallbackFps: Int = DEFAULT_GIF_FPS,
+    val crop: AnimationCrop? = null,
+    val dither: AnimationDither = AnimationDither.BAYER,
+    val loopMode: AnimationLoopMode = AnimationLoopMode.INFINITE,
+    val loopCount: Int = 2,
+    val speed: Double = 1.0,
+    val exactDimensions: Boolean = false,
 ) {
     companion object {
         const val DEFAULT_GIF_FPS = 15

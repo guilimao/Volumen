@@ -1,11 +1,41 @@
 package dev.volumen.converter
 
 import java.io.File
+import java.io.DataInputStream
 import java.util.Locale
 
 internal object ConversionFiles {
     fun isStillImage(file: File): Boolean =
-        file.extension.lowercase(Locale.US) in setOf("jpg", "jpeg", "png", "webp", "bmp")
+        when (file.extension.lowercase(Locale.US)) {
+            "jpg", "jpeg", "bmp" -> true
+            "png" -> !isAnimatedPng(file)
+            "webp" -> true
+            else -> false
+        }
+
+    fun isAnimatedPng(file: File): Boolean = runCatching {
+        DataInputStream(file.inputStream()).use { input ->
+            input.skipBytes(8)
+            repeat(32) {
+                val length = input.readInt()
+                if (length < 0) return@use false
+                val type = ByteArray(4)
+                input.readFully(type)
+                if (type.asciiEquals("acTL")) return@use true
+                if (type.asciiEquals("IDAT")) return@use false
+                var remaining = length.toLong() + 4
+                while (remaining > 0) {
+                    val skipped = input.skip(remaining)
+                    if (skipped <= 0) return@use false
+                    remaining -= skipped
+                }
+            }
+            false
+        }
+    }.getOrDefault(false)
+
+    private fun ByteArray.asciiEquals(value: String): Boolean =
+        size == value.length && value.indices.all { this[it].toInt() and 0xFF == value[it].code }
 
     fun validateInput(file: File, vararg allowedKinds: MediaKind): MediaKind {
         if (!file.isFile) {

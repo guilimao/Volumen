@@ -70,7 +70,8 @@ internal class FfmpegMetadataProbe(private val executable: File) {
 
     private fun isStillImage(input: File, durationSeconds: Double?): Boolean {
         val extension = input.extension.lowercase(Locale.US)
-        if (extension !in STILL_IMAGE_EXTENSIONS) return false
+        if (extension in ALWAYS_STILL_IMAGE_EXTENSIONS) return extension != "png" || !ConversionFiles.isAnimatedPng(input)
+        if (extension != "webp") return false
         // Animated WebP files have a real duration even though they use the same extension as stills.
         return durationSeconds == null || durationSeconds <= 0
     }
@@ -78,6 +79,6 @@ internal class FfmpegMetadataProbe(private val executable: File) {
     private companion object {
         const val PROCESS_EXIT_TIMEOUT_MILLIS = 5_000L
         const val PROCESS_POLL_MILLIS = 10L
-        val STILL_IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp", "bmp")
+        val ALWAYS_STILL_IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "bmp")
     }
 }

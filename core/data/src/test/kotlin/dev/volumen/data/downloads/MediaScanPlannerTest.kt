@@ -165,6 +165,7 @@ class MediaScanPlannerTest {
     @Test
     fun `classification uses MIME and extension without probing`() {
         assertEquals(MediaKind.GIF, mediaKindForScan("clip.gif", "application/octet-stream"))
+        assertEquals(MediaKind.IMAGE, mediaKindForScan("animation.apng", "application/octet-stream"))
         assertEquals(MediaKind.IMAGE, mediaKindForScan("photo.avif", null))
         assertEquals(MediaKind.AUDIO, mediaKindForScan("song", "audio/mpeg"))
         assertEquals(MediaKind.VIDEO, mediaKindForScan("clip.mkv", "application/octet-stream"))
