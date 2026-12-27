@@ -28,7 +28,7 @@ class FfmpegProgressParser(initialTotalDurationMillis: Long? = null) {
 
             "out_time" -> {
                 val micros = parseTimestamp(value) ?: return null
-                outputTimeMicros = micros
+                outputTimeMicros = micros.coerceAtLeast(0)
                 progress(finished = false)
             }
 
@@ -52,7 +52,18 @@ class FfmpegProgressParser(initialTotalDurationMillis: Long? = null) {
         val hours = match.groupValues[1].toLongOrNull() ?: return
         val minutes = match.groupValues[2].toLongOrNull() ?: return
         val seconds = match.groupValues[3].toDoubleOrNull() ?: return
-        val millis = ((hours * 3_600 + minutes * 60) * 1_000 + seconds * 1_000).roundToLong()
+        if (minutes !in 0..59 || !seconds.isFinite() || seconds < 0.0 || seconds >= 60.0) return
+        val millis = try {
+            Math.addExact(
+                Math.addExact(
+                    Math.multiplyExact(hours, 3_600_000L),
+                    Math.multiplyExact(minutes, 60_000L),
+                ),
+                (seconds * 1_000.0).roundToLong(),
+            )
+        } catch (error: ArithmeticException) {
+            return
+        }
         if (millis > 0) totalDurationMillis = millis
     }
 
@@ -73,17 +84,35 @@ class FfmpegProgressParser(initialTotalDurationMillis: Long? = null) {
     }
 
     private fun parseTimestamp(value: String): Long? {
-        val parts = value.split(':')
+        val text = value.trim()
+        if (text.isEmpty()) return null
+        val negative = text.startsWith("-")
+        val body = if (negative) text.substring(1) else text
+        val parts = body.split(':')
         if (parts.size != 3) return null
         val hours = parts[0].toLongOrNull() ?: return null
         val minutes = parts[1].toLongOrNull() ?: return null
         val seconds = parts[2].toDoubleOrNull() ?: return null
-        return ((hours * 3_600 + minutes * 60) * 1_000_000 + seconds * 1_000_000).roundToLong()
+        if (hours < 0 || minutes !in 0..59 || !seconds.isFinite() || seconds < 0.0 || seconds >= 60.0) {
+            return null
+        }
+        val micros = try {
+            Math.addExact(
+                Math.addExact(
+                    Math.multiplyExact(hours, 3_600_000_000L),
+                    Math.multiplyExact(minutes, 60_000_000L),
+                ),
+                (seconds * 1_000_000.0).roundToLong(),
+            )
+        } catch (error: ArithmeticException) {
+            return null
+        }
+        return if (negative) -micros else micros
     }
 
     private companion object {
         val DURATION_PATTERN = Regex(
-            "Duration:\\s*(\\d+):(\\d+):(\\d+(?:\\.\\d+)?)",
+            "^[ \\t]*Duration:\\s*(\\d+):(\\d+):(\\d+(?:\\.\\d+)?)",
         )
     }
 }

@@ -26,7 +26,7 @@ class GitHubReleaseSource @Inject constructor(
             if (!response.isSuccessful) {
                 throw IOException("GitHub returned HTTP ${response.code}; please try again later")
             }
-            val body = response.body?.string() ?: throw IOException("GitHub returned an empty response")
+            val body = response.body?.readUtf8Limited() ?: throw IOException("GitHub returned an empty response")
             parser.parse(body)
         }
     }

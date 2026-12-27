@@ -10,6 +10,7 @@ import dagger.hilt.components.SingletonComponent
 import dev.volumen.converter.MediaConverter
 import dev.volumen.data.downloads.DownloadRepository
 import dev.volumen.data.downloads.MediaStorePublisher
+import dev.volumen.data.settings.SettingsRepository
 import javax.inject.Singleton
 
 @Module
@@ -22,7 +23,8 @@ object MediaTrimModule {
         converter: MediaConverter,
         publisher: MediaStorePublisher,
         downloads: DownloadRepository,
-    ): MediaTrimRepository = MediaTrimRepository(context, converter, publisher, downloads)
+        settingsRepository: SettingsRepository,
+    ): MediaTrimRepository = MediaTrimRepository(context, converter, publisher, downloads, settingsRepository)
 }
 
 @EntryPoint
@@ -30,4 +32,12 @@ object MediaTrimModule {
 interface MediaTrimEntryPoint {
     fun mediaTrimRepository(): MediaTrimRepository
     fun downloadRepository(): DownloadRepository
+}
+
+@EntryPoint
+@InstallIn(SingletonComponent::class)
+interface MediaConversionEntryPoint {
+    fun mediaConversionRepository(): MediaConversionRepository
+    fun downloadRepository(): DownloadRepository
+    fun settingsRepository(): SettingsRepository
 }

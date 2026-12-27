@@ -107,7 +107,7 @@ data class MediaCanvasItem(
             else -> copy(
                 x = (x + constrainedDx).coerceIn(0f, 1f),
                 y = (y + constrainedDy).coerceIn(0f, 1f),
-            )
+            ).clampedGeometry()
         }
     }
 
@@ -120,7 +120,31 @@ data class MediaCanvasItem(
         return copy(
             width = width.coerceAtMost(1f - x),
             height = height.coerceAtMost(1f - y),
+        ).clampedGeometry()
+    }
+
+    /**
+     * Clamps shape/text geometry inside the normalized canvas. Coordinates stay strictly below 1
+     * and sizes stay positive, so floating-point drift at the canvas edge cannot fail validation.
+     */
+    fun clampedGeometry(): MediaCanvasItem {
+        if (type == MediaCanvasType.STROKE) return this
+        val maxStart = 1f - CANVAS_EDGE_TOLERANCE
+        val safeX = x.coerceIn(0f, maxStart)
+        val safeY = y.coerceIn(0f, maxStart)
+        val safeWidth = width.coerceIn(
+            CANVAS_EDGE_TOLERANCE,
+            (1f - safeX).coerceAtLeast(CANVAS_EDGE_TOLERANCE),
         )
+        val safeHeight = height.coerceIn(
+            CANVAS_EDGE_TOLERANCE,
+            (1f - safeY).coerceAtLeast(CANVAS_EDGE_TOLERANCE),
+        )
+        return if (safeX == x && safeY == y && safeWidth == width && safeHeight == height) {
+            this
+        } else {
+            copy(x = safeX, y = safeY, width = safeWidth, height = safeHeight)
+        }
     }
 
     private val geometryBounds: CanvasBounds
@@ -169,6 +193,36 @@ data class CanvasBounds(val left: Float, val top: Float, val right: Float, val b
         }
         require(left <= right && top <= bottom) { "Canvas bounds must be ordered" }
     }
+}
+
+/** Normalized rectangle produced while dragging a rectangle/ellipse on the canvas. */
+data class CanvasRect(
+    val x: Float,
+    val y: Float,
+    val width: Float,
+    val height: Float,
+)
+
+internal const val CANVAS_MIN_ITEM_SIZE = 0.001f
+private const val CANVAS_EDGE_TOLERANCE = 0.000001f
+
+/**
+ * Computes a drag rectangle that always satisfies [MediaCanvasItem]'s geometry invariants, even
+ * when the pointer starts or ends exactly on the canvas edge.
+ */
+internal fun canvasDragRect(
+    start: CanvasPoint,
+    end: CanvasPoint,
+    minimumSize: Float = CANVAS_MIN_ITEM_SIZE,
+): CanvasRect {
+    val maxStart = 1f - minimumSize
+    val left = minOf(start.x, end.x).coerceIn(0f, maxStart)
+    val top = minOf(start.y, end.y).coerceIn(0f, maxStart)
+    val right = maxOf(start.x, end.x).coerceIn(0f, 1f)
+    val bottom = maxOf(start.y, end.y).coerceIn(0f, 1f)
+    val width = (right - left).coerceAtLeast(minimumSize).coerceAtMost(1f - left)
+    val height = (bottom - top).coerceAtLeast(minimumSize).coerceAtMost(1f - top)
+    return CanvasRect(left, top, width, height)
 }
 
 private fun CanvasBounds.expandedBy(amount: Float): CanvasBounds =

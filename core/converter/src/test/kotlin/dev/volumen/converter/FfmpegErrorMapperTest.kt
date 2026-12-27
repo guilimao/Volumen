@@ -54,4 +54,34 @@ class FfmpegErrorMapperTest {
         assertEquals(ConversionException.Kind.PROCESS_FAILED, unknown.kind)
         assertTrue(unknown.message.orEmpty().contains("42"))
     }
+
+    @Test
+    fun `maps FFmpeg 8 decoder and filter failures to codec unavailable`() {
+        listOf(
+            "Cannot find a decoder for codec ID 12",
+            "No such decoder",
+            "Decoder (codec foo) not found",
+            "No such filter: 'areverse'",
+        ).forEach { stderr ->
+            assertEquals(
+                stderr,
+                ConversionException.Kind.CODEC_UNAVAILABLE,
+                FfmpegErrorMapper.map(stderr, 1).kind,
+            )
+        }
+    }
+
+    @Test
+    fun `maps output format and muxer initialization failures to invalid output`() {
+        listOf(
+            "Unable to choose an output format for 'out.m4a'",
+            "Error initializing the muxer for out.m4a: Invalid argument",
+        ).forEach { stderr ->
+            assertEquals(
+                stderr,
+                ConversionException.Kind.INVALID_OUTPUT,
+                FfmpegErrorMapper.map(stderr, 1).kind,
+            )
+        }
+    }
 }

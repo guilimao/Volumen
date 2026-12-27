@@ -11,6 +11,7 @@ import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
+import android.provider.OpenableColumns
 import android.provider.MediaStore
 import android.util.Log
 import androidx.media3.common.C
@@ -34,12 +35,16 @@ import dev.volumen.converter.GifOptions
 import dev.volumen.converter.MediaConverter
 import dev.volumen.data.downloads.DownloadRepository
 import dev.volumen.data.downloads.MediaStorePublisher
+import dev.volumen.data.settings.SettingsRepository
 import dev.volumen.model.DownloadOutput
 import dev.volumen.model.DownloadRequest
 import dev.volumen.model.DownloadTask
 import dev.volumen.model.MediaKind
 import java.io.File
+import java.io.IOException
+import java.io.InputStream
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.roundToLong
 import kotlin.math.roundToInt
@@ -57,12 +62,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -117,12 +121,14 @@ class MediaTrimRepository(
     private val converter: MediaConverter,
     private val publisher: MediaStorePublisher,
     private val downloads: DownloadRepository,
+    private val settingsRepository: SettingsRepository,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mutableState = MutableStateFlow(MediaTrimExportState())
     val state = mutableState.asStateFlow()
     private val reservedExportNames = ConcurrentHashMap.newKeySet<String>()
-    private val exportMutex = Mutex()
+    private val exportActive = AtomicBoolean(false)
+    @Volatile
     private var activeTrim: ActiveTrim? = null
 
     suspend fun inspectSource(task: DownloadTask, output: DownloadOutput): MediaTrimSource {
@@ -138,15 +144,41 @@ class MediaTrimRepository(
         val probeDirectory = File(context.cacheDir, "media-trim-probe/${UUID.randomUUID()}")
         val (metadata, frameCount) = withContext(Dispatchers.IO) {
             try {
-                val input = copyInput(inspected.output, probeDirectory, "gif")
+                val input = copyInput(
+                    inspected.output,
+                    probeDirectory,
+                    "gif",
+                    maxBytes = GifFrameExporter.MAX_INPUT_BYTES,
+                )
                 val probe = converter.probeMetadata(input)
                     ?: throw MediaTrimException("无法探测 GIF 元数据，请确认文件有效且 FFmpeg 可用")
-                val gif = GifDrawable(input)
+                validateGifHeader(input)
+                val gif = try {
+                    GifDrawable(input)
+                } catch (error: IOException) {
+                    throw MediaTrimException("无法解码 GIF 动画：${error.message ?: "文件无效"}")
+                } catch (error: IllegalArgumentException) {
+                    throw MediaTrimException("无法解码 GIF 动画：${error.message ?: "文件无效"}")
+                } catch (error: OutOfMemoryError) {
+                    throw MediaTrimException("GIF 过大，内存不足，请先压缩后再试")
+                } catch (error: UnsatisfiedLinkError) {
+                    throw MediaTrimException("当前设备无法加载 GIF 解码器")
+                }
                 try {
                     probe to gif.numberOfFrames
                 } finally {
-                    gif.recycle()
+                    runCatching { gif.recycle() }
                 }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: MediaTrimException) {
+                throw error
+            } catch (error: ConversionException) {
+                throw error
+            } catch (error: OutOfMemoryError) {
+                throw MediaTrimException("GIF 过大，内存不足，请先压缩后再试")
+            } catch (error: Exception) {
+                throw MediaTrimException("无法读取 GIF 元数据：${error.message ?: "文件无效"}")
             } finally {
                 probeDirectory.deleteRecursively()
             }
@@ -246,58 +278,68 @@ class MediaTrimRepository(
     }
 
     fun start(task: DownloadTask, output: DownloadOutput, request: MediaTrimRequest) {
-        if (!mutableState.value.running) {
-            mutableState.value = MediaTrimExportState(
-                phase = MediaTrimPhase.PREPARING,
-                status = "正在准备媒体…",
-            )
-        }
-        scope.launch {
-            exportMutex.withLock {
-                if (activeTrim?.job?.isActive == true) return@withLock
-                val job = scope.launch(start = CoroutineStart.LAZY) {
-                    val active = checkNotNull(activeTrim)
-                    try {
-                        validateTrimRequest(request)
-                        performTrim(active, task, output, request)
-                    } catch (cancelled: CancellationException) {
-                        if (active.cancelledByUser) {
-                            mutableState.value = MediaTrimExportState(
-                                phase = MediaTrimPhase.CANCELLED,
-                                status = "已取消导出",
-                            )
-                        } else {
-                            throw cancelled
-                        }
-                    } catch (error: Exception) {
-                        if (active.cancelledByUser ||
-                            (error is ConversionException && error.kind == ConversionException.Kind.CANCELLED)
-                        ) {
-                            mutableState.value = MediaTrimExportState(
-                                phase = MediaTrimPhase.CANCELLED,
-                                status = "已取消导出",
-                            )
-                        } else {
-                            mutableState.value = MediaTrimExportState(
-                                phase = MediaTrimPhase.ERROR,
-                                error = userMessage(error),
-                            )
-                        }
-                    } finally {
-                        if (activeTrim === active) activeTrim = null
-                    }
+        if (!exportActive.compareAndSet(false, true)) return
+        mutableState.value = MediaTrimExportState(
+            phase = MediaTrimPhase.PREPARING,
+            status = "正在准备媒体…",
+        )
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            val active = requireNotNull(activeTrim)
+            var result: MediaTrimExportState? = null
+            try {
+                validateTrimRequest(request)
+                result = performTrim(active, task, output, request)
+            } catch (cancelled: CancellationException) {
+                result = MediaTrimExportState(
+                    phase = MediaTrimPhase.CANCELLED,
+                    status = "已取消导出",
+                )
+            } catch (error: Throwable) {
+                result = if (active.cancelledByUser ||
+                    (error is ConversionException && error.kind == ConversionException.Kind.CANCELLED)
+                ) {
+                    MediaTrimExportState(
+                        phase = MediaTrimPhase.CANCELLED,
+                        status = "已取消导出",
+                    )
+                } else {
+                    MediaTrimExportState(
+                        phase = MediaTrimPhase.ERROR,
+                        error = userMessage(error),
+                    )
                 }
-                activeTrim = ActiveTrim(job)
-                job.start()
-                job.join()
+            } finally {
+                if (activeTrim === active) activeTrim = null
+                exportActive.set(false)
+                // Safety net: an Error or unexpected exit must never leave the editor stuck in a
+                // running phase with no active job. Publish the terminal state only after the
+                // active flag is released so an immediate follow-up export cannot be dropped.
+                mutableState.value = result ?: if (active.cancelledByUser) {
+                        MediaTrimExportState(phase = MediaTrimPhase.CANCELLED, status = "已取消导出")
+                    } else {
+                        MediaTrimExportState(phase = MediaTrimPhase.ERROR, error = "导出失败，请重试")
+                    }
             }
         }
+        activeTrim = ActiveTrim(job)
+        job.start()
     }
 
     fun cancel() {
         scope.launch {
-            val active = activeTrim ?: return@launch
-            if (mutableState.value.phase == MediaTrimPhase.PUBLISHING) return@launch
+            val active = activeTrim
+            if (active == null) {
+                if (mutableState.value.running) {
+                    mutableState.value = MediaTrimExportState(
+                        phase = MediaTrimPhase.CANCELLED,
+                        status = "已取消导出",
+                    )
+                }
+                exportActive.set(false)
+                return@launch
+            }
+            // Cancellation is best effort during PUBLISHING as well: the job rolls back any
+            // published MediaStore entry and database task if it observes the cancellation.
             active.cancelledByUser = true
             active.conversionCancellation.cancel()
             runCatching { active.transformer?.cancel() }
@@ -317,7 +359,7 @@ class MediaTrimRepository(
         task: DownloadTask,
         output: DownloadOutput,
         request: MediaTrimRequest,
-    ) {
+    ): MediaTrimExportState {
         mutableState.value = MediaTrimExportState(
             phase = MediaTrimPhase.PREPARING,
             status = "正在准备媒体…",
@@ -343,7 +385,7 @@ class MediaTrimRepository(
         val workDirectory = File(context.cacheDir, "media-trim/${UUID.randomUUID()}")
         var publishedUri: Uri? = null
         var createdTaskId: String? = null
-        try {
+        return try {
             val input = if (request.project == null) {
                 withContext(Dispatchers.IO) {
                     copyInput(source, workDirectory, if (kind == MediaKind.GIF) "gif" else null)
@@ -396,12 +438,11 @@ class MediaTrimRepository(
                 progress = 1f,
                 status = "正在保存到下载目录…",
             )
-            val resultUri = publisher.publish(outputFile)
-                ?: throw MediaTrimException("无法保存到系统下载目录")
-            publishedUri = resultUri
+            val saveFolder = settingsRepository.settings.first().saveFolder
+            val published = publisher.publish(outputFile, saveFolder, kind)
+            publishedUri = published.uri
             currentCoroutineContext().ensureActive()
-            val publishedName = withContext(Dispatchers.IO) { publishedDisplayName(resultUri) }
-                ?: outputName
+            val publishedName = published.displayName.ifBlank { outputName }
             reservedExportNames += publishedName
             val created = downloads.enqueue(
                 DownloadRequest(
@@ -419,27 +460,29 @@ class MediaTrimRepository(
                     thumbnail = task.request.thumbnail,
                     engine = if (kind == MediaKind.GIF) "FFmpeg (GIF compatibility)" else "AndroidX Media3 Transformer",
                     mediaKind = kind,
-                    directUrl = resultUri.toString(),
+                    directUrl = published.uri.toString(),
                     directExtension = outputFile.extension,
                 ),
             )
             createdTaskId = created.id
             downloads.complete(
                 created.id,
-                listOf(DownloadOutput(publishedName, resultUri.toString())),
+                listOf(DownloadOutput(publishedName, published.uri.toString())),
             )
             val exportLabel = if (request.exportKind == MediaTrimExportKind.CLIP) "片段" else "剪辑"
-            mutableState.value = MediaTrimExportState(
+            MediaTrimExportState(
                 phase = MediaTrimPhase.COMPLETED,
                 progress = 1f,
                 status = if (kind == MediaKind.GIF) "GIF ${exportLabel}完成" else "视频${exportLabel}完成",
                 completedTaskId = created.id,
-                outputUri = resultUri.toString(),
+                outputUri = published.uri.toString(),
                 outputName = publishedName,
             )
-        } catch (error: Exception) {
-            createdTaskId?.let { runCatching { downloads.delete(it) } }
-            publishedUri?.let { runCatching { context.contentResolver.delete(it, null, null) } }
+        } catch (error: Throwable) {
+            withContext(NonCancellable) {
+                createdTaskId?.let { id -> runCatching { downloads.delete(id) } }
+                publishedUri?.let { uri -> runCatching { context.contentResolver.delete(uri, null, null) } }
+            }
             throw error
         } finally {
             withContext(NonCancellable + Dispatchers.IO) {
@@ -656,7 +699,12 @@ class MediaTrimRepository(
         }
     }
 
-    private suspend fun copyInput(output: DownloadOutput, directory: File, forcedExtension: String?): File {
+    private suspend fun copyInput(
+        output: DownloadOutput,
+        directory: File,
+        forcedExtension: String?,
+        maxBytes: Long = MAX_COPY_BYTES,
+    ): File {
         if (!directory.exists() && !directory.mkdirs()) throw MediaTrimException("无法创建裁剪临时目录")
         val extension = forcedExtension ?: output.name.substringAfterLast('.', "")
             .lowercase()
@@ -669,11 +717,21 @@ class MediaTrimRepository(
                 "file" -> {
                     val source = File(requireNotNull(uri.path))
                     if (!source.isFile) throw MediaTrimException("源文件不存在")
-                    source.inputStream().use { input -> copyCancellable(input, destination) }
+                    val length = source.length()
+                    if (length > maxBytes) throw MediaTrimException("源文件过大，无法裁剪")
+                    ensureCopySpace(directory, length)
+                    source.inputStream().use { input -> copyCancellable(input, destination, maxBytes) }
                 }
-                "content" -> context.contentResolver.openInputStream(uri)?.use { input ->
-                    copyCancellable(input, destination)
-                } ?: throw MediaTrimException("无法读取源文件")
+                "content" -> {
+                    val knownSize = queryContentSize(uri)
+                    if (knownSize != null && knownSize > maxBytes) {
+                        throw MediaTrimException("源文件过大，无法裁剪")
+                    }
+                    ensureCopySpace(directory, knownSize ?: 0L)
+                    context.contentResolver.openInputStream(uri)?.use { input ->
+                        copyCancellable(input, destination, maxBytes)
+                    } ?: throw MediaTrimException("无法读取源文件")
+                }
                 else -> throw MediaTrimException("不支持的源文件地址")
             }
         } catch (error: MediaTrimException) {
@@ -683,19 +741,58 @@ class MediaTrimRepository(
         } catch (error: Exception) {
             throw MediaTrimException("无法读取源文件：${error.message ?: "未知错误"}")
         }
+        if (!destination.isFile || destination.length() <= 0L) {
+            throw MediaTrimException("源文件为空或无法读取")
+        }
         return destination
     }
 
-    private suspend fun copyCancellable(input: java.io.InputStream, destination: File) {
+    private suspend fun copyCancellable(
+        input: InputStream,
+        destination: File,
+        maxBytes: Long = MAX_COPY_BYTES,
+    ) {
+        var totalBytes = 0L
         destination.outputStream().use { output ->
             val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
             while (true) {
                 currentCoroutineContext().ensureActive()
                 val read = input.read(buffer)
                 if (read < 0) break
+                totalBytes += read
+                if (totalBytes > maxBytes) throw MediaTrimException("源文件过大，无法裁剪")
                 output.write(buffer, 0, read)
             }
         }
+    }
+
+    private fun ensureCopySpace(directory: File, requiredBytes: Long) {
+        if (requiredBytes <= 0L) return
+        if (directory.usableSpace < requiredBytes + MIN_FREE_BYTES) {
+            throw MediaTrimException("设备剩余空间不足，无法复制源文件")
+        }
+    }
+
+    private fun queryContentSize(uri: Uri): Long? {
+        val fromColumns = runCatching {
+            context.contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.SIZE),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                if (!cursor.moveToFirst()) return@use null
+                val index = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (index < 0 || cursor.isNull(index)) null else cursor.getLong(index)
+            }
+        }.getOrNull()
+        if (fromColumns != null && fromColumns >= 0L) return fromColumns
+        return runCatching {
+            context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { descriptor ->
+                descriptor.length.takeIf { it >= 0L }
+            }
+        }.getOrNull()
     }
 
     private fun validateTrimRequest(request: MediaTrimRequest, sourceDurationMs: Long? = null) {
@@ -747,23 +844,7 @@ class MediaTrimRepository(
         }.getOrDefault(emptySet())
     }
 
-    private fun publishedDisplayName(uri: Uri): String? = runCatching {
-        context.contentResolver.query(
-            uri,
-            arrayOf(MediaStore.MediaColumns.DISPLAY_NAME),
-            null,
-            null,
-            null,
-        )?.use { cursor ->
-            if (cursor.moveToFirst()) {
-                cursor.getString(cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME))
-            } else {
-                null
-            }
-        }
-    }.getOrNull()
-
-    private fun userMessage(error: Exception): String = when (error) {
+    private fun userMessage(error: Throwable): String = when (error) {
         is MediaTrimException -> error.message ?: "裁剪失败"
         is ConversionException -> {
             error.diagnostics?.let { Log.w("MediaTrim", it) }
@@ -788,6 +869,8 @@ class MediaTrimRepository(
             else -> error.message ?: "Media3 导出失败"
         }
         is SecurityException -> "没有读取或保存媒体的权限"
+        is OutOfMemoryError -> "内存不足，导出失败，请尝试更短的时长或更小的尺寸"
+        is IOException -> error.message ?: "读写文件失败"
         else -> error.message ?: "裁剪失败，请稍后重试"
     }
 
@@ -797,6 +880,11 @@ class MediaTrimRepository(
         var cancelledByUser: Boolean = false,
         val conversionCancellation: ConversionCancellation = ConversionCancellation(),
     )
+
+    private companion object {
+        const val MAX_COPY_BYTES = 2L * 1024 * 1024 * 1024
+        const val MIN_FREE_BYTES = 32L * 1024 * 1024
+    }
 }
 
 internal class MediaTrimException(message: String) : Exception(message)

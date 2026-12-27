@@ -50,6 +50,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -67,6 +68,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
+import dev.volumen.android.SharedUrlRequest
 import dev.volumen.android.ui.common.formatBytes
 import dev.volumen.android.ui.common.formatDate
 import dev.volumen.android.ui.common.formatEta
@@ -82,7 +84,12 @@ import dev.volumen.model.isImage
 import kotlinx.coroutines.launch
 
 @Composable
-fun DownloadScreen(viewModel: DownloadViewModel, onOpenTask: (String) -> Unit) {
+fun DownloadScreen(
+    viewModel: DownloadViewModel,
+    onOpenTask: (String) -> Unit,
+    sharedUrl: SharedUrlRequest? = null,
+    onSharedUrlConsumed: () -> Unit = {},
+) {
     val url by viewModel.url.collectAsStateWithLifecycle()
     val media by viewModel.media.collectAsStateWithLifecycle()
     val formatGroups by viewModel.formatGroups.collectAsStateWithLifecycle()
@@ -94,8 +101,13 @@ fun DownloadScreen(viewModel: DownloadViewModel, onOpenTask: (String) -> Unit) {
     val inspecting by viewModel.inspecting.collectAsStateWithLifecycle()
     val enqueuing by viewModel.enqueuing.collectAsStateWithLifecycle()
     val error by viewModel.error.collectAsStateWithLifecycle()
-    val tasks by viewModel.tasks.collectAsStateWithLifecycle()
     val clipboard = LocalClipboardManager.current
+
+    LaunchedEffect(sharedUrl) {
+        val request = sharedUrl ?: return@LaunchedEffect
+        viewModel.importUrl(request.url)
+        onSharedUrlConsumed()
+    }
 
     LazyColumn(
         contentPadding = PaddingValues(16.dp),
@@ -174,30 +186,43 @@ fun DownloadScreen(viewModel: DownloadViewModel, onOpenTask: (String) -> Unit) {
         }
 
         item {
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text("下载队列", style = MaterialTheme.typography.titleLarge)
-                if (tasks.any { it.status == DownloadStatus.COMPLETED || it.status == DownloadStatus.FAILED || it.status == DownloadStatus.CANCELLED }) {
-                    TextButton(onClick = viewModel::clearFinished) { Text("清理") }
-                }
+            DownloadQueueSection(viewModel = viewModel, onOpenTask = onOpenTask)
+        }
+    }
+}
+
+/**
+ * Collects the task list in its own composable so per-second progress updates only recompose
+ * the queue instead of the URL input and media preview above it.
+ */
+@Composable
+private fun DownloadQueueSection(viewModel: DownloadViewModel, onOpenTask: (String) -> Unit) {
+    val tasks by viewModel.tasks.collectAsStateWithLifecycle()
+    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("下载队列", style = MaterialTheme.typography.titleLarge)
+            if (tasks.any { it.status == DownloadStatus.FAILED || it.status == DownloadStatus.CANCELLED }) {
+                TextButton(onClick = viewModel::clearFinished) { Text("清理失败/取消") }
             }
         }
-
         if (tasks.isEmpty()) {
-            item { EmptyQueue() }
+            EmptyQueue()
         } else {
-            items(tasks, key = { it.id }) { task ->
-                DownloadTaskCard(
-                    task = task,
-                    onPause = viewModel::pause,
-                    onResume = viewModel::resume,
-                    onCancel = viewModel::cancel,
-                    onRetry = viewModel::retry,
-                    onOpenTask = onOpenTask,
-                )
+            tasks.forEach { task ->
+                key(task.id) {
+                    DownloadTaskCard(
+                        task = task,
+                        onPause = viewModel::pause,
+                        onResume = viewModel::resume,
+                        onCancel = viewModel::cancel,
+                        onRetry = viewModel::retry,
+                        onOpenTask = onOpenTask,
+                    )
+                }
             }
         }
     }

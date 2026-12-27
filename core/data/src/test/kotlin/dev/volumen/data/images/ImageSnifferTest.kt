@@ -38,6 +38,7 @@ class ImageSnifferTest {
             0x42,
             0x50,
         ),
+        ImageFormat.BMP to byteArrayOf(0x42, 0x4D),
     )
 
     @Test
@@ -102,6 +103,8 @@ class ImageSnifferTest {
             ".png" to ImageFormat.PNG,
             "apng" to ImageFormat.APNG,
             " WEBP " to ImageFormat.WEBP,
+            "bmp" to ImageFormat.BMP,
+            " .BMP " to ImageFormat.BMP,
         )
 
         aliases.forEach { (extension, format) ->
@@ -117,6 +120,16 @@ class ImageSnifferTest {
         assertEquals("image/png", ImageFormat.APNG.mimeType)
         assertEquals("webp", ImageFormat.WEBP.extension)
         assertEquals("image/webp", ImageFormat.WEBP.mimeType)
+        assertEquals("bmp", ImageFormat.BMP.extension)
+        assertEquals("image/bmp", ImageFormat.BMP.mimeType)
+    }
+
+    @Test
+    fun `detects bmp files by header regardless of extension`() {
+        val source = temporaryFolder.newFile("picture.bin")
+        source.writeBytes(byteArrayOf(0x42, 0x4D) + ByteArray(30) { 0x01 })
+
+        assertEquals(ImageFormat.BMP, ImageSniffer.detect(source))
     }
 
     @Test

@@ -27,30 +27,31 @@ object MediaErrorMapper {
         else -> {
             val text = error.message.orEmpty()
             val code = classify(text)
-            MediaException(code, userMessage(code, text), text.takeIf(String::isNotBlank))
+            val redacted = UrlRedaction.redact(text)
+            MediaException(code, userMessage(code, redacted), redacted.takeIf(String::isNotBlank))
         }
     }
 
     fun classify(text: String): MediaErrorCode {
         val value = text.lowercase()
         return when {
-            "no downloadable media" in value || "no images found" in value ||
-                "no gallery-dl extractor" in value || "no extractor" in value -> MediaErrorCode.NO_MEDIA
-            "unsupported url" in value || "no suitable extractor" in value -> MediaErrorCode.UNSUPPORTED_URL
-            "is live" in value || "live stream" in value || "直播" in value -> MediaErrorCode.LIVE_UNSUPPORTED
-            "drm" in value || "protected content" in value -> MediaErrorCode.DRM_UNSUPPORTED
-            "login required" in value || "sign in" in value || "private video" in value ||
-                "members-only" in value || "需要登录" in value -> MediaErrorCode.LOGIN_REQUIRED
-            "429" in value || "too many requests" in value || "rate limit" in value -> MediaErrorCode.RATE_LIMITED
-            "401" in value || "403" in value || "forbidden" in value || "access denied" in value -> MediaErrorCode.ACCESS_DENIED
-            "404" in value || "not found" in value -> MediaErrorCode.NOT_FOUND
-            "geo" in value || "region" in value || "country" in value || "地区" in value -> MediaErrorCode.GEO_RESTRICTED
-            "timed out" in value || "timeout" in value || "超时" in value -> MediaErrorCode.TIMEOUT
-            "failed to establish" in value || "connection" in value || "network" in value ||
-                "name resolution" in value || "unable to download webpage" in value -> MediaErrorCode.NETWORK
+            NO_MEDIA.containsMatchIn(value) -> MediaErrorCode.NO_MEDIA
+            UNSUPPORTED_URL.containsMatchIn(value) -> MediaErrorCode.UNSUPPORTED_URL
+            LIVE.containsMatchIn(value) -> MediaErrorCode.LIVE_UNSUPPORTED
+            DRM.containsMatchIn(value) -> MediaErrorCode.DRM_UNSUPPORTED
+            LOGIN_REQUIRED.containsMatchIn(value) -> MediaErrorCode.LOGIN_REQUIRED
+            RATE_LIMITED.containsMatchIn(value) -> MediaErrorCode.RATE_LIMITED
+            ACCESS_DENIED.containsMatchIn(value) -> MediaErrorCode.ACCESS_DENIED
+            NOT_FOUND.containsMatchIn(value) -> MediaErrorCode.NOT_FOUND
+            GEO_RESTRICTED.containsMatchIn(value) -> MediaErrorCode.GEO_RESTRICTED
+            TIMEOUT.containsMatchIn(value) -> MediaErrorCode.TIMEOUT
+            NETWORK.containsMatchIn(value) -> MediaErrorCode.NETWORK
             else -> MediaErrorCode.EXTRACTION_FAILED
         }
     }
+
+    /** Redacts URL credentials and token-bearing parts from raw error text. */
+    fun redactSensitive(text: String): String = UrlRedaction.redact(text)
 
     fun userMessage(code: MediaErrorCode, fallback: String = ""): String = when (code) {
         MediaErrorCode.NO_MEDIA -> "链接中没有可下载的视频、音频或图片"
@@ -68,4 +69,20 @@ object MediaErrorMapper {
             ?.take(240)
             ?: "解析失败，请稍后重试或更换链接"
     }
+
+    private val NO_MEDIA = Regex("""no downloadable media|no images found|no gallery-dl extractor|\bno extractors?\b""")
+    private val UNSUPPORTED_URL = Regex("""unsupported url|\bno suitable extractor\b""")
+    private val LIVE = Regex("""\bis live\b|\blive stream\b|直播""")
+    private val DRM = Regex("""\bdrm\b|protected content""")
+    private val LOGIN_REQUIRED = Regex("""login required|\bsign[ -]?in\b|private video|members-only|需要登录""")
+
+    // Status codes only count when they appear as an HTTP/status value or with the
+    // canonical reason phrase; otherwise video ids and byte counts cause false matches.
+    private val STATUS_PREFIX = """\b(?:http(?:[\s_]*error)?|status(?:[\s_]*code)?|error|code)\s*[:=]?\s*"""
+    private val RATE_LIMITED = Regex("$STATUS_PREFIX" + """429\b|\b429\s+too many requests\b|too many requests|rate[ -]?limit""")
+    private val ACCESS_DENIED = Regex("$STATUS_PREFIX" + """(?:401|403)\b|\b(?:401|403)\s+(?:unauthorized|forbidden)\b|\bunauthorized\b|\bforbidden\b|access denied""")
+    private val NOT_FOUND = Regex("$STATUS_PREFIX" + """404\b|\b404\s+not found\b|not found""")
+    private val GEO_RESTRICTED = Regex("""\bgeo(?:[ -]?(?:blocked|restricted|locked))?\b|\bregion(?:al)?(?:[ -]?(?:blocked|restricted|locked|unavailable))?\b|\bcountr(?:y|ies)(?:[ -]?(?:blocked|restricted))?\b|地区""")
+    private val TIMEOUT = Regex("""timed out|\btimeouts?\b|超时""")
+    private val NETWORK = Regex("""failed to establish|\bconnections?\b|\bnetwork\b|name resolution|unable to download webpage""")
 }

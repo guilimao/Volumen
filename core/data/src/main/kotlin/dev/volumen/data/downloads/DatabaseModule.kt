@@ -18,7 +18,8 @@ object DatabaseModule {
         Room.databaseBuilder(context, DownloadDatabase::class.java, "volumen.db")
             .addMigrations(DownloadDatabase.MIGRATION_1_2)
             .addMigrations(DownloadDatabase.MIGRATION_2_3)
-            .fallbackToDestructiveMigration()
+            .addMigrations(DownloadDatabase.MIGRATION_3_4)
+            .enableMultiInstanceInvalidation()
             .build()
 
     @Provides

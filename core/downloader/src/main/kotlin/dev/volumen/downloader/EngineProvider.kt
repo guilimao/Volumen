@@ -10,6 +10,7 @@ import dagger.hilt.InstallIn
 import dagger.hilt.android.EntryPointAccessors
 import dagger.hilt.components.SingletonComponent
 import dev.volumen.data.downloads.DownloadRepository
+import dev.volumen.model.GalleryDlVersion
 import dev.volumen.model.RuntimeVersion
 import dev.volumen.model.MediaErrorMapper
 import dev.volumen.model.MediaException
@@ -58,6 +59,17 @@ class EngineProvider : ContentProvider() {
                     putString(KEY_GALLERY_DL_VERSION, result.galleryDlVersion)
                 }
             }
+            METHOD_PROBE_GALLERY_DL -> {
+                val directory = extras?.getString(KEY_GALLERY_DL_PATH)
+                    ?: throw IllegalArgumentException("Missing gallery-dl runtime directory")
+                val version = GalleryDlVersion(extras.getString(KEY_VERSION)
+                    ?: throw IllegalArgumentException("Missing gallery-dl runtime version"))
+                val result = runBlocking { engine.probeGalleryDl(File(directory), version) }
+                Bundle().apply {
+                    putString(KEY_VERSION, result.version.raw)
+                    putString(KEY_MODULE_PATH, result.modulePath)
+                }
+            }
             else -> throw IllegalArgumentException("Unknown engine method")
         }
     } catch (error: Exception) {
@@ -78,6 +90,7 @@ class EngineProvider : ContentProvider() {
     companion object {
         const val METHOD_INSPECT = "inspect"
         const val METHOD_PROBE = "probe"
+        const val METHOD_PROBE_GALLERY_DL = "probe_gallery_dl"
         const val KEY_RESULT = "result"
         const val KEY_ERROR = "error"
         const val KEY_ERROR_CODE = "error_code"
@@ -89,6 +102,8 @@ class EngineProvider : ContentProvider() {
         const val KEY_FFMPEG = "ffmpeg"
         const val KEY_GALLERY_DL = "gallery_dl"
         const val KEY_GALLERY_DL_VERSION = "gallery_dl_version"
+        const val KEY_GALLERY_DL_PATH = "gallery_dl_path"
+        const val KEY_MODULE_PATH = "module_path"
         const val AUTHORITY_SUFFIX = ".engine"
     }
 }

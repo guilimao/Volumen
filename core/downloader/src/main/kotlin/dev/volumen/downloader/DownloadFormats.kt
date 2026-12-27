@@ -6,20 +6,21 @@ import dev.volumen.model.QualityMode
 object DownloadFormats {
     fun forMode(mode: QualityMode, ffmpegAvailable: Boolean): Pair<String, String> = when (mode) {
         QualityMode.COMPATIBLE -> if (ffmpegAvailable) {
-            "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b" to "兼容 MP4"
+            "bv*[ext=mp4][vcodec^=avc1]+ba[ext=m4a][acodec^=mp4a]/bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4][vcodec^=avc1][acodec^=mp4a]/b[ext=mp4]/bv*[vcodec^=avc1]+ba[acodec^=mp4a]/b[vcodec^=avc1][acodec^=mp4a]" to "兼容 MP4"
         } else {
-            "b[ext=mp4][acodec!=none][vcodec!=none]/b[acodec!=none][vcodec!=none]" to "兼容格式（无 FFmpeg）"
+            "b[ext=mp4][vcodec^=avc1][acodec^=mp4a]/b[ext=mp4][acodec!=none][vcodec!=none]/b[vcodec^=avc1][acodec^=mp4a]" to "兼容格式（无 FFmpeg）"
         }
         QualityMode.BEST -> if (ffmpegAvailable) {
             "bv*+ba/b" to "最佳画质（MKV）"
         } else {
             "b[acodec!=none][vcodec!=none]" to "最佳兼容格式（无 FFmpeg）"
         }
-        QualityMode.AUDIO_ORIGINAL -> "ba/b" to "仅音频（原始格式）"
+        // Never fall back to a muxed video format in an audio-only mode.
+        QualityMode.AUDIO_ORIGINAL -> "ba" to "仅音频（原始格式）"
         QualityMode.AUDIO_M4A -> if (ffmpegAvailable) {
-            "ba/b" to "仅音频（M4A）"
+            "ba" to "仅音频（M4A）"
         } else {
-            "ba/b" to "仅音频（需要 FFmpeg 转码）"
+            "ba" to "仅音频（需要 FFmpeg 转码）"
         }
     }
 

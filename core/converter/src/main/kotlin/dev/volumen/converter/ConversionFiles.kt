@@ -15,15 +15,19 @@ internal object ConversionFiles {
 
     fun isAnimatedPng(file: File): Boolean = runCatching {
         DataInputStream(file.inputStream()).use { input ->
-            input.skipBytes(8)
-            repeat(32) {
+            val signature = ByteArray(PNG_SIGNATURE.size)
+            input.readFully(signature)
+            if (!signature.contentEquals(PNG_SIGNATURE)) return@use false
+            repeat(MAX_PNG_HEADER_CHUNKS) {
                 val length = input.readInt()
                 if (length < 0) return@use false
                 val type = ByteArray(4)
                 input.readFully(type)
                 if (type.asciiEquals("acTL")) return@use true
                 if (type.asciiEquals("IDAT")) return@use false
-                var remaining = length.toLong() + 4
+                if (type.asciiEquals("IEND")) return@use false
+                // Skip the chunk payload and CRC without allocating it.
+                var remaining = length.toLong() + 4L
                 while (remaining > 0) {
                     val skipped = input.skip(remaining)
                     if (skipped <= 0) return@use false
@@ -38,6 +42,35 @@ internal object ConversionFiles {
         size == value.length && value.indices.all { this[it].toInt() and 0xFF == value[it].code }
 
     fun validateInput(file: File, vararg allowedKinds: MediaKind): MediaKind {
+        requireReadableFile(file)
+        val kind = kindOf(file)
+        if (kind == null || kind !in allowedKinds) {
+            val expected = allowedKinds.joinToString("/") { it.name.lowercase(Locale.ROOT) }
+            throw ConversionException(
+                ConversionException.Kind.UNSUPPORTED_MEDIA,
+                "Expected $expected input, but got ${file.extension.ifBlank { "an unknown extension" }}",
+            )
+        }
+        return kind
+    }
+
+    /**
+     * Image compress/transcode accepts still images and animated image containers (GIF/APNG),
+     * for which FFmpeg processes only the first frame.
+     */
+    fun validateImageCapableInput(file: File): MediaKind {
+        requireReadableFile(file)
+        val extension = file.extension.lowercase(Locale.ROOT)
+        if (kindOf(file) != MediaKind.IMAGE && extension !in IMAGE_CAPABLE_ANIMATION_EXTENSIONS) {
+            throw ConversionException(
+                ConversionException.Kind.UNSUPPORTED_MEDIA,
+                "Expected image input, but got ${file.extension.ifBlank { "an unknown extension" }}",
+            )
+        }
+        return MediaKind.IMAGE
+    }
+
+    private fun requireReadableFile(file: File) {
         if (!file.isFile) {
             throw ConversionException(
                 ConversionException.Kind.INVALID_INPUT,
@@ -50,15 +83,6 @@ internal object ConversionFiles {
                 "Input file is not readable: ${file.absolutePath}",
             )
         }
-        val kind = kindOf(file)
-        if (kind == null || kind !in allowedKinds) {
-            val expected = allowedKinds.joinToString("/") { it.name.lowercase(Locale.ROOT) }
-            throw ConversionException(
-                ConversionException.Kind.UNSUPPORTED_MEDIA,
-                "Expected $expected input, but got ${file.extension.ifBlank { "an unknown extension" }}",
-            )
-        }
-        return kind
     }
 
     fun resolveOutput(
@@ -121,4 +145,10 @@ internal object ConversionFiles {
         "m4a", "mp3", "aac", "wav", "ogg", "flac", "opus" -> MediaKind.AUDIO
         else -> null
     }
+
+    private val PNG_SIGNATURE = byteArrayOf(
+        0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+    )
+    private const val MAX_PNG_HEADER_CHUNKS = 4_096
+    private val IMAGE_CAPABLE_ANIMATION_EXTENSIONS = setOf("gif", "apng")
 }

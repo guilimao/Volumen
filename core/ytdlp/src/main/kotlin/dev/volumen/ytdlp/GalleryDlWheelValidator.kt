@@ -27,6 +27,7 @@ class GalleryDlWheelValidator {
                 val names = mutableSetOf<String>()
                 var version: GalleryDlVersion? = null
                 val metadataByName = mutableMapOf<String, String>()
+                val licenseByName = mutableMapOf<String, String>()
                 var uncompressed = 0L
                 var entryCount = 0
                 while (true) {
@@ -53,6 +54,8 @@ class GalleryDlWheelValidator {
                         }
                         name.endsWith(".dist-info/METADATA") -> metadataByName["METADATA"] = bytes.toString(Charsets.UTF_8)
                         name.endsWith(".dist-info/WHEEL") -> metadataByName["WHEEL"] = bytes.toString(Charsets.UTF_8)
+                        name.endsWith(".dist-info/licenses/LICENSE") || name.endsWith(".dist-info/LICENSE") ->
+                            licenseByName[name] = bytes.toString(Charsets.UTF_8)
                     }
                     zip.closeEntry()
                 }
@@ -72,10 +75,14 @@ class GalleryDlWheelValidator {
                 require(names.containsAll(REQUIRED_FILES.map { it.replace("DIST_INFO", resolvedDistInfo) })) {
                     "gallery-dl wheel is incomplete"
                 }
-                require(
-                    "$resolvedDistInfo/licenses/LICENSE" in names ||
-                        "$resolvedDistInfo/LICENSE" in names,
-                ) { "gallery-dl wheel must include its GPL-2.0 license" }
+                val licenseName = sequenceOf(
+                    "$resolvedDistInfo/licenses/LICENSE",
+                    "$resolvedDistInfo/LICENSE",
+                ).firstOrNull { it in names }
+                    ?: throw IllegalArgumentException("gallery-dl wheel must include its GPL-2.0 license")
+                require(isGpl2License(licenseByName[licenseName].orEmpty())) {
+                    "gallery-dl wheel license is not GPL-2.0"
+                }
                 val resolvedMetadata = metadataByName["METADATA"]
                     ?: throw IllegalArgumentException("gallery-dl wheel metadata is missing")
                 require(metadataValue(resolvedMetadata, "Name").replace('_', '-').equals("gallery-dl", true)) {
@@ -132,13 +139,24 @@ class GalleryDlWheelValidator {
                 }
             }
         }
+        require(sha256(file).equals(validated.sha256, ignoreCase = true)) {
+            "gallery-dl wheel changed during extraction"
+        }
         val distInfo = "gallery_dl-${validated.version.raw}.dist-info"
         val license = sequenceOf(
             File(destination, "$distInfo/licenses/LICENSE"),
             File(destination, "$distInfo/LICENSE"),
         ).firstOrNull(File::isFile)
-        return license ?: throw IllegalArgumentException("gallery-dl license is missing after extraction")
+            ?: throw IllegalArgumentException("gallery-dl license is missing after extraction")
+        require(isGpl2License(license.readText())) {
+            "gallery-dl license is not GPL-2.0 after extraction"
+        }
+        return license
     }
+
+    private fun isGpl2License(text: String): Boolean =
+        text.contains("GNU GENERAL PUBLIC LICENSE", ignoreCase = true) &&
+            Regex("""Version\s+2\b""", RegexOption.IGNORE_CASE).containsMatchIn(text)
 
     private fun validateEntryName(name: String) {
         require(name.isNotEmpty() && !name.startsWith("/") && '\\' !in name && '\u0000' !in name) {

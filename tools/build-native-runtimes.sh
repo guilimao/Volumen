@@ -111,13 +111,13 @@ build_abi() {
             --disable-version3 --disable-everything --enable-small \
             --disable-x86asm \
             --enable-protocol=file,pipe \
-            --enable-demuxer=mov,matroska,webm,flac,mp3,ogg,wav,aac,hls,image2,image2pipe,gif,apng,image_webp_pipe \
-            --enable-decoder=aac,ac3,eac3,mp3,flac,vorbis,opus,h264,hevc,vp8,vp9,av1,pcm_s16le,pcm_s24le,mjpeg,png,gif,apng,webp \
+            --enable-demuxer=mov,matroska,webm,flac,mp3,ogg,wav,aac,hls,image2,image2pipe,gif,apng,image_webp_pipe,avi \
+            --enable-decoder=aac,ac3,eac3,mp3,flac,vorbis,opus,h264,hevc,vp8,vp9,av1,mpeg4,pcm_s16le,pcm_s24le,mjpeg,png,gif,apng,webp \
             --enable-encoder=aac,flac,pcm_s16le,pcm_s24le,mjpeg,png,mpeg4,gif,apng,libwebp \
-            --enable-muxer=mp4,webm,matroska,mpegts,adts,ogg,flac,wav,mp3,gif,image2,image2pipe,apng,webp \
+            --enable-muxer=mp4,ipod,webm,matroska,mpegts,adts,ogg,flac,wav,mp3,gif,image2,image2pipe,apng,webp \
             --enable-parser=aac,ac3,mpegaudio,mpegvideo,h264,hevc,vp8,vp9,av1,flac,opus,vorbis,png,mjpeg \
             --enable-bsf=aac_adtstoasc,h264_mp4toannexb,hevc_mp4toannexb,extract_extradata,vp9_superframe,setts \
-            --enable-filter=aresample,anull,null,scale,pad,setsar,format,fps,split,palettegen,paletteuse,concat,crop,setpts,trim \
+            --enable-filter=aresample,anull,null,volume,afade,scale,pad,setsar,format,fps,split,palettegen,paletteuse,concat,crop,setpts,trim \
             --enable-swscale \
             --enable-zlib \
             --enable-libwebp --pkg-config-flags=--static \

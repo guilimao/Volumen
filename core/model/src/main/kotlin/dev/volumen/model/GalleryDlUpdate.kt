@@ -11,12 +11,14 @@ value class GalleryDlVersion(val raw: String) : Comparable<GalleryDlVersion> {
         require(STABLE_VERSION.matches(raw)) { "Not a stable gallery-dl version: $raw" }
     }
 
-    private val parts: List<Int> get() = raw.split('.').map(String::toInt)
+    private val parts: List<Int> get() = raw.split('.').map { it.toIntOrNull() ?: 0 }
 
     override fun compareTo(other: GalleryDlVersion): Int {
-        for (index in 0 until maxOf(parts.size, other.parts.size)) {
-            val left = parts.getOrElse(index) { 0 }
-            val right = other.parts.getOrElse(index) { 0 }
+        val leftParts = parts
+        val rightParts = other.parts
+        for (index in 0 until maxOf(leftParts.size, rightParts.size)) {
+            val left = leftParts.getOrElse(index) { 0 }
+            val right = rightParts.getOrElse(index) { 0 }
             if (left != right) return left.compareTo(right)
         }
         return 0
@@ -25,7 +27,8 @@ value class GalleryDlVersion(val raw: String) : Comparable<GalleryDlVersion> {
     override fun toString(): String = raw
 
     companion object {
-        private val STABLE_VERSION = Regex("""\d+\.\d+\.\d+""")
+        // Each component is bounded so conversion to Int can never overflow.
+        private val STABLE_VERSION = Regex("""\d{1,9}\.\d{1,9}\.\d{1,9}""")
 
         fun parseOrNull(value: String): GalleryDlVersion? =
             if (STABLE_VERSION.matches(value)) GalleryDlVersion(value) else null
@@ -63,6 +66,7 @@ data class GalleryDlRelease(
         require(
             uri.scheme == "https" &&
                 uri.host.equals("files.pythonhosted.org", ignoreCase = true) &&
+                uri.rawUserInfo == null &&
                 uri.path.endsWith("/$fileName") &&
                 uri.query == null &&
                 uri.fragment == null,

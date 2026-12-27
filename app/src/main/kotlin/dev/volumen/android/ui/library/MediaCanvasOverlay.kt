@@ -15,11 +15,12 @@ internal class MediaCanvasOverlay(
         // CanvasOverlay reuses its backing bitmap between frames and does not clear it for us.
         canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
         val positionMs = presentationTimeUs / 1_000L
-        MediaCanvasRenderer.draw(
+        MediaCanvasRenderer.drawActive(
             canvas = canvas,
-            items = items.filter { it.isActiveAt(positionMs) },
+            items = items,
             width = canvas.width,
             height = canvas.height,
+            timelinePositionMs = positionMs,
         )
     }
 }

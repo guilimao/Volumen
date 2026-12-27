@@ -8,7 +8,12 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
 object GalleryDlTestFixtures {
-    fun wheel(parent: File, version: String = "1.32.23", extra: List<Pair<String, String>> = emptyList()): File {
+    fun wheel(
+        parent: File,
+        version: String = "1.32.23",
+        extra: List<Pair<String, String>> = emptyList(),
+        licenseText: String = "GNU GENERAL PUBLIC LICENSE Version 2\n",
+    ): File {
         val file = File.createTempFile("gallery-dl-test-", ".whl", parent)
         val distInfo = "gallery_dl-$version.dist-info"
         val entries = listOf(
@@ -31,7 +36,7 @@ object GalleryDlTestFixtures {
                 Tag: py3-none-any
 
             """.trimIndent(),
-            "$distInfo/licenses/LICENSE" to "GNU GENERAL PUBLIC LICENSE Version 2\n",
+            "$distInfo/licenses/LICENSE" to licenseText,
         ) + extra
         file.outputStream().use { raw ->
             ZipOutputStream(raw).use { zip ->

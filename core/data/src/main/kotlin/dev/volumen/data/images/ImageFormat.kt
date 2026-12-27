@@ -9,6 +9,7 @@ enum class ImageFormat(
     PNG("png", "image/png"),
     APNG("apng", "image/png"),
     WEBP("webp", "image/webp"),
+    BMP("bmp", "image/bmp"),
     ;
 
     companion object {
@@ -19,6 +20,7 @@ enum class ImageFormat(
                 "png" -> PNG
                 "apng" -> APNG
                 "webp" -> WEBP
+                "bmp" -> BMP
                 else -> null
             }
     }

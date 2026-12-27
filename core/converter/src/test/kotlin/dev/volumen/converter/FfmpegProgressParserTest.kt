@@ -59,4 +59,37 @@ class FfmpegProgressParserTest {
         assertNull(parser.parse("progress=continue"))
         assertTrue(parser.parse("out_time_ms=-10")!!.mediaTimeMillis == 0L)
     }
+
+    @Test
+    fun `clamps negative out_time timestamps`() {
+        val parser = FfmpegProgressParser(2_000)
+
+        val negative = parser.parse("out_time=-00:00:00.033333")!!
+
+        assertEquals(0L, negative.mediaTimeMillis)
+        assertEquals(0f, negative.fraction!!, 0f)
+    }
+
+    @Test
+    fun `duration regex only matches anchored banner lines and rejects overflow`() {
+        val parser = FfmpegProgressParser()
+
+        parser.updateTotalDurationFromStderr("    comment         : Duration: 00:00:09.00, bitrate: 1 kb/s")
+        assertNull(parser.totalDurationMillis)
+        parser.updateTotalDurationFromStderr("Duration: 999999999999999999999:00:00.00, bitrate: 1 kb/s")
+        assertNull(parser.totalDurationMillis)
+        parser.updateTotalDurationFromStderr("  Duration: 00:99:00.00, start: 0.000000, bitrate: 1 kb/s")
+        assertNull(parser.totalDurationMillis)
+        parser.updateTotalDurationFromStderr("  Duration: 00:00:02.50, start: 0.000000, bitrate: 1 kb/s")
+        assertEquals(2_500L, parser.totalDurationMillis)
+    }
+
+    @Test
+    fun `rejects malformed timestamp components`() {
+        val parser = FfmpegProgressParser()
+
+        assertNull(parser.parse("out_time=00:99:00.000000"))
+        assertNull(parser.parse("out_time=00:00:60.000000"))
+        assertNull(parser.parse("out_time=999999999999999999999:00:00.000000"))
+    }
 }

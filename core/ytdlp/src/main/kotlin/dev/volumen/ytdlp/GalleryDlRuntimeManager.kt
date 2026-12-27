@@ -2,6 +2,8 @@ package dev.volumen.ytdlp
 
 import android.content.Context
 import dagger.hilt.android.qualifiers.ApplicationContext
+import dev.volumen.data.downloads.DownloadRepository
+import dev.volumen.model.DownloadStatus
 import dev.volumen.model.GalleryDlRelease
 import dev.volumen.model.GalleryDlUpdateState
 import dev.volumen.model.GalleryDlVersion
@@ -15,11 +17,16 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -27,6 +34,8 @@ import kotlinx.coroutines.withContext
 /**
  * Independent gallery-dl updater. With no active pointer the APK's Chaquopy
  * installation remains in use; installed wheels take precedence in the bridge.
+ * The injected probe goes through the downloader process, so the main process
+ * never starts Python.
  */
 @Singleton
 class GalleryDlRuntimeManager internal constructor(
@@ -37,13 +46,15 @@ class GalleryDlRuntimeManager internal constructor(
     private val workRoot: File,
     private val bundledVersion: GalleryDlVersion,
     private val dispatcher: CoroutineDispatcher,
+    private val activeDownloads: suspend () -> Boolean = { false },
 ) {
     @Inject
     constructor(
         @ApplicationContext context: Context,
         releaseSource: PypiGalleryDlReleaseSource,
         downloader: GalleryDlAssetDownloader,
-        probe: YtDlpGalleryDlRuntimeProbe,
+        probe: GalleryDlRuntimeProbe,
+        downloads: DownloadRepository,
     ) : this(
         store = GalleryDlInstaller(context),
         releaseSource = releaseSource,
@@ -52,8 +63,14 @@ class GalleryDlRuntimeManager internal constructor(
         workRoot = File(context.cacheDir, "gallery-dl-updates").apply { mkdirs() },
         bundledVersion = GalleryDlVersion(BUNDLED_VERSION),
         dispatcher = Dispatchers.IO,
+        activeDownloads = {
+            downloads.observeTasks().first().any {
+                it.status == DownloadStatus.QUEUED || it.status == DownloadStatus.RUNNING
+            }
+        },
     )
 
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mutex = Mutex()
     private val mutableState = MutableStateFlow<GalleryDlUpdateState>(GalleryDlUpdateState.Idle)
     val state: StateFlow<GalleryDlUpdateState> = mutableState.asStateFlow()
@@ -65,16 +82,33 @@ class GalleryDlRuntimeManager internal constructor(
     /** Null means the bridge should use the GPL-2.0 gallery-dl bundled in the APK. */
     fun activeInstallation(): GalleryDlInstallation? = store.active()
 
+    /** Runs in the manager-owned scope so leaving Settings cannot cancel a check. */
+    fun requestCheck() {
+        scope.launch { checkForUpdate() }
+    }
+
+    /** Runs in the manager-owned scope so leaving Settings cannot cancel an update. */
+    fun requestUpdate(release: GalleryDlRelease) {
+        scope.launch { update(release) }
+    }
+
+    /** Runs in the manager-owned scope so leaving Settings cannot cancel a switch. */
+    fun requestSwitch(version: GalleryDlVersion) {
+        scope.launch { switchTo(version) }
+    }
+
     suspend fun checkForUpdate(): GalleryDlUpdateState = mutex.withLock {
         mutableState.value = GalleryDlUpdateState.Checking
         try {
-            val installed = store.active()?.version ?: bundledVersion
+            val installed = withContext(dispatcher) { store.active()?.version ?: bundledVersion }
             val release = withContext(dispatcher) { releaseSource.fetchLatest() }
-            if (release.version > installed) {
+            val next = if (release.version > installed) {
                 GalleryDlUpdateState.Available(release, installed)
             } else {
                 GalleryDlUpdateState.UpToDate(installed)
-            }.also { mutableState.value = it }
+            }
+            mutableState.value = next
+            next
         } catch (cancelled: CancellationException) {
             mutableState.value = GalleryDlUpdateState.Failed("检查已取消")
             throw cancelled
@@ -84,40 +118,57 @@ class GalleryDlRuntimeManager internal constructor(
     }
 
     suspend fun update(release: GalleryDlRelease): GalleryDlUpdateState = mutex.withLock {
-        val installedVersion = store.active()?.version ?: bundledVersion
+        val installedVersion = withContext(dispatcher) { store.active()?.version ?: bundledVersion }
         if (release.version <= installedVersion) {
             return@withLock GalleryDlUpdateState.UpToDate(installedVersion)
                 .also { mutableState.value = it }
         }
-        val existed = store.installedVersions().any { it.version == release.version }
+        if (activeDownloads()) {
+            return@withLock GalleryDlUpdateState.Failed(ACTIVE_DOWNLOADS_MESSAGE)
+                .also { mutableState.value = it }
+        }
+        val existed = withContext(dispatcher) {
+            store.installedVersions().any { it.version == release.version }
+        }
         val work = File(workRoot, "update-${UUID.randomUUID()}")
         var staged: GalleryDlInstallation? = null
         try {
-            check(work.mkdirs()) { "Could not create a gallery-dl update directory" }
+            check(withContext(dispatcher) { work.mkdirs() }) { "Could not create a gallery-dl update directory" }
             mutableState.value = GalleryDlUpdateState.Downloading(0, release.sizeBytes)
             val wheel = File(work, release.fileName)
+            val throttle = ProgressThrottle(release.sizeBytes)
             withContext(dispatcher) {
                 downloader.download(release, wheel).collect { downloaded ->
-                    mutableState.value = GalleryDlUpdateState.Downloading(downloaded, release.sizeBytes)
+                    if (throttle.shouldReport(downloaded)) {
+                        mutableState.value = GalleryDlUpdateState.Downloading(downloaded, release.sizeBytes)
+                        throttle.mark(downloaded)
+                    }
                 }
             }
             mutableState.value = GalleryDlUpdateState.Installing
             val installed = withContext(dispatcher) { store.install(wheel, release) }
             staged = installed
             withContext(dispatcher) { probe.probe(installed.directory, installed.version) }
+            check(!activeDownloads()) { ACTIVE_DOWNLOADS_MESSAGE }
             activateTransactionally(installed)
             GalleryDlUpdateState.Updated(installed.version).also { mutableState.value = it }
         } catch (cancelled: CancellationException) {
-            removeFailedStage(staged, release.version, existed, cancelled)
-            refreshInstallationState()
+            val failed = staged
+            withContext(NonCancellable + dispatcher) {
+                removeFailedStage(failed, release.version, existed, cancelled)
+                refreshInstallationState()
+            }
             mutableState.value = GalleryDlUpdateState.Failed("更新已取消")
             throw cancelled
         } catch (error: Exception) {
-            removeFailedStage(staged, release.version, existed, error)
-            refreshInstallationState()
+            val failed = staged
+            withContext(NonCancellable + dispatcher) {
+                removeFailedStage(failed, release.version, existed, error)
+                refreshInstallationState()
+            }
             GalleryDlUpdateState.Failed(error.userMessage()).also { mutableState.value = it }
         } finally {
-            work.deleteRecursively()
+            withContext(NonCancellable + dispatcher) { runCatching { work.deleteRecursively() } }
         }
     }
 
@@ -138,13 +189,19 @@ class GalleryDlRuntimeManager internal constructor(
 
     /** Switches to an already installed version; the previous pointer is restored on failure. */
     suspend fun switchTo(version: GalleryDlVersion): GalleryDlUpdateState = mutex.withLock {
-        val target = store.installedVersions().firstOrNull { it.version == version }
+        val target = withContext(dispatcher) {
+            store.installedVersions().firstOrNull { it.version == version }
+        }
         if (target == null) {
             return@withLock GalleryDlUpdateState.Failed("gallery-dl ${version.raw} 尚未安装")
                 .also { mutableState.value = it }
         }
-        if (store.active()?.version == version) {
+        if (withContext(dispatcher) { store.active()?.version } == version) {
             return@withLock GalleryDlUpdateState.UpToDate(version)
+                .also { mutableState.value = it }
+        }
+        if (activeDownloads()) {
+            return@withLock GalleryDlUpdateState.Failed(ACTIVE_DOWNLOADS_MESSAGE)
                 .also { mutableState.value = it }
         }
         try {
@@ -153,32 +210,35 @@ class GalleryDlRuntimeManager internal constructor(
             activateTransactionally(target)
             GalleryDlUpdateState.Updated(version).also { mutableState.value = it }
         } catch (cancelled: CancellationException) {
+            withContext(NonCancellable + dispatcher) { refreshInstallationState() }
             mutableState.value = GalleryDlUpdateState.Failed("切换已取消")
             throw cancelled
         } catch (error: Exception) {
-            refreshInstallationState()
+            withContext(NonCancellable + dispatcher) { refreshInstallationState() }
             GalleryDlUpdateState.Failed(error.userMessage()).also { mutableState.value = it }
         }
     }
 
-    private fun activateTransactionally(target: GalleryDlInstallation) {
-        val previous = store.active()
-        try {
-            store.activate(target)
-            val active = store.active()
-            check(active?.version == target.version && active.sha256.equals(target.sha256, true)) {
-                "gallery-dl activation could not be verified"
-            }
-        } catch (error: Exception) {
+    private suspend fun activateTransactionally(target: GalleryDlInstallation) {
+        withContext(dispatcher) {
+            val previous = store.active()
             try {
-                if (previous != null) store.activate(previous) else store.clearActive()
-            } catch (rollbackError: Exception) {
-                error.addSuppressed(rollbackError)
-                throw IllegalStateException("gallery-dl rollback failed: ${rollbackError.message}", error)
+                store.activate(target)
+                val active = store.active()
+                check(active?.version == target.version && active.sha256.equals(target.sha256, true)) {
+                    "gallery-dl activation could not be verified"
+                }
+            } catch (error: Exception) {
+                try {
+                    if (previous != null) store.activate(previous) else store.clearActive()
+                } catch (rollbackError: Exception) {
+                    error.addSuppressed(rollbackError)
+                    throw IllegalStateException("gallery-dl rollback failed: ${rollbackError.message}", error)
+                }
+                throw error
             }
-            throw error
+            refreshInstallationState()
         }
-        refreshInstallationState()
     }
 
     private fun refreshInstallationState() {
@@ -192,5 +252,6 @@ class GalleryDlRuntimeManager internal constructor(
     companion object {
         /** Keep in sync with the gallery-dl pip version in core/ytdlp/build.gradle.kts. */
         const val BUNDLED_VERSION = "1.32.22"
+        private const val ACTIVE_DOWNLOADS_MESSAGE = "请先暂停或等待当前下载完成，再更新 gallery-dl"
     }
 }

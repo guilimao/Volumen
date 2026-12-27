@@ -225,13 +225,28 @@ object FormatCatalog {
 
     fun defaultChoice(info: MediaInfo, groups: List<FormatGroup>, preferredQuality: QualityMode): FormatChoice? {
         val videoGroup = groups.firstOrNull { it.category == FormatCategory.VIDEO }
-        if (info.isImage && videoGroup == null) {
+        val audioGroup = groups.firstOrNull { it.category == FormatCategory.AUDIO }
+        val imageGroup = groups.firstOrNull { it.category == FormatCategory.IMAGE }
+        if (info.isImage && videoGroup == null && imageGroup != null) {
             groups.firstOrNull { it.category == FormatCategory.IMAGE }?.choices?.firstOrNull()?.let { return it }
         }
-        if (info.kind == MediaKind.AUDIO) return groups.firstOrNull { it.category == FormatCategory.AUDIO }?.choices?.firstOrNull()
+        val audioPreferred = when (preferredQuality) {
+            QualityMode.AUDIO_M4A -> audioGroup?.choices?.firstOrNull { it.id == "managed:audio-m4a" }
+                ?: audioGroup?.choices?.firstOrNull()
+            QualityMode.AUDIO_ORIGINAL -> audioGroup?.choices?.firstOrNull { it.id == "managed:audio-original" }
+                ?: audioGroup?.choices?.firstOrNull()
+            else -> null
+        }
+        if (info.kind == MediaKind.AUDIO) {
+            return audioPreferred ?: audioGroup?.choices?.firstOrNull() ?: audioGroup?.customChoices?.firstOrNull()
+        }
+        if (audioPreferred != null) return audioPreferred
         val video = videoGroup?.choices.orEmpty()
         val preferred = if (preferredQuality == QualityMode.BEST) "managed:best" else "managed:compatible"
-        return video.firstOrNull { it.id == preferred } ?: video.firstOrNull() ?: videoGroup?.customChoices?.firstOrNull()
+        return video.firstOrNull { it.id == preferred } ?: video.firstOrNull()
+            ?: videoGroup?.customChoices?.firstOrNull()
+            ?: imageGroup?.choices?.firstOrNull()
+            ?: audioGroup?.choices?.firstOrNull()
     }
 
     fun choicesForDownload(

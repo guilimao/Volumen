@@ -25,6 +25,22 @@ internal data class GifTrimFrames(
     val averageFps: Int,
 )
 
+/** Logical screen dimensions read from the GIF header before any decoder allocates pixels. */
+internal data class GifHeader(
+    val width: Int,
+    val height: Int,
+) {
+    val pixelCount: Long
+        get() = width.toLong() * height.toLong()
+}
+
+/** A decodable GIF summary used by the animated-GIF conversion path. */
+internal data class GifSourceInfo(
+    val header: GifHeader,
+    val frameCount: Int,
+    val durationMs: Long,
+)
+
 /** Maps one source-frame overlap using cumulative segment boundaries, avoiding per-frame round drift. */
 internal fun gifFrameOutputRange(
     segment: TrimSegment,
@@ -45,6 +61,88 @@ internal fun gifFrameOutputRange(
     return if (endMs > startMs) startMs until endMs else null
 }
 
+/** Reads bytes 6..9 (little-endian logical screen width/height) without constructing GifDrawable. */
+internal fun readGifHeader(input: File): GifHeader? {
+    if (!input.isFile) return null
+    val header = ByteArray(10)
+    val count = runCatching {
+        input.inputStream().use { stream ->
+            var total = 0
+            while (total < header.size) {
+                val read = stream.read(header, total, header.size - total)
+                if (read < 0) break
+                total += read
+            }
+            total
+        }
+    }.getOrDefault(0)
+    if (count < header.size) return null
+    val signature = String(header, 0, 6, Charsets.US_ASCII)
+    if (signature != "GIF87a" && signature != "GIF89a") return null
+    val width = (header[6].toInt() and 0xFF) or ((header[7].toInt() and 0xFF) shl 8)
+    val height = (header[8].toInt() and 0xFF) or ((header[9].toInt() and 0xFF) shl 8)
+    return GifHeader(width, height)
+}
+
+/**
+ * Rejects malformed headers and oversized logical screens before GifDrawable allocates a frame,
+ * avoiding native OOM crashes on hostile GIF dimensions.
+ */
+internal fun validateGifHeader(input: File): GifHeader {
+    val header = readGifHeader(input) ?: throw MediaTrimException("无法解码 GIF 动画：文件无效")
+    if (header.width <= 0 || header.height <= 0) {
+        throw MediaTrimException("无法读取 GIF 尺寸")
+    }
+    if (header.pixelCount > GifFrameExporter.MAX_FRAME_PIXELS) {
+        throw MediaTrimException("GIF 单帧分辨率过大，请先压缩后再试")
+    }
+    return header
+}
+
+/**
+ * Inspects frame count and duration for animated-GIF conversion. Returns null when the file cannot
+ * be decoded by GifDrawable so callers can fall back to the FFmpeg path; oversized dimensions and
+ * oversized files throw a user-facing MediaTrimException before any decoder allocation.
+ */
+internal fun inspectGif(input: File): GifSourceInfo? {
+    if (!input.isFile) return null
+    if (input.length() > GifFrameExporter.MAX_INPUT_BYTES) {
+        throw MediaTrimException("GIF 文件过大，请先压缩后再试")
+    }
+    val header = validateGifHeader(input)
+    val drawable = try {
+        GifDrawable(input)
+    } catch (_: IOException) {
+        return null
+    } catch (_: UnsatisfiedLinkError) {
+        return null
+    } catch (_: IllegalArgumentException) {
+        return null
+    } catch (_: OutOfMemoryError) {
+        return null
+    }
+    try {
+        val frameCount = drawable.numberOfFrames
+        if (frameCount <= 0) return null
+        if (frameCount > GifFrameExporter.MAX_SOURCE_FRAMES) {
+            throw MediaTrimException("GIF 帧数过多，请先压缩后再剪辑")
+        }
+        var durationMs = 0L
+        for (index in 0 until frameCount) {
+            durationMs += drawable.getFrameDuration(index).toLong().takeIf { it > 0 } ?: 100L
+        }
+        return GifSourceInfo(header = header, frameCount = frameCount, durationMs = durationMs)
+    } catch (error: MediaTrimException) {
+        throw error
+    } catch (_: IllegalArgumentException) {
+        return null
+    } catch (_: OutOfMemoryError) {
+        return null
+    } finally {
+        runCatching { drawable.recycle() }
+    }
+}
+
 /**
  * Decodes the ordered GIF edit into PNG frames. The bundled FFmpeg build only exposes the first
  * frame of GIF inputs, so animation-preserving exports decode with GifDrawable and let FFmpeg
@@ -53,10 +151,10 @@ internal fun gifFrameOutputRange(
  */
 internal object GifFrameExporter {
     internal const val MAX_SOURCE_FRAMES = 10_000
-    private const val MAX_INPUT_BYTES = 256L * 1024 * 1024
-    private const val MAX_SELECTED_FRAMES = 300
-    private const val MAX_FRAME_PIXELS = 16_777_216L
-    private const val MAX_TOTAL_PIXELS = 268_435_456L
+    internal const val MAX_INPUT_BYTES = 256L * 1024 * 1024
+    internal const val MAX_SELECTED_FRAMES = 300
+    internal const val MAX_FRAME_PIXELS = 16_777_216L
+    internal const val MAX_TOTAL_PIXELS = 268_435_456L
     private const val BASE_EPOCH_MS = 1_600_000_000_000L
 
     suspend fun extract(
@@ -66,9 +164,20 @@ internal object GifFrameExporter {
         canvasItems: List<MediaCanvasItem> = emptyList(),
         fallbackFps: Int,
         cancellation: ConversionCancellation?,
+        maxSelectedFrames: Int = MAX_SELECTED_FRAMES,
+        maxTotalPixels: Long = MAX_TOTAL_PIXELS,
     ): GifTrimFrames {
         require(segments.isNotEmpty()) { "Invalid empty GIF edit" }
-        return extractFrames(input, outputDirectory, segments, canvasItems, fallbackFps, cancellation)
+        return extractFrames(
+            input = input,
+            outputDirectory = outputDirectory,
+            segments = segments,
+            canvasItems = canvasItems,
+            fallbackFps = fallbackFps,
+            cancellation = cancellation,
+            maxSelectedFrames = maxSelectedFrames,
+            maxTotalPixels = maxTotalPixels,
+        )
     }
 
     suspend fun extract(
@@ -93,19 +202,26 @@ internal object GifFrameExporter {
         canvasItems: List<MediaCanvasItem>,
         fallbackFps: Int,
         cancellation: ConversionCancellation?,
+        maxSelectedFrames: Int,
+        maxTotalPixels: Long,
     ): GifTrimFrames = withContext(Dispatchers.IO) {
         if (!outputDirectory.exists() && !outputDirectory.mkdirs()) {
             throw MediaTrimException("无法创建 GIF 帧目录")
         }
         if (input.length() > MAX_INPUT_BYTES) {
-            throw MediaTrimException("GIF 文件过大，请先压缩后再裁剪")
+            throw MediaTrimException("GIF 文件过大，请先压缩后再试")
         }
+        validateGifHeader(input)
         val drawable = try {
             GifDrawable(input)
         } catch (error: IOException) {
             throw MediaTrimException("无法解码 GIF 动画：${error.message ?: "文件无效"}")
         } catch (error: UnsatisfiedLinkError) {
             throw MediaTrimException("当前设备无法加载 GIF 解码器")
+        } catch (error: IllegalArgumentException) {
+            throw MediaTrimException("无法解码 GIF 动画：${error.message ?: "文件无效"}")
+        } catch (error: OutOfMemoryError) {
+            throw MediaTrimException("GIF 过大，内存不足，请先压缩后再试")
         }
         try {
             val frameCount = drawable.numberOfFrames
@@ -118,7 +234,7 @@ internal object GifFrameExporter {
             if (width <= 0 || height <= 0) throw MediaTrimException("无法读取 GIF 尺寸")
             val framePixels = width.toLong() * height.toLong()
             if (framePixels > MAX_FRAME_PIXELS) {
-                throw MediaTrimException("GIF 单帧分辨率过大，请先压缩后再裁剪")
+                throw MediaTrimException("GIF 单帧分辨率过大，请先压缩后再试")
             }
             // Keep the preview and exporter on the same timeline for malformed zero-delay GIFs.
             val fallbackDurationMs = 100L
@@ -181,11 +297,11 @@ internal object GifFrameExporter {
                 segmentOutputStartMs = segmentOutputEndMs
             }
             if (selected.isEmpty()) throw MediaTrimException("所选区间不包含 GIF 动画帧")
-            if (selected.size > MAX_SELECTED_FRAMES) {
-                throw MediaTrimException("所选区间帧数过多，请缩短裁剪范围")
+            if (selected.size > maxSelectedFrames) {
+                throw MediaTrimException("GIF 帧数过多，请缩短范围或先压缩后再试")
             }
-            if (framePixels * selected.size > MAX_TOTAL_PIXELS) {
-                throw MediaTrimException("所选区间解码像素过多，请缩短裁剪范围")
+            if (framePixels * selected.size > maxTotalPixels) {
+                throw MediaTrimException("GIF 解码像素过多，请缩短范围或先压缩后再试")
             }
             val estimatedBytes = framePixels * selected.size * 4L + 16L * 1024 * 1024
             if (outputDirectory.usableSpace < estimatedBytes) {
@@ -195,7 +311,13 @@ internal object GifFrameExporter {
             val frames = selected.mapIndexed { outputIndex, selectedFrame ->
                 currentCoroutineContext().ensureActive()
                 ensureNotCancelled(cancellation)
-                val bitmap = drawable.seekToFrameAndGet(selectedFrame.index)
+                val bitmap = try {
+                    drawable.seekToFrameAndGet(selectedFrame.index)
+                } catch (error: OutOfMemoryError) {
+                    throw MediaTrimException("GIF 过大，内存不足，请先压缩后再试")
+                } catch (error: IllegalArgumentException) {
+                    throw MediaTrimException("无法解码 GIF 帧：${error.message ?: "文件无效"}")
+                }
                 val activeCanvasItems = canvasItems.filter {
                     it.isActiveAt(selectedFrame.outputStartMs + selectedFrame.durationMillis / 2L)
                 }
@@ -233,7 +355,7 @@ internal object GifFrameExporter {
             val averageFps = (frames.size * 1_000.0 / totalDurationMs).roundToInt().coerceIn(1, 60)
             GifTrimFrames(frames, averageFps)
         } finally {
-            drawable.recycle()
+            runCatching { drawable.recycle() }
         }
     }
 

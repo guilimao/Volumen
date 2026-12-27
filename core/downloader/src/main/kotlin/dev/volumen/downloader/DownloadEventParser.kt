@@ -24,8 +24,8 @@ object DownloadEventParser {
                 totalBytes = event.long("total_bytes"),
                 speedBytesPerSecond = event.number("speed"),
                 etaSeconds = event.long("eta"),
-                fragmentIndex = event.long("fragment_index")?.toInt(),
-                fragmentCount = event.long("fragment_count")?.toInt(),
+                fragmentIndex = event.int("fragment_index"),
+                fragmentCount = event.int("fragment_count"),
             ))
             "log" -> DownloadEngineEvent.Log(
                 taskId,
@@ -41,6 +41,13 @@ object DownloadEventParser {
         this[key]?.takeUnless { it is kotlinx.serialization.json.JsonNull }?.jsonPrimitive?.content
 
     private fun JsonObject.long(key: String): Long? = this[key]?.jsonPrimitive?.longOrNull
+
+    /** Fragment counters are non-negative; clamp oversized values instead of truncating them. */
+    private fun JsonObject.int(key: String): Int? {
+        val value = long(key) ?: return null
+        if (value < 0) return null
+        return value.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+    }
 
     private fun JsonObject.number(key: String): Double? =
         this[key]?.jsonPrimitive?.content?.toDoubleOrNull()?.takeIf(Double::isFinite)

@@ -27,6 +27,7 @@ object ImageSniffer {
         header.matchesBytes(0, 0xFF, 0xD8, 0xFF) -> ImageFormat.JPEG
         header.matchesBytes(0, 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A) -> ImageFormat.PNG
         header.matchesAscii(0, "RIFF") && header.matchesAscii(8, "WEBP") -> ImageFormat.WEBP
+        header.matchesAscii(0, "BM") -> ImageFormat.BMP
         else -> null
     }
 

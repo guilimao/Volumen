@@ -306,11 +306,12 @@ internal fun MediaCanvasDrawingLayer(
                             draft = item
                             drag(down.id) { change ->
                                 val point = change.position.toCanvasPoint(layerSize)
+                                val rect = canvasDragRect(start, point)
                                 item = item.copy(
-                                    x = minOf(start.x, point.x),
-                                    y = minOf(start.y, point.y),
-                                    width = abs(point.x - start.x).coerceAtLeast(0.001f),
-                                    height = abs(point.y - start.y).coerceAtLeast(0.001f),
+                                    x = rect.x,
+                                    y = rect.y,
+                                    width = rect.width,
+                                    height = rect.height,
                                 )
                                 draft = item
                                 change.consume()
@@ -466,6 +467,7 @@ internal fun MediaCanvasItemEditor(
     onEditText: (MediaCanvasItem) -> Unit,
 ) {
     val item = state.selectedCanvasItem ?: return
+    val timelineEndMs = maxOf(state.timelineDurationMs, item.endMs, item.startMs + 1L)
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(
             modifier = Modifier.fillMaxWidth().padding(14.dp),
@@ -513,7 +515,7 @@ internal fun MediaCanvasItemEditor(
                     onUpdateDraft(item.copy(endMs = position.toLong().coerceAtLeast(item.startMs + 1L)))
                 },
                 onValueChangeFinished = onEndEdit,
-                valueRange = (item.startMs + 1L).toFloat()..state.timelineDurationMs.coerceAtLeast(1L).toFloat(),
+                valueRange = (item.startMs + 1L).toFloat()..timelineEndMs.coerceAtLeast(1L).toFloat(),
                 enabled = enabled,
             )
             Text(
@@ -529,19 +531,28 @@ internal fun MediaCanvasItemEditor(
     }
 }
 
+internal data class CanvasTextTarget(
+    val existingItem: MediaCanvasItem?,
+    val position: CanvasPoint?,
+    val startMs: Long,
+)
+
 @Composable
 internal fun MediaCanvasTextDialog(
     state: MediaTrimEditorState,
     existingItem: MediaCanvasItem?,
     position: CanvasPoint?,
+    startMs: Long? = null,
     onDismiss: () -> Unit,
     onConfirm: (MediaCanvasItem) -> Unit,
 ) {
     var text by remember(existingItem?.id, position) { mutableStateOf(existingItem?.text.orEmpty()) }
     val width = existingItem?.width ?: 0.7f
     val height = existingItem?.height ?: 0.22f
-    val startMs = existingItem?.startMs ?: state.playheadTimelineMs.coerceAtMost((state.timelineDurationMs - 1L).coerceAtLeast(0L))
-    val endMs = existingItem?.endMs ?: (startMs + 5_000L).coerceAtMost(state.timelineDurationMs).coerceAtLeast(startMs + 1L)
+    val fixedStartMs = existingItem?.startMs
+        ?: (startMs ?: state.playheadTimelineMs).coerceIn(0L, (state.timelineDurationMs - 1L).coerceAtLeast(0L))
+    val fixedEndMs = existingItem?.endMs
+        ?: (fixedStartMs + 5_000L).coerceAtMost(state.timelineDurationMs).coerceAtLeast(fixedStartMs + 1L)
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(if (existingItem == null) "添加文字" else "编辑文字") },
@@ -561,8 +572,8 @@ internal fun MediaCanvasTextDialog(
                         val item = existingItem?.copy(text = text.trim()) ?: MediaCanvasItem(
                             id = UUID.randomUUID().toString(),
                             type = MediaCanvasType.TEXT,
-                            startMs = startMs,
-                            endMs = endMs,
+                            startMs = fixedStartMs,
+                            endMs = fixedEndMs,
                             color = state.canvasColor,
                             x = (position?.x ?: 0.1f).coerceIn(0f, (1f - width).coerceAtLeast(0f)),
                             y = (position?.y ?: 0.1f).coerceIn(0f, (1f - height).coerceAtLeast(0f)),

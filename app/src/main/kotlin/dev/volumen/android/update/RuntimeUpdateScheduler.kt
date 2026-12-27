@@ -17,6 +17,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 @Singleton
 class RuntimeUpdateScheduler @Inject constructor(
@@ -25,16 +27,21 @@ class RuntimeUpdateScheduler @Inject constructor(
 ) {
     private val workManager by lazy { WorkManager.getInstance(context) }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val mutex = Mutex()
 
     fun sync() {
         scope.launch {
-            val current = settings.settings.first()
-            schedule(current.automaticRuntimeUpdates, current.runtimeUpdatesOnUnmeteredOnly)
+            mutex.withLock {
+                val current = settings.settings.first()
+                schedule(current.automaticRuntimeUpdates, current.runtimeUpdatesOnUnmeteredOnly)
+            }
         }
     }
 
     fun setAutomatic(enabled: Boolean, unmeteredOnly: Boolean) {
-        scope.launch { schedule(enabled, unmeteredOnly) }
+        scope.launch {
+            mutex.withLock { schedule(enabled, unmeteredOnly) }
+        }
     }
 
     private fun schedule(enabled: Boolean, unmeteredOnly: Boolean) {

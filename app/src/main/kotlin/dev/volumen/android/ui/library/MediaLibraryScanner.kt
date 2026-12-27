@@ -48,16 +48,15 @@ class MediaLibraryScanner @Inject constructor(
         onProgress: (MediaScanProgress) -> Unit,
     ): List<ScannedMediaFile> {
         val prefix = "${Environment.DIRECTORY_DOWNLOADS}/$saveFolder/"
-        val collections = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            listOf(
-                MediaStore.Downloads.EXTERNAL_CONTENT_URI,
-                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
-                MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
-            )
-        } else {
-            listOf(MediaStore.Downloads.EXTERNAL_CONTENT_URI)
-        }
+        // Downloads exposes app-owned rows; the media collections expose other files under scoped
+        // access (Android 14+ may grant only a user-selected subset). The numeric MediaStore id is
+        // shared by all these views, so duplicate rows are collapsed by id below.
+        val collections = listOf(
+            MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+            MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+        )
         val selection = "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ? ESCAPE '!' " +
             "AND ${MediaStore.MediaColumns.IS_PENDING} = 0"
         val projection = arrayOf(
@@ -67,50 +66,56 @@ class MediaLibraryScanner @Inject constructor(
             MediaStore.MediaColumns.DATE_MODIFIED,
             MediaStore.MediaColumns.MIME_TYPE,
         )
-        // Downloads catches app-owned rows immediately; media collections expose other files
-        // under Android 13+ scoped access. The numeric MediaStore id is shared by both views.
         val files = LinkedHashMap<Long, ScannedMediaFile>()
         var total = 0
         var scanned = 0
+        var readableCollections = 0
         for (collection in collections) {
-            val cursor = context.contentResolver.query(
-                collection,
-                projection,
-                selection,
-                arrayOf(escapeLike(prefix) + "%"),
-                "${MediaStore.MediaColumns.DATE_ADDED} ASC, ${MediaStore.MediaColumns._ID} ASC",
-            ) ?: throw IllegalStateException("无法读取系统媒体库")
-            cursor.use {
-                total += it.count
-                val idColumn = it.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
-                val nameColumn = it.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
-                val sizeColumn = it.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE)
-                val modifiedColumn = it.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_MODIFIED)
-                val mimeColumn = it.getColumnIndexOrThrow(MediaStore.MediaColumns.MIME_TYPE)
-                while (it.moveToNext()) {
-                    currentCoroutineContext().ensureActive()
-                    val name = it.getString(nameColumn).orEmpty()
-                    val mime = it.getString(mimeColumn)
-                    val kind = mediaKindForScan(name, mime) ?: continue
-                    val id = it.getLong(idColumn)
-                    val uri = ContentUris.withAppendedId(collection, id).toString()
-                    if (id !in files) {
-                        files[id] = ScannedMediaFile(
-                            uri = uri,
-                            name = name,
-                            sizeBytes = if (it.isNull(sizeColumn)) 0L else it.getLong(sizeColumn),
-                            modifiedAtEpochMs = if (it.isNull(modifiedColumn)) 0L else it.getLong(modifiedColumn) * 1_000L,
-                            mimeType = mime.orEmpty(),
-                            mediaKind = kind,
-                        )
-                    }
-                    scanned++
-                    if (scanned % PROGRESS_INTERVAL == 0) {
-                        onProgress(MediaScanProgress(MediaScanPhase.ENUMERATING, scanned, total))
+            currentCoroutineContext().ensureActive()
+            try {
+                val cursor = context.contentResolver.query(
+                    collection,
+                    projection,
+                    selection,
+                    arrayOf(escapeLike(prefix) + "%"),
+                    "${MediaStore.MediaColumns.DATE_ADDED} ASC, ${MediaStore.MediaColumns._ID} ASC",
+                ) ?: continue
+                cursor.use {
+                    readableCollections++
+                    total += it.count
+                    val idColumn = it.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
+                    val nameColumn = it.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
+                    val sizeColumn = it.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE)
+                    val modifiedColumn = it.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_MODIFIED)
+                    val mimeColumn = it.getColumnIndexOrThrow(MediaStore.MediaColumns.MIME_TYPE)
+                    while (it.moveToNext()) {
+                        currentCoroutineContext().ensureActive()
+                        val name = it.getString(nameColumn).orEmpty()
+                        val mime = it.getString(mimeColumn)
+                        val kind = mediaKindForScan(name, mime) ?: continue
+                        val id = it.getLong(idColumn)
+                        val uri = ContentUris.withAppendedId(collection, id).toString()
+                        if (id !in files) {
+                            files[id] = ScannedMediaFile(
+                                uri = uri,
+                                name = name,
+                                sizeBytes = if (it.isNull(sizeColumn)) 0L else it.getLong(sizeColumn),
+                                modifiedAtEpochMs = if (it.isNull(modifiedColumn)) 0L else it.getLong(modifiedColumn) * 1_000L,
+                                mimeType = mime.orEmpty(),
+                                mediaKind = kind,
+                            )
+                        }
+                        scanned++
+                        if (scanned % PROGRESS_INTERVAL == 0) {
+                            onProgress(MediaScanProgress(MediaScanPhase.ENUMERATING, scanned, total))
+                        }
                     }
                 }
+            } catch (denied: SecurityException) {
+                // Partial media access (or an OEM provider) can deny one collection; keep going.
             }
         }
+        if (readableCollections == 0) throw IllegalStateException("无法读取系统媒体库")
         onProgress(MediaScanProgress(MediaScanPhase.ENUMERATING, scanned, total))
         return files.values.toList()
     }

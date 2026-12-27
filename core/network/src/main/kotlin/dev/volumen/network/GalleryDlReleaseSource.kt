@@ -30,16 +30,7 @@ class PypiGalleryDlReleaseSource @Inject constructor(
                 throw IOException("PyPI returned HTTP ${response.code}; please try again later")
             }
             val body = response.body ?: throw IOException("PyPI returned an empty response")
-            require(body.contentLength() <= MAX_METADATA_BYTES) { "PyPI metadata is too large" }
-            val text = body.string()
-            require(text.toByteArray(Charsets.UTF_8).size <= MAX_METADATA_BYTES) {
-                "PyPI metadata is too large"
-            }
-            parser.parse(text)
+            parser.parse(body.readUtf8Limited())
         }
-    }
-
-    companion object {
-        private const val MAX_METADATA_BYTES = 2L * 1024 * 1024
     }
 }

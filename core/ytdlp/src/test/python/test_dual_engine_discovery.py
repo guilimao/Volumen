@@ -48,7 +48,7 @@ class DualEngineDiscoveryTests(unittest.TestCase):
         ) as discover:
             result = json.loads(BRIDGE.inspect_media(self.options))
 
-        discover.assert_called_once_with(self.url)
+        discover.assert_called_once_with(self.url, None)
         self.assertEqual("yt-dlp + gallery-dl", result["engine"])
         self.assertEqual("yt-dlp title", result["title"])
         self.assertEqual(self.url, result["webpage_url"])
@@ -83,7 +83,6 @@ class DualEngineDiscoveryTests(unittest.TestCase):
                     BRIDGE, "_gallery_info",
                 ) as discover:
                     result = json.loads(BRIDGE.inspect_media(self.options))
-                discover.assert_called_once_with(self.url)
                 self.assertEqual("yt-dlp", result["engine"])
 
     def test_yt_dlp_and_gallery_discovery_run_concurrently(self):
@@ -106,7 +105,7 @@ class DualEngineDiscoveryTests(unittest.TestCase):
             release.wait(2)
             return payload
 
-        def slow_gallery(_):
+        def slow_gallery(*_):
             gallery_started.set()
             release.wait(2)
             return gallery_info
@@ -139,7 +138,6 @@ class DualEngineDiscoveryTests(unittest.TestCase):
             BRIDGE, "_gallery_info",
         ) as discover:
             result = json.loads(BRIDGE.inspect_media(self.options))
-        discover.assert_called_once_with(self.url)
         self.assertEqual("AUDIO", result["kind"])
 
     def test_gallery_only_result_keeps_gallery_engine(self):
@@ -335,10 +333,29 @@ class DualEngineDiscoveryTests(unittest.TestCase):
             BRIDGE, "_gallery_info", return_value=gallery_info,
         ) as discover:
             result = json.loads(BRIDGE.inspect_media(self.options))
-        discover.assert_called_once_with(self.url)
+        discover.assert_called_once_with(self.url, None)
         self.assertEqual("yt-dlp + gallery-dl", result["engine"])
         self.assertEqual("GIF", result["kind"])
         self.assertEqual(3, len(result["items"]))
+
+    def test_direct_image_found_by_both_engines_is_not_duplicated(self):
+        payload = self.yt_payload({
+            "id": "photo",
+            "url": "https://example.com/photo.png",
+            "ext": "png",
+            "vcodec": "none",
+            "acodec": "none",
+        })
+        gallery_info = self.gallery_info([
+            self.gallery_item("photo", "https://example.com/photo.png", "png"),
+        ])
+        with mock.patch.object(BRIDGE, "inspect", return_value=payload), mock.patch.object(
+            BRIDGE, "_gallery_info", return_value=gallery_info,
+        ):
+            result = json.loads(BRIDGE.inspect_media(self.options))
+        self.assertEqual("IMAGE", result["kind"])
+        self.assertEqual(1, len(result["items"]))
+        self.assertEqual("https://example.com/photo.png", result["items"][0]["url"])
 
     def test_silent_video_with_multiple_gallery_items_keeps_video_kind(self):
         yt_info = {
@@ -364,6 +381,52 @@ class DualEngineDiscoveryTests(unittest.TestCase):
             result = json.loads(BRIDGE.inspect_media(self.options))
         self.assertEqual("VIDEO", result["kind"])
         self.assertEqual(2, len(result["items"]))
+
+    def test_complete_yt_dlp_result_does_not_wait_for_gallery(self):
+        payload = self.yt_payload({
+            "formats": [{
+                "format_id": "video",
+                "url": "https://example.com/video.mp4",
+                "ext": "mp4",
+                "vcodec": "h264",
+                "acodec": "aac",
+            }],
+        })
+        gallery_info = self.gallery_info([self.gallery_item("1", "https://example.com/1.png", "png")])
+        gallery_started = threading.Event()
+        release = threading.Event()
+        gallery_done = threading.Event()
+
+        def slow_gallery(*_):
+            gallery_started.set()
+            try:
+                release.wait(5)
+                return gallery_info
+            finally:
+                gallery_done.set()
+
+        def slow_inspect(_):
+            # Let gallery-dl start first so this verifies that a running
+            # gallery future is abandoned instead of awaited.
+            self.assertTrue(gallery_started.wait(1))
+            return payload
+
+        results = []
+        with mock.patch.object(BRIDGE, "inspect", side_effect=slow_inspect), mock.patch.object(
+            BRIDGE, "_gallery_info", side_effect=slow_gallery,
+        ):
+            worker = threading.Thread(
+                target=lambda: results.append(json.loads(BRIDGE.inspect_media(self.options))),
+            )
+            worker.start()
+            try:
+                worker.join(1)
+                self.assertFalse(worker.is_alive(), "inspect_media waited for gallery-dl")
+                self.assertEqual("yt-dlp", results[0]["engine"])
+            finally:
+                release.set()
+                worker.join(2)
+                self.assertTrue(gallery_done.wait(2))
 
     @staticmethod
     def yt_payload(info):

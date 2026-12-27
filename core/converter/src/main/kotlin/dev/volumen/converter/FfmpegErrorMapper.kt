@@ -11,10 +11,17 @@ internal object FfmpegErrorMapper {
                 ConversionException.Kind.PERMISSION_DENIED
 
             "unknown encoder" in lowered || "encoder" in lowered && "not found" in lowered ||
-                "error selecting an encoder" in lowered || "error selecting an output format" in lowered ->
+                "error selecting an encoder" in lowered ||
+                "cannot find a decoder for codec id" in lowered ||
+                "no such decoder" in lowered ||
+                "decoder (codec" in lowered && "not found" in lowered ||
+                "no such filter" in lowered ||
+                "error selecting an output format" in lowered ->
                 ConversionException.Kind.CODEC_UNAVAILABLE
 
-            "output file exists" in lowered || "already exists" in lowered && "-y" in lowered ->
+            "output file exists" in lowered || "already exists" in lowered && "-y" in lowered ||
+                "unable to choose an output format" in lowered ||
+                "error initializing the muxer" in lowered ->
                 ConversionException.Kind.INVALID_OUTPUT
 
             "no such file or directory" in lowered ->

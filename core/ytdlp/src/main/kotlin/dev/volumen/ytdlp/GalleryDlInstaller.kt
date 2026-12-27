@@ -46,17 +46,23 @@ class GalleryDlInstaller internal constructor(private val root: File) : GalleryD
             .orEmpty()
 
     override fun install(file: File, release: GalleryDlRelease): GalleryDlInstallation {
-        val validated = validator.validate(file, release.version)
-        require(validated.sha256.equals(release.sha256, ignoreCase = true)) {
-            "gallery-dl wheel SHA-256 mismatch"
-        }
         val staging = File(root, ".staging-${UUID.randomUUID()}").apply { check(mkdirs()) }
+        val copy = File(root, ".wheel-${UUID.randomUUID()}")
         try {
-            val license = validator.extract(file, staging, validated)
+            // Validate and extract from a private copy so a file changed after
+            // validation cannot race with the extracted contents.
+            copyFileToAndSync(file, copy)
+            val validated = validator.validate(copy, release.version)
+            require(validated.sha256.equals(release.sha256, ignoreCase = true)) {
+                "gallery-dl wheel SHA-256 mismatch"
+            }
+            val license = validator.extract(copy, staging, validated)
             writeMarker(staging, release.version, validated.sha256)
+            syncDirectory(staging)
             return commit(staging, release.version, validated.sha256, license)
         } finally {
             staging.deleteRecursively()
+            copy.delete()
         }
     }
 
@@ -77,6 +83,7 @@ class GalleryDlInstaller internal constructor(private val root: File) : GalleryD
                 StandardCopyOption.ATOMIC_MOVE,
                 StandardCopyOption.REPLACE_EXISTING,
             )
+            syncDirectory(root)
         } finally {
             temporary.delete()
         }
@@ -84,6 +91,7 @@ class GalleryDlInstaller internal constructor(private val root: File) : GalleryD
 
     override fun clearActive() {
         Files.deleteIfExists(pointerFile.toPath())
+        syncDirectory(root)
     }
 
     override fun deleteVersion(version: GalleryDlVersion) {
@@ -93,6 +101,7 @@ class GalleryDlInstaller internal constructor(private val root: File) : GalleryD
         }
         check(active()?.version != version) { "Refusing to delete the active gallery-dl version" }
         check(target.deleteRecursively()) { "Could not delete gallery-dl ${version.raw}" }
+        syncDirectory(root)
     }
 
     private fun commit(
@@ -110,6 +119,7 @@ class GalleryDlInstaller internal constructor(private val root: File) : GalleryD
         check(target.canonicalFile.parentFile == root.canonicalFile) { "Unsafe gallery-dl directory" }
         val relativeLicense = license.relativeTo(staging).path
         check(staging.renameTo(target)) { "Could not atomically install gallery-dl" }
+        syncDirectory(root)
         return GalleryDlInstallation(
             version = version,
             sha256 = sha256,
@@ -144,10 +154,7 @@ class GalleryDlInstaller internal constructor(private val root: File) : GalleryD
     }
 
     private fun writeMarker(directory: File, version: GalleryDlVersion, sha256: String) {
-        FileOutputStream(File(directory, MARKER)).use { output ->
-            output.write("${version.raw}\n$sha256\n".toByteArray(Charsets.UTF_8))
-            output.fd.sync()
-        }
+        writeTextAndSync(File(directory, MARKER), "${version.raw}\n$sha256\n")
     }
 
     private fun versionDirectory(version: GalleryDlVersion) = File(root, version.raw)

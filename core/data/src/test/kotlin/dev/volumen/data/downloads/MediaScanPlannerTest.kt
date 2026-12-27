@@ -125,6 +125,86 @@ class MediaScanPlannerTest {
     }
 
     @Test
+    fun `relinking a scanned file to a completed download supersedes the local scan task`() {
+        val file = mediaFile()
+        val scanId = scannedTaskId(file.uri)
+        val plan = planMediaScan(
+            saveFolder = "Volumen",
+            files = listOf(file),
+            previous = listOf(index(file, scanId)),
+            completedOutputs = listOf(
+                CompletedOutputReference("download-1", file.uri, null),
+                CompletedOutputReference(scanId, file.uri, null),
+            ),
+            now = 9_000,
+        )
+
+        assertEquals(listOf(scanId), plan.supersededScanTaskIds)
+        assertTrue(plan.taskUpserts.isEmpty())
+        assertEquals("download-1", plan.taskUpdates.single().taskId)
+        assertEquals("download-1", plan.indexUpserts.single().taskId)
+        assertEquals(1, plan.summary.updated)
+        assertEquals(0, plan.summary.added)
+    }
+
+    @Test
+    fun `superseded scan task is also detected when the index is missing`() {
+        val file = mediaFile()
+        val scanId = scannedTaskId(file.uri)
+        val plan = planMediaScan(
+            saveFolder = "Volumen",
+            files = listOf(file),
+            previous = emptyList(),
+            completedOutputs = listOf(
+                CompletedOutputReference("download-1", file.uri, null),
+                CompletedOutputReference(scanId, file.uri, null),
+            ),
+            now = 9_000,
+        )
+
+        assertEquals(listOf(scanId), plan.supersededScanTaskIds)
+        assertEquals("download-1", plan.taskUpdates.single().taskId)
+        assertEquals("download-1", plan.indexUpserts.single().taskId)
+    }
+
+    @Test
+    fun `ignored tombstone is relinked when a live completed download references the uri`() {
+        val file = mediaFile()
+        val plan = planMediaScan(
+            saveFolder = "Volumen",
+            files = listOf(file),
+            previous = listOf(index(file, "download-1").copy(ignored = true, taskId = null, saveFolder = "")),
+            completedOutputs = listOf(CompletedOutputReference("download-1", file.uri, null)),
+            now = 9_000,
+        )
+
+        assertEquals(0, plan.summary.ignored)
+        assertEquals(1, plan.summary.updated)
+        val updated = plan.indexUpserts.single()
+        assertFalse(updated.ignored)
+        assertEquals("download-1", updated.taskId)
+        assertEquals("Volumen", updated.saveFolder)
+        assertEquals("download-1", plan.taskUpdates.single().taskId)
+    }
+
+    @Test
+    fun `index pointing to a deleted task relinks to the live completed owner`() {
+        val file = mediaFile()
+        val plan = planMediaScan(
+            saveFolder = "Volumen",
+            files = listOf(file),
+            previous = listOf(index(file, "deleted-task")),
+            completedOutputs = listOf(CompletedOutputReference("download-1", file.uri, null)),
+            now = 9_000,
+        )
+
+        assertEquals(0, plan.summary.ignored)
+        assertEquals(1, plan.summary.updated)
+        assertEquals("download-1", plan.indexUpserts.single().taskId)
+        assertFalse(plan.indexUpserts.single().ignored)
+    }
+
+    @Test
     fun `scanned task ids are stable and local records are completed`() {
         val file = mediaFile()
         val plan = planMediaScan("Volumen", listOf(file), emptyList(), emptyList(), now = 9_000)
@@ -160,6 +240,38 @@ class MediaScanPlannerTest {
         assertEquals(2, updated.indexedOutputs().size)
         assertTrue(updated.indexedOutputs().any { it.uri == other.uri })
         assertEquals(500L, updated.totalBytes)
+        assertEquals(0L, updated.downloadedBytes)
+    }
+
+    @Test
+    fun `updating a single output scanned record refreshes downloaded bytes`() {
+        val file = mediaFile()
+        val taskId = scannedTaskId(file.uri)
+        val record = DownloadTask(
+            id = taskId,
+            request = DownloadRequest(
+                url = file.uri,
+                formatSelector = "scan",
+                formatLabel = "MP4",
+                title = file.name,
+                extractor = "local-scan",
+                engine = "local",
+                mediaKind = file.mediaKind,
+            ),
+            status = DownloadStatus.COMPLETED,
+            progress = DownloadProgress(taskId, downloadedBytes = file.sizeBytes, totalBytes = file.sizeBytes),
+            outputName = file.name,
+            outputUri = file.uri,
+            outputs = listOf(DownloadOutput(file.name, file.uri)),
+            createdAtEpochMs = file.modifiedAtEpochMs,
+            completedAtEpochMs = file.modifiedAtEpochMs,
+        ).toEntity()
+
+        val updated = record.withScannedOutput(file.copy(sizeBytes = 321, modifiedAtEpochMs = 2_000))
+
+        assertEquals(321L, updated.downloadedBytes)
+        assertEquals(321L, updated.totalBytes)
+        assertEquals(2_000L, updated.completedAtEpochMs)
     }
 
     @Test

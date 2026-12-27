@@ -47,6 +47,24 @@ class RuntimeArchiveValidatorTest {
         }
     }
 
+    @Test
+    fun `rejects duplicate entry names`() {
+        val original = archive(
+            requiredEntries() + (
+                "yt_dlp/a.py" to "one"
+            ) + (
+                "yt_dlp/b.py" to "two"
+            ),
+        )
+        val patched = replaceBytes(
+            original.readBytes(),
+            "yt_dlp/b.py".toByteArray(),
+            "yt_dlp/a.py".toByteArray(),
+        )
+        val duplicate = temporaryFolder.newFile().apply { writeBytes(patched) }
+        assertThrows(IllegalArgumentException::class.java) { validator.validate(duplicate) }
+    }
+
     private fun requiredEntries() = listOf(
         "__main__.py" to "print('ok')",
         "yt_dlp/__init__.py" to "",
@@ -69,5 +87,27 @@ class RuntimeArchiveValidatorTest {
             }
         }
         return file
+    }
+
+    private fun replaceBytes(bytes: ByteArray, from: ByteArray, to: ByteArray): ByteArray {
+        require(from.size == to.size)
+        val result = bytes.copyOf()
+        var index = 0
+        while (index <= result.size - from.size) {
+            var matches = true
+            for (offset in from.indices) {
+                if (result[index + offset] != from[offset]) {
+                    matches = false
+                    break
+                }
+            }
+            if (matches) {
+                for (offset in to.indices) result[index + offset] = to[offset]
+                index += from.size
+            } else {
+                index++
+            }
+        }
+        return result
     }
 }

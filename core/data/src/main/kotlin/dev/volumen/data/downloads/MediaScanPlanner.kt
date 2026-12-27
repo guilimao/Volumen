@@ -15,6 +15,8 @@ internal data class MediaScanPlan(
     val taskUpserts: List<DownloadRecordEntity>,
     val taskUpdates: List<ScannedOutputUpdate>,
     val summary: MediaScanSummary,
+    /** Local-scan records that are replaced by a real completed download. */
+    val supersededScanTaskIds: List<String> = emptyList(),
 )
 
 /** Pure O(n) diffing keeps database work batched and avoids per-file probes or queries. */
@@ -36,18 +38,33 @@ internal fun planMediaScan(
     val indexUpserts = ArrayList<MediaScanIndexEntity>()
     val taskUpserts = ArrayList<DownloadRecordEntity>()
     val taskUpdates = ArrayList<ScannedOutputUpdate>()
+    val supersededScanTaskIds = LinkedHashSet<String>()
     var unchanged = 0
     var ignored = 0
 
     files.forEach { file ->
         if (!seen.add(file.uri)) return@forEach
         val existing = previousByUri[file.uri]
-        if (existing?.ignored == true) {
+        val outputTaskId = outputToTask[file.uri]
+        val existingTaskId = existing?.taskId?.takeIf { it in completedTaskIds }
+        val linkedTaskId = outputTaskId ?: existingTaskId?.takeIf { existing.ignored != true }
+
+        // A live completed download now owns this URI: the local-scan task it replaces is redundant.
+        val scannedId = scannedTaskId(file.uri)
+        if (linkedTaskId != null && linkedTaskId != scannedId && scannedId in completedTaskIds) {
+            supersededScanTaskIds += scannedId
+        }
+        val supersededExisting = existing?.taskId?.takeIf {
+            it != linkedTaskId && it.startsWith(SCANNED_TASK_PREFIX) && it in completedTaskIds
+        }
+        if (supersededExisting != null) supersededScanTaskIds += supersededExisting
+
+        // An ignored tombstone stays ignored unless a live completed task references the URI.
+        if (existing?.ignored == true && outputTaskId == null) {
             ignored++
             return@forEach
         }
-        val existingTaskId = existing?.taskId
-        if (existing != null && existingTaskId != null && existingTaskId !in completedTaskIds) {
+        if (existing != null && existing.taskId != null && existingTaskId == null && outputTaskId == null) {
             // The record was removed outside the repository (or by an older build).
             // Keep a tombstone instead of silently resurrecting it on the next scan.
             indexUpserts += existing.copy(
@@ -60,9 +77,8 @@ internal fun planMediaScan(
             return@forEach
         }
 
-        val linkedTaskId = outputToTask[file.uri]
-            ?: existing?.taskId?.takeIf { it in completedTaskIds }
         val isUnchanged = existing != null &&
+            !existing.ignored &&
             existing.name == file.name &&
             existing.sizeBytes == file.sizeBytes &&
             existing.modifiedAtEpochMs == file.modifiedAtEpochMs &&
@@ -86,7 +102,7 @@ internal fun planMediaScan(
             modifiedAtEpochMs = file.modifiedAtEpochMs,
             mimeType = file.mimeType,
             mediaKind = file.mediaKind.name,
-            taskId = linkedTaskId ?: scannedTaskId(file.uri),
+            taskId = linkedTaskId ?: scannedId,
             ignored = false,
             lastSeenAtEpochMs = now,
             saveFolder = saveFolder,
@@ -108,6 +124,7 @@ internal fun planMediaScan(
             ignored = ignored,
             missing = missing,
         ),
+        supersededScanTaskIds = supersededScanTaskIds.toList(),
     )
 }
 
@@ -180,7 +197,8 @@ internal fun DownloadRecordEntity.indexedOutputs(): List<DownloadOutput> {
 
 internal fun DownloadRecordEntity.withScannedOutput(file: ScannedMediaFile): DownloadRecordEntity {
     val outputs = indexedOutputs()
-    val replacesPrimary = outputs.size <= 1 || outputUri == file.uri
+    val singleOutput = outputs.size <= 1
+    val replacesPrimary = singleOutput || outputUri == file.uri
     val updatedOutputs = outputs.map { output ->
         if (output.uri == file.uri) output.copy(name = file.name) else output
     }.ifEmpty { listOf(DownloadOutput(file.name, file.uri)) }
@@ -189,7 +207,8 @@ internal fun DownloadRecordEntity.withScannedOutput(file: ScannedMediaFile): Dow
         outputName = if (replacesPrimary) file.name else outputName,
         outputUri = if (replacesPrimary) file.uri else outputUri,
         outputsJson = Json.encodeToString(ListSerializer(DownloadOutput.serializer()), updatedOutputs),
-        totalBytes = if (outputs.size <= 1) file.sizeBytes else totalBytes,
-        completedAtEpochMs = if (outputs.size <= 1) file.modifiedAtEpochMs else completedAtEpochMs,
+        downloadedBytes = if (singleOutput) file.sizeBytes else downloadedBytes,
+        totalBytes = if (singleOutput) file.sizeBytes else totalBytes,
+        completedAtEpochMs = if (singleOutput) file.modifiedAtEpochMs else completedAtEpochMs,
     )
 }

@@ -14,8 +14,10 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -72,18 +74,39 @@ data class GifConversionConfig(
         }
     }
 
-    fun validationError(): String? = when {
-        !fullRange && durationSeconds == null -> "请填写自选时长"
-        format == AnimationFormat.MP4 && loopMode == AnimationLoopMode.INFINITE -> "MP4 不支持无限循环"
-        format == AnimationFormat.MP4 && loopMode == AnimationLoopMode.CUSTOM && loopCount > 300 -> "MP4 最多循环 300 次"
-        format == AnimationFormat.MP4 && run {
-            val dimensions = if (nativeResolution) emptyList() else listOfNotNull(width, height, maxSize)
-            dimensions.any { it % 2 != 0 }
-        } ->
-            "MP4 宽高必须为偶数"
-        format == AnimationFormat.MP4 && crop?.let { it.width % 2 != 0 || it.height % 2 != 0 } == true ->
-            "MP4 裁剪宽高必须为偶数"
-        else -> null
+    /**
+     * Returns a user-facing error, or null when the settings can be applied. When [sourceMetadata]
+     * is available, the crop rectangle and custom range are checked against the source dimensions
+     * and duration so invalid values are blocked before FFmpeg is invoked.
+     */
+    fun validationError(sourceMetadata: MediaMetadata? = null): String? {
+        val sourceDurationSeconds = sourceMetadata?.durationSeconds
+        val customDurationSeconds = durationSeconds
+        return when {
+            !fullRange && durationSeconds == null -> "请填写自选时长"
+            format == AnimationFormat.MP4 && loopMode == AnimationLoopMode.INFINITE -> "MP4 不支持无限循环"
+            format == AnimationFormat.MP4 && loopMode == AnimationLoopMode.CUSTOM && loopCount > 300 ->
+                "MP4 最多循环 300 次"
+            format == AnimationFormat.MP4 && run {
+                val dimensions = if (nativeResolution) emptyList() else listOfNotNull(width, height, maxSize)
+                dimensions.any { it % 2 != 0 }
+            } ->
+                "MP4 宽高必须为偶数"
+            format == AnimationFormat.MP4 && crop?.let { it.width % 2 != 0 || it.height % 2 != 0 } == true ->
+                "MP4 裁剪宽高必须为偶数"
+            crop != null && (crop.x < 0 || crop.y < 0 || crop.width <= 0 || crop.height <= 0) ->
+                "裁剪区域必须为有效尺寸"
+            crop != null && sourceMetadata == null -> "正在读取源尺寸，暂时无法使用裁剪"
+            crop != null && sourceMetadata != null &&
+                (crop.x.toLong() + crop.width.toLong() > sourceMetadata.width ||
+                    crop.y.toLong() + crop.height.toLong() > sourceMetadata.height) ->
+                "裁剪区域超出源尺寸（${sourceMetadata.width}×${sourceMetadata.height}）"
+            !fullRange && sourceMetadata != null && !sourceMetadata.isStillImage &&
+                sourceDurationSeconds != null && customDurationSeconds != null &&
+                startSeconds + customDurationSeconds > sourceDurationSeconds + 0.1 ->
+                "所选范围超出源时长"
+            else -> null
+        }
     }
 
     fun toGifOptions(): GifOptions = GifOptions(
@@ -94,7 +117,8 @@ data class GifConversionConfig(
         colors = colors,
         frameDurationMillis = frameDurationMillis,
         startSeconds = startSeconds.takeUnless { fullRange },
-        durationSeconds = durationSeconds,
+        // Full-range renders ignore any hidden custom-range values that were entered earlier.
+        durationSeconds = durationSeconds.takeUnless { fullRange },
         useNativeFrameRate = nativeFrameRate,
         useNativeResolution = nativeResolution,
         fallbackFps = fps.toInt().coerceIn(1, 240),
@@ -144,7 +168,17 @@ fun GifConversionConfigSection(
     sequenceOutputs: List<DownloadOutput> = emptyList(),
     sequenceSelection: GifSequenceSelection? = null,
     onSequenceSelectionChange: (GifSequenceSelection) -> Unit = {},
+    onFieldValidityChange: (Boolean) -> Unit = {},
 ) {
+    // Numeric text fields keep their raw text locally; invalid input is hoisted here so the
+    // parent dialog/sheet can block Start instead of silently using the previous valid value.
+    val fieldErrors = remember { mutableStateMapOf<String, Boolean>() }
+    val reportFieldValidity: (String, Boolean) -> Unit = { label, invalid ->
+        if (invalid) fieldErrors[label] = true else fieldErrors.remove(label)
+    }
+    LaunchedEffect(fieldErrors.isEmpty()) {
+        onFieldValidityChange(fieldErrors.isEmpty())
+    }
     Column(
         modifier = modifier.fillMaxWidth().testTag("gif-advanced-settings"),
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -176,7 +210,11 @@ fun GifConversionConfigSection(
             item {
                 FilterChip(
                     selected = config.fullRange,
-                    onClick = { onConfigChange(config.copy(fullRange = true)) },
+                    onClick = {
+                        onConfigChange(
+                            config.copy(fullRange = true, startSeconds = 0.0, durationSeconds = null),
+                        )
+                    },
                     label = { Text("完整渲染") },
                 )
             }
@@ -207,12 +245,14 @@ fun GifConversionConfigSection(
                 value = config.startSeconds,
                 valueRange = 0.0..86_400.0,
                 onValueChange = { onConfigChange(config.copy(startSeconds = it)) },
+                onValidityChange = { reportFieldValidity("开始（秒）", it) },
             )
             DecimalField(
                 label = "时长（秒）",
                 value = config.durationSeconds,
                 valueRange = 0.001..86_400.0,
                 onValueChange = { onConfigChange(config.copy(durationSeconds = it)) },
+                onValidityChange = { reportFieldValidity("时长（秒）", it) },
             )
         }
 
@@ -251,12 +291,14 @@ fun GifConversionConfigSection(
                 value = config.width ?: config.maxSize,
                 valueRange = 1..4_096,
                 onValueChange = { onConfigChange(config.copy(width = it)) },
+                onValidityChange = { reportFieldValidity("宽度", it) },
             )
             IntegerField(
                 label = "高度",
                 value = config.height ?: config.maxSize,
                 valueRange = 1..4_096,
                 onValueChange = { onConfigChange(config.copy(height = it)) },
+                onValidityChange = { reportFieldValidity("高度", it) },
             )
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Checkbox(
@@ -271,16 +313,24 @@ fun GifConversionConfigSection(
         Row(verticalAlignment = Alignment.CenterVertically) {
             Checkbox(
                 checked = config.crop != null,
+                enabled = sourceMetadata != null,
                 onCheckedChange = { enabled ->
-                    onConfigChange(
-                        config.copy(
-                            crop = if (enabled) {
-                                AnimationCrop(0, 0, sourceMetadata?.width ?: 1, sourceMetadata?.height ?: 1)
-                            } else {
-                                null
-                            },
-                        ),
-                    )
+                    sourceMetadata?.let { metadata ->
+                        onConfigChange(
+                            config.copy(
+                                crop = if (enabled) {
+                                    AnimationCrop(
+                                        x = 0,
+                                        y = 0,
+                                        width = metadata.width.coerceIn(1, 16_384),
+                                        height = metadata.height.coerceIn(1, 16_384),
+                                    )
+                                } else {
+                                    null
+                                },
+                            ),
+                        )
+                    }
                 },
             )
             Text("启用矩形裁剪")
@@ -291,11 +341,38 @@ fun GifConversionConfigSection(
                 },
             ) { Text("使用完整画面") }
         }
+        if (sourceMetadata == null) {
+            Text(
+                "读取源尺寸后才能启用裁剪。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
         config.crop?.let { crop ->
-            IntegerField("X", crop.x, 0..16_384) { onConfigChange(config.copy(crop = crop.copy(x = it))) }
-            IntegerField("Y", crop.y, 0..16_384) { onConfigChange(config.copy(crop = crop.copy(y = it))) }
-            IntegerField("裁剪宽度", crop.width, 1..16_384) { onConfigChange(config.copy(crop = crop.copy(width = it))) }
-            IntegerField("裁剪高度", crop.height, 1..16_384) { onConfigChange(config.copy(crop = crop.copy(height = it))) }
+            IntegerField(
+                "X",
+                crop.x,
+                0..16_384,
+                onValidityChange = { reportFieldValidity("X", it) },
+            ) { onConfigChange(config.copy(crop = crop.copy(x = it))) }
+            IntegerField(
+                "Y",
+                crop.y,
+                0..16_384,
+                onValidityChange = { reportFieldValidity("Y", it) },
+            ) { onConfigChange(config.copy(crop = crop.copy(y = it))) }
+            IntegerField(
+                "裁剪宽度",
+                crop.width,
+                1..16_384,
+                onValidityChange = { reportFieldValidity("裁剪宽度", it) },
+            ) { onConfigChange(config.copy(crop = crop.copy(width = it))) }
+            IntegerField(
+                "裁剪高度",
+                crop.height,
+                1..16_384,
+                onValidityChange = { reportFieldValidity("裁剪高度", it) },
+            ) { onConfigChange(config.copy(crop = crop.copy(height = it))) }
         }
 
         Text("帧率", style = MaterialTheme.typography.labelLarge)
@@ -331,6 +408,7 @@ fun GifConversionConfigSection(
                 value = config.fps,
                 valueRange = 1.0..240.0,
                 onValueChange = { onConfigChange(config.copy(fps = it)) },
+                onValidityChange = { reportFieldValidity("自定义帧率", it) },
             )
         }
 
@@ -344,7 +422,12 @@ fun GifConversionConfigSection(
                 )
             }
         }
-        IntegerField("自定义颜色数", config.colors, 2..256) { onConfigChange(config.copy(colors = it)) }
+        IntegerField(
+            "自定义颜色数",
+            config.colors,
+            2..256,
+            onValidityChange = { reportFieldValidity("自定义颜色数", it) },
+        ) { onConfigChange(config.copy(colors = it)) }
 
         Text("抖动算法（GIF）", style = MaterialTheme.typography.labelLarge)
         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -386,7 +469,12 @@ fun GifConversionConfigSection(
             Text("MP4 容器不支持无限循环；宽高与裁剪尺寸需为偶数，自定义次数会重复编码片段。", style = MaterialTheme.typography.bodySmall)
         }
         if (config.loopMode == AnimationLoopMode.CUSTOM) {
-            IntegerField("总播放次数", config.loopCount, 1..65_535) {
+            IntegerField(
+                "总播放次数",
+                config.loopCount,
+                1..65_535,
+                onValidityChange = { reportFieldValidity("总播放次数", it) },
+            ) {
                 onConfigChange(config.copy(loopCount = it))
             }
         }
@@ -406,6 +494,7 @@ fun GifConversionConfigSection(
             value = config.speed,
             valueRange = 0.1..10.0,
             onValueChange = { onConfigChange(config.copy(speed = it)) },
+            onValidityChange = { reportFieldValidity("自定义速度", it) },
         )
 
         if (sequenceOutputs.size > 1) {
@@ -446,7 +535,12 @@ fun GifConversionConfigSection(
                     }
                 }
             }
-            IntegerField("每帧时长（毫秒）", config.frameDurationMillis.toInt(), 1..60_000) {
+            IntegerField(
+                "每帧时长（毫秒）",
+                config.frameDurationMillis.toInt(),
+                1..60_000,
+                onValidityChange = { reportFieldValidity("每帧时长（毫秒）", it) },
+            ) {
                 onConfigChange(config.copy(frameDurationMillis = it.toLong()))
             }
         }
@@ -459,9 +553,16 @@ private fun DecimalField(
     value: Double?,
     valueRange: ClosedFloatingPointRange<Double>,
     onValueChange: (Double) -> Unit,
+    onValidityChange: (Boolean) -> Unit = {},
 ) {
     var text by remember(label) { mutableStateOf(value?.let(::formatInputNumber).orEmpty()) }
     var invalid by remember(label) { mutableStateOf(false) }
+    DisposableEffect(label) {
+        onDispose { onValidityChange(false) }
+    }
+    LaunchedEffect(invalid) {
+        onValidityChange(invalid)
+    }
     LaunchedEffect(value) {
         if (text.toDoubleOrNull() != value) text = value?.let(::formatInputNumber).orEmpty()
         invalid = false
@@ -487,10 +588,17 @@ private fun IntegerField(
     label: String,
     value: Int,
     valueRange: IntRange,
+    onValidityChange: (Boolean) -> Unit = {},
     onValueChange: (Int) -> Unit,
 ) {
     var text by remember(label) { mutableStateOf(value.toString()) }
     var invalid by remember(label) { mutableStateOf(false) }
+    DisposableEffect(label) {
+        onDispose { onValidityChange(false) }
+    }
+    LaunchedEffect(invalid) {
+        onValidityChange(invalid)
+    }
     LaunchedEffect(value) {
         if (text.toIntOrNull() != value) text = value.toString()
         invalid = false

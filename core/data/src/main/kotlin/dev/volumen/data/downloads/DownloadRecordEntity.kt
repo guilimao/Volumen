@@ -1,6 +1,7 @@
 package dev.volumen.data.downloads
 
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.ColumnInfo
 import androidx.room.PrimaryKey
 import dev.volumen.model.DownloadOutput
@@ -12,7 +13,14 @@ import dev.volumen.model.DownloadTask
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 
-@Entity(tableName = "downloads")
+@Entity(
+    tableName = "downloads",
+    indices = [
+        Index(value = ["status"]),
+        Index(value = ["createdAtEpochMs"]),
+        Index(value = ["extractor"]),
+    ],
+)
 data class DownloadRecordEntity(
     @PrimaryKey val id: String,
     val url: String,
@@ -44,7 +52,7 @@ data class DownloadRecordEntity(
     val createdAtEpochMs: Long,
     val completedAtEpochMs: Long?,
 ) {
-    fun toDomain(): DownloadTask = DownloadTask(
+    fun toDomain(liveProgress: DownloadProgressEntity? = null): DownloadTask = DownloadTask(
         id = id,
         request = DownloadRequest(
             url = url,
@@ -64,12 +72,12 @@ data class DownloadRecordEntity(
         status = DownloadStatus.valueOf(status),
         progress = DownloadProgress(
             taskId = id,
-            downloadedBytes = downloadedBytes,
-            totalBytes = totalBytes,
-            speedBytesPerSecond = speedBytesPerSecond,
-            etaSeconds = etaSeconds,
-            fragmentIndex = fragmentIndex,
-            fragmentCount = fragmentCount,
+            downloadedBytes = liveProgress?.downloadedBytes ?: downloadedBytes,
+            totalBytes = liveProgress?.totalBytes ?: totalBytes,
+            speedBytesPerSecond = liveProgress?.speedBytesPerSecond ?: speedBytesPerSecond,
+            etaSeconds = liveProgress?.etaSeconds ?: etaSeconds,
+            fragmentIndex = liveProgress?.fragmentIndex ?: fragmentIndex,
+            fragmentCount = liveProgress?.fragmentCount ?: fragmentCount,
         ),
         outputName = outputName,
         outputUri = outputUri,

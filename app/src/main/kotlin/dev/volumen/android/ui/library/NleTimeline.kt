@@ -220,6 +220,27 @@ fun NleProject.splitClipAt(clipId: String, timelinePositionMs: Long): NleProject
     return copy(clips = clips.flatMap { replacements[it.id] ?: listOf(it) })
 }
 
+/** Returns whether [splitClipAt] would split [clipId] at this timeline position. */
+fun NleProject.canSplitClipAt(clipId: String, timelinePositionMs: Long): Boolean {
+    val target = clip(clipId) ?: return false
+    val linkGroupId = target.linkGroupId
+    val linkedClips = if (linkGroupId == null) {
+        listOf(target)
+    } else {
+        clips.filter { it.linkGroupId == linkGroupId }
+    }
+    return linkedClips.all { clip ->
+        val relativeOffsetMs = clip.timelineStartMs - target.timelineStartMs
+        if (relativeOffsetMs > 0L && timelinePositionMs > Long.MAX_VALUE - relativeOffsetMs) {
+            return@all false
+        }
+        if (relativeOffsetMs < 0L && timelinePositionMs < Long.MIN_VALUE - relativeOffsetMs) {
+            return@all false
+        }
+        splitSourcePosition(clip, timelinePositionMs + relativeOffsetMs) != null
+    }
+}
+
 fun NleProject.deleteClip(clipId: String): NleProject {
     if (clip(clipId) == null) return this
     return copy(clips = clips.filterNot { it.id == clipId })

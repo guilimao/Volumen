@@ -1,5 +1,7 @@
 package dev.volumen.android.ui.library
 
+import dev.volumen.converter.GifOptions
+
 enum class ConversionAction(val label: String) {
     COMPRESS("压缩"),
     TRANSCODE("转码"),
@@ -28,3 +30,18 @@ data class ConversionUiState(
     val error: String? = null,
     val completedTaskId: String? = null,
 )
+
+/**
+ * Resolves GIF options from either the advanced config or the legacy flat fields. The legacy
+ * fields have no independent height, so the square [ConversionConfig.gifWidth] applies to both
+ * bounds. Advanced configs always take precedence.
+ */
+internal fun ConversionConfig.toGifOptions(): GifOptions =
+    gifConfig?.toGifOptions() ?: GifConversionConfig(
+        fullRange = false,
+        durationSeconds = gifSeconds,
+        nativeResolution = gifNativeResolution,
+        nativeFrameRate = gifNativeFrameRate,
+        maxSize = gifWidth,
+        fps = gifFps.toDouble(),
+    ).toGifOptions()

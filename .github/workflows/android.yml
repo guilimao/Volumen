@@ -28,6 +28,8 @@ jobs:
         run: sdkmanager 'platforms;android-36' 'build-tools;36.0.0'
       - name: Lint and unit tests
         run: ./gradlew --no-daemon lintDebug testDebugUnitTest
+      - name: Python bridge tests
+        run: python3 -m unittest discover -s core/ytdlp/src/test/python -p 'test_*.py'
       - name: Build debug APK
         run: ./gradlew --no-daemon assembleDebug
       - uses: actions/upload-artifact@v4

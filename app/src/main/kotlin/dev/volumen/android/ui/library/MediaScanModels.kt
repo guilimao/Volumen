@@ -42,17 +42,50 @@ object MediaLibraryPermissions {
         permissionRevision.update { it + 1 }
     }
 
+    private fun granted(context: Context, permission: String): Boolean =
+        ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+
+    /**
+     * True when the app can read at least part of the shared media store. Own MediaStore.Downloads
+     * rows are always visible; on Android 14+ partial visual access (READ_MEDIA_VISUAL_USER_SELECTED)
+     * counts as visual access even when full image/video permissions were not granted.
+     */
+    fun canScan(context: Context): Boolean = when {
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE ->
+            granted(context, Manifest.permission.READ_MEDIA_IMAGES) ||
+                granted(context, Manifest.permission.READ_MEDIA_VIDEO) ||
+                granted(context, Manifest.permission.READ_MEDIA_AUDIO) ||
+                granted(context, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU ->
+            granted(context, Manifest.permission.READ_MEDIA_IMAGES) ||
+                granted(context, Manifest.permission.READ_MEDIA_VIDEO) ||
+                granted(context, Manifest.permission.READ_MEDIA_AUDIO)
+        else -> granted(context, Manifest.permission.READ_EXTERNAL_STORAGE)
+    }
+
+    /** Ungranted permissions to request; empty is not required for scanning if [canScan] is true. */
     fun missing(context: Context): Array<String> {
         val required = when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> listOf(
+                Manifest.permission.READ_MEDIA_IMAGES,
+                Manifest.permission.READ_MEDIA_VIDEO,
+                Manifest.permission.READ_MEDIA_AUDIO,
+                Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED,
+            )
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> listOf(
                 Manifest.permission.READ_MEDIA_IMAGES,
                 Manifest.permission.READ_MEDIA_VIDEO,
                 Manifest.permission.READ_MEDIA_AUDIO,
             )
+            // Android 8/9 also need write access to publish into the public Download folder.
+            Build.VERSION.SDK_INT <= Build.VERSION_CODES.P -> listOf(
+                Manifest.permission.READ_EXTERNAL_STORAGE,
+                Manifest.permission.WRITE_EXTERNAL_STORAGE,
+            )
             else -> listOf(Manifest.permission.READ_EXTERNAL_STORAGE)
         }
         return required.filterTo(ArrayList(required.size)) { permission ->
-            ContextCompat.checkSelfPermission(context, permission) != PackageManager.PERMISSION_GRANTED
+            !granted(context, permission)
         }.toTypedArray()
     }
 }

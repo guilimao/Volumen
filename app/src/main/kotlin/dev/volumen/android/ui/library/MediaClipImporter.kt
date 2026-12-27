@@ -22,6 +22,8 @@ import kotlinx.coroutines.withContext
 internal object MediaClipImporter {
     private const val TAG = "MediaClipImporter"
     private const val IMPORT_DIRECTORY = "nle-import"
+    private const val MAX_IMPORT_BYTES = 2L * 1024 * 1024 * 1024
+    private const val MIN_FREE_BYTES = 32L * 1024 * 1024
     private val SAFE_EXTENSION = Regex("[a-z0-9]{1,8}")
 
     suspend fun import(context: Context, uris: List<Uri>): List<NleMediaSource> = withContext(Dispatchers.IO) {
@@ -34,7 +36,7 @@ internal object MediaClipImporter {
     }
 
     fun cleanup(context: Context) {
-        importDirectory(context).deleteRecursively()
+        runCatching { importDirectory(context).deleteRecursively() }
     }
 
     private suspend fun importOne(context: Context, uri: Uri): NleMediaSource? {
@@ -77,8 +79,20 @@ internal object MediaClipImporter {
     }
 
     private suspend fun copyToCache(context: Context, uri: Uri, destination: File) {
+        currentCoroutineContext().ensureActive()
+        val knownSize = queryContentSize(context, uri)
+        if (knownSize != null && knownSize > MAX_IMPORT_BYTES) {
+            throw IOException("Media file is too large to import")
+        }
+        if (knownSize != null) {
+            val usableSpace = destination.parentFile?.usableSpace ?: Long.MAX_VALUE
+            if (usableSpace < knownSize + MIN_FREE_BYTES) {
+                throw IOException("Not enough free space to import media")
+            }
+        }
         val input = context.contentResolver.openInputStream(uri)
             ?: throw IOException("Unable to open media URI")
+        var totalBytes = 0L
         input.use { source ->
             destination.outputStream().use { output ->
                 val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
@@ -86,6 +100,10 @@ internal object MediaClipImporter {
                     currentCoroutineContext().ensureActive()
                     val count = source.read(buffer)
                     if (count < 0) break
+                    totalBytes += count
+                    if (totalBytes > MAX_IMPORT_BYTES) {
+                        throw IOException("Media file is too large to import")
+                    }
                     output.write(buffer, 0, count)
                 }
             }
@@ -93,6 +111,28 @@ internal object MediaClipImporter {
         if (!destination.isFile || destination.length() <= 0L) {
             throw IOException("Media URI produced an empty file")
         }
+    }
+
+    private fun queryContentSize(context: Context, uri: Uri): Long? {
+        val fromColumns = runCatching {
+            context.contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.SIZE),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                if (!cursor.moveToFirst()) return@use null
+                val index = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (index < 0 || cursor.isNull(index)) null else cursor.getLong(index)
+            }
+        }.getOrNull()
+        if (fromColumns != null && fromColumns >= 0L) return fromColumns
+        return runCatching {
+            context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { descriptor ->
+                descriptor.length.takeIf { it >= 0L }
+            }
+        }.getOrNull()
     }
 
     private fun readMetadata(file: File): ClipMetadata {

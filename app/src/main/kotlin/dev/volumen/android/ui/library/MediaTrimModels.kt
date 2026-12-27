@@ -139,7 +139,16 @@ fun List<TrimSegment>.moved(segmentId: String, targetIndex: Int): List<TrimSegme
     return toMutableList().apply { add(toIndex, removeAt(fromIndex)) }
 }
 
-/** Splits only when both resulting pieces satisfy the editor's minimum duration. */
+/** True when splitting at [sourcePositionMs] leaves both pieces at least the output minimum. */
+fun TrimSegment.canSplitAtSourcePosition(sourcePositionMs: Long): Boolean {
+    if (sourcePositionMs <= sourceStartMs || sourcePositionMs >= sourceEndMs) return false
+    val first = copy(sourceEndMs = sourcePositionMs)
+    val second = copy(sourceStartMs = sourcePositionMs)
+    return first.outputDurationMs >= MEDIA_TRIM_MIN_SEGMENT_MS &&
+        second.outputDurationMs >= MEDIA_TRIM_MIN_SEGMENT_MS
+}
+
+/** Splits only when both resulting pieces satisfy the editor's minimum output duration. */
 fun List<TrimSegment>.splitAtSourcePosition(
     segmentId: String,
     sourcePositionMs: Long,
@@ -147,11 +156,7 @@ fun List<TrimSegment>.splitAtSourcePosition(
     val index = indexOfFirst { it.id == segmentId }
     if (index < 0) return null
     val segment = this[index]
-    if (sourcePositionMs - segment.sourceStartMs < MEDIA_TRIM_MIN_SEGMENT_MS ||
-        segment.sourceEndMs - sourcePositionMs < MEDIA_TRIM_MIN_SEGMENT_MS
-    ) {
-        return null
-    }
+    if (!segment.canSplitAtSourcePosition(sourcePositionMs)) return null
     val first = segment.copy(id = "${segment.id}-a", sourceEndMs = sourcePositionMs)
     val second = segment.copy(id = "${segment.id}-b", sourceStartMs = sourcePositionMs)
     return toMutableList().apply {

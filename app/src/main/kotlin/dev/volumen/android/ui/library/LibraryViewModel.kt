@@ -13,10 +13,12 @@ import dev.volumen.model.DownloadStatus
 import dev.volumen.model.DownloadTask
 import javax.inject.Inject
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -24,6 +26,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.withContext
 
 @HiltViewModel
 class LibraryViewModel @Inject constructor(
@@ -33,23 +36,30 @@ class LibraryViewModel @Inject constructor(
     private val settingsRepository: SettingsRepository,
     private val scanner: MediaLibraryScanner,
 ) : ViewModel() {
-    val completed: StateFlow<List<DownloadTask>> = repository.observeLibraryTasks()
+    private val libraryTasks = repository.observeLibraryTasks()
         .map { tasks ->
             tasks.filter { it.status == DownloadStatus.COMPLETED }
                 .map { it.withLegacyOutput() }
         }
         .distinctUntilChanged()
-        .map { tasks ->
+
+    val completed: StateFlow<List<DownloadTask>> = combine(
+        libraryTasks,
+        settingsRepository.settings.map { it.saveFolder }.distinctUntilChanged(),
+    ) { tasks, saveFolder ->
+        withContext(Dispatchers.IO) {
             tasks.map { task ->
                 // Records created by the scanner/converters already carry a usable URI.
-                // Keep filename repair for legacy yt-dlp records whose stored URI may be stale.
+                // Keep filename repair for legacy yt-dlp records whose stored URI may be stale,
+                // restricted to the current save folder so same-named files elsewhere are ignored.
                 if (task.hasTrustedOutputUris()) {
                     task
                 } else {
-                    LibraryMediaResolver.resolveTask(context, task)
+                    LibraryMediaResolver.resolveTask(context, task, saveFolder)
                 }
             }
         }
+    }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
     val conversionState = conversionRepository.state
     private val _scanState = MutableStateFlow(MediaScanState())
@@ -76,6 +86,20 @@ class LibraryViewModel @Inject constructor(
         }
     }
 
+    /**
+     * Triggers a scan only when the current save folder has not already been scanned successfully
+     * and no scan is running, so the initial ViewModel scan and the screen's first composition do
+     * not race into two back-to-back scans.
+     */
+    fun scanIfNeeded() {
+        viewModelScope.launch {
+            val folder = settingsRepository.settings.first().saveFolder
+            val state = _scanState.value
+            if (state.running || (state.saveFolder == folder && state.lastResult != null)) return@launch
+            scan(folder)
+        }
+    }
+
     private suspend fun scan(folder: String) {
         if (!scanMutex.tryLock()) {
             // A settings change during enumeration must not be dropped.
@@ -98,8 +122,7 @@ class LibraryViewModel @Inject constructor(
     }
 
     private suspend fun scanLocked(folder: String) {
-        val missingPermissions = MediaLibraryPermissions.missing(context)
-        if (missingPermissions.isNotEmpty()) {
+        if (!MediaLibraryPermissions.canScan(context)) {
             _scanState.update {
                 it.copy(
                     running = false,
@@ -137,13 +160,12 @@ class LibraryViewModel @Inject constructor(
         viewModelScope.launch { repository.delete(taskId) }
     }
 
-    fun convert(task: DownloadTask, output: DownloadOutput, action: ConversionAction, config: ConversionConfig) {
+    fun convert(task: DownloadTask, output: DownloadOutput, action: ConversionAction, config: ConversionConfig): Boolean =
         convert(task, listOf(output), action, config)
-    }
 
-    fun convert(task: DownloadTask, outputs: List<DownloadOutput>, action: ConversionAction, config: ConversionConfig) {
+    /** Returns false when a conversion is already running, so the UI keeps its current selection. */
+    fun convert(task: DownloadTask, outputs: List<DownloadOutput>, action: ConversionAction, config: ConversionConfig): Boolean =
         conversionRepository.start(task, outputs, action, config)
-    }
 
     suspend fun probeGifMetadata(output: DownloadOutput): MediaMetadata? =
         conversionRepository.probeGifMetadata(output)

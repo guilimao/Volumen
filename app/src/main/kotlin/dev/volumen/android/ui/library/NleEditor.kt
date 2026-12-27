@@ -148,14 +148,16 @@ private fun NleEditorContent(
     var snappingEnabled by rememberSaveable { mutableStateOf(true) }
     var pixelsPerMs by rememberSaveable { mutableStateOf(0.055f) }
     var showExportPanel by remember { mutableStateOf(true) }
-    var textTarget by remember { mutableStateOf<Pair<MediaCanvasItem?, CanvasPoint?>?>(null) }
+    var textTarget by remember { mutableStateOf<CanvasTextTarget?>(null) }
     val importLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments(),
     ) { uris ->
         if (uris.isNotEmpty()) viewModel.importClips(uris)
     }
     val dismissEditor: () -> Unit = {
-        if (export.running) viewModel.cancelExport() else onDismiss()
+        // Best-effort cancel; back must always leave the editor even while publishing.
+        if (export.running) viewModel.cancelExport()
+        onDismiss()
     }
 
     LaunchedEffect(export.phase, export.outputUri, export.error) {
@@ -238,7 +240,14 @@ private fun NleEditorContent(
                             player = player,
                             enabled = editingEnabled && mode == NleEditorMode.CANVAS,
                             modifier = Modifier.fillMaxWidth().height(previewHeight),
-                            onAddTextAt = { textTarget = null to it },
+                            onAddTextAt = { point ->
+                                viewModel.pausePreview()
+                                textTarget = CanvasTextTarget(
+                                    existingItem = null,
+                                    position = point,
+                                    startMs = state.playheadTimelineMs,
+                                )
+                            },
                             viewModel = viewModel,
                         )
                         NlePlaybackControls(
@@ -333,7 +342,14 @@ private fun NleEditorContent(
                                                 onUpdateDraft = viewModel::updateCanvasItemDraft,
                                                 onEndEdit = viewModel::endCanvasEdit,
                                                 onDelete = viewModel::deleteCanvasItem,
-                                                onEditText = { textTarget = it to null },
+                                                onEditText = { item ->
+                                                    viewModel.pausePreview()
+                                                    textTarget = CanvasTextTarget(
+                                                        existingItem = item,
+                                                        position = null,
+                                                        startMs = item.startMs,
+                                                    )
+                                                },
                                             )
                                         }
                                     }
@@ -370,7 +386,7 @@ private fun NleEditorContent(
         if (showExportPanel && export.phase != MediaTrimPhase.IDLE) {
             NleExportPanel(
                 export = export,
-                onExport = viewModel::export,
+                onExport = viewModel::retryExport,
                 onCancel = viewModel::cancelExport,
                 onOpen = { openNleResult(context, export.outputUri) },
                 onDismiss = { showExportPanel = false },
@@ -379,14 +395,19 @@ private fun NleEditorContent(
         }
     }
 
-    textTarget?.let { (existingItem, position) ->
+    textTarget?.let { target ->
         MediaCanvasTextDialog(
             state = state,
-            existingItem = existingItem,
-            position = position,
+            existingItem = target.existingItem,
+            position = target.position,
+            startMs = target.startMs,
             onDismiss = { textTarget = null },
             onConfirm = { item ->
-                if (existingItem == null) viewModel.addCanvasItem(item) else viewModel.updateCanvasItem(item)
+                if (target.existingItem == null) {
+                    viewModel.addCanvasItem(item)
+                } else {
+                    viewModel.updateCanvasItem(item)
+                }
                 textTarget = null
             },
         )
@@ -973,9 +994,8 @@ private fun NleExportPanel(
                         )
                         TextButton(
                             onClick = onCancel,
-                            enabled = export.phase != MediaTrimPhase.PUBLISHING,
                         ) {
-                            Text("取消")
+                            Text("取消导出")
                         }
                     }
                 }

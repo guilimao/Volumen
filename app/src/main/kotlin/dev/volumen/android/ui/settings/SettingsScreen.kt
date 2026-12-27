@@ -1,5 +1,6 @@
 package dev.volumen.android.ui.settings
 
+import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -31,6 +32,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -53,7 +55,13 @@ fun SettingsScreen(viewModel: SettingsViewModel = hiltViewModel()) {
     val galleryDlUpdateState by viewModel.galleryDlUpdateState.collectAsStateWithLifecycle()
     val galleryDlVersion by viewModel.galleryDlVersion.collectAsStateWithLifecycle()
     val installedGalleryDlVersions by viewModel.installedGalleryDlVersions.collectAsStateWithLifecycle()
+    val context = LocalContext.current
     val uriHandler = LocalUriHandler.current
+    val openLink: (String) -> Unit = { url ->
+        runCatching { uriHandler.openUri(url) }.onFailure {
+            Toast.makeText(context, "无法打开链接", Toast.LENGTH_SHORT).show()
+        }
+    }
     val busy = updateState is RuntimeUpdateState.Checking ||
         updateState is RuntimeUpdateState.Downloading ||
         updateState is RuntimeUpdateState.Installing
@@ -250,12 +258,12 @@ fun SettingsScreen(viewModel: SettingsViewModel = hiltViewModel()) {
                         "Volumen 通过 yt-dlp 访问其支持的平台。请遵守目标网站条款与当地法律，仅下载你拥有权利或已获授权的内容。",
                         style = MaterialTheme.typography.bodyMedium,
                     )
-                    LinkRow("GitHub 仓库", "https://github.com/guilimao/Volumen", uriHandler::openUri)
-                    LinkRow("yt-dlp（Unlicense）", "https://github.com/yt-dlp/yt-dlp", uriHandler::openUri)
-                    LinkRow("Chaquopy（MIT）", "https://chaquo.com/chaquopy/license/", uriHandler::openUri)
-                    LinkRow("QuickJS（MIT）", "https://bellard.org/quickjs/", uriHandler::openUri)
-                    LinkRow("FFmpeg（LGPL）", "https://ffmpeg.org/legal.html", uriHandler::openUri)
-                    LinkRow("gallery-dl（GPL-2.0）", "https://github.com/mikf/gallery-dl", uriHandler::openUri)
+                    LinkRow("GitHub 仓库", "https://github.com/guilimao/Volumen", openLink)
+                    LinkRow("yt-dlp（Unlicense）", "https://github.com/yt-dlp/yt-dlp", openLink)
+                    LinkRow("Chaquopy（MIT）", "https://chaquo.com/chaquopy/license/", openLink)
+                    LinkRow("QuickJS（MIT）", "https://bellard.org/quickjs/", openLink)
+                    LinkRow("FFmpeg（LGPL）", "https://ffmpeg.org/legal.html", openLink)
+                    LinkRow("gallery-dl（GPL-2.0）", "https://github.com/mikf/gallery-dl", openLink)
                     Text(
                         "应用不绕过 DRM，不提供 cookies 浏览器导入，也不会在运行时下载并执行原生代码。",
                         style = MaterialTheme.typography.bodySmall,

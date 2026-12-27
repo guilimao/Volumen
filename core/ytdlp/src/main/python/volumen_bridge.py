@@ -6,7 +6,9 @@ sys.modules cache takes precedence over sys.path after a runtime update.
 
 import importlib
 import concurrent.futures
+from contextlib import contextmanager
 import json
+import logging
 import math
 import os
 import re
@@ -17,8 +19,64 @@ from urllib.parse import urlparse
 
 _ACTIVE_ARCHIVE = None
 _ACTIVE_GALLERY_DL_PATH = None
-_SELECTED_GALLERY_DL_PATH = None
 _ACTIVATION_LOCK = threading.RLock()
+
+
+class _ReadWriteLock:
+    """Reader/writer lock: yt-dlp operations run concurrently, runtime switches are exclusive."""
+
+    def __init__(self):
+        self._condition = threading.Condition(threading.Lock())
+        self._readers = 0
+        self._writer = False
+        self._waiting_writers = 0
+
+    @contextmanager
+    def read_lock(self):
+        with self._condition:
+            while self._writer or self._waiting_writers > 0:
+                self._condition.wait()
+            self._readers += 1
+        try:
+            yield
+        finally:
+            with self._condition:
+                self._readers -= 1
+                if self._readers == 0:
+                    self._condition.notify_all()
+
+    @contextmanager
+    def write_lock(self):
+        with self._condition:
+            self._waiting_writers += 1
+            try:
+                while self._writer or self._readers > 0:
+                    self._condition.wait()
+                self._writer = True
+            finally:
+                self._waiting_writers -= 1
+        try:
+            yield
+        finally:
+            with self._condition:
+                self._writer = False
+                self._condition.notify_all()
+
+    def downgrade_write_to_read(self):
+        """Called while holding write_lock: keeps a read slot when the writer releases."""
+        with self._condition:
+            if not self._writer:
+                raise RuntimeError("downgrade requires the write lock")
+            self._readers += 1
+
+    def release_downgraded_read(self):
+        with self._condition:
+            self._readers -= 1
+            if self._readers == 0:
+                self._condition.notify_all()
+
+
+_YTDLP_LOCK = _ReadWriteLock()
 _GALLERY_LOCK = threading.RLock()
 
 
@@ -47,6 +105,25 @@ def _cancelled(token):
         return False
 
 
+def _check_cancelled(token):
+    if token and _cancelled(token):
+        raise RuntimeError("__VOLUMEN_CANCELLED__")
+
+
+class _LogCapture(logging.Handler):
+    def __init__(self):
+        logging.Handler.__init__(self, level=logging.WARNING)
+        self.messages = []
+
+    def emit(self, record):
+        try:
+            message = record.getMessage()
+        except Exception:
+            message = str(record.msg)
+        if message:
+            self.messages.append(message)
+
+
 def _activate(archive_path):
     global _ACTIVE_ARCHIVE
     archive_path = os.path.abspath(archive_path)
@@ -71,13 +148,27 @@ def _activate(archive_path):
         return yt_dlp
 
 
-def _select_gallery_runtime(runtime_path):
-    global _SELECTED_GALLERY_DL_PATH
-    _SELECTED_GALLERY_DL_PATH = os.path.abspath(runtime_path) if runtime_path else None
+@contextmanager
+def _ytdlp_runtime(archive_path):
+    """Holds a shared yt-dlp lock, switching archives under an exclusive lock when needed."""
+    target = os.path.abspath(archive_path)
+    with _YTDLP_LOCK.read_lock():
+        if _ACTIVE_ARCHIVE == target and "yt_dlp" in sys.modules:
+            yield _activate(target)
+            return
+    with _YTDLP_LOCK.write_lock():
+        module = _activate(target)
+        # Downgrade atomically so concurrent operations can proceed while the selected runtime
+        # cannot be switched until this operation finishes.
+        _YTDLP_LOCK.downgrade_write_to_read()
+    try:
+        yield module if _ACTIVE_ARCHIVE != target else _activate(target)
+    finally:
+        _YTDLP_LOCK.release_downgraded_read()
 
 
 def _activate_gallery_dl(runtime_path):
-    global _ACTIVE_GALLERY_DL_PATH, _SELECTED_GALLERY_DL_PATH
+    global _ACTIVE_GALLERY_DL_PATH
     runtime_path = os.path.abspath(runtime_path) if runtime_path else None
     with _ACTIVATION_LOCK:
         if runtime_path == _ACTIVE_GALLERY_DL_PATH and "gallery_dl" in sys.modules:
@@ -93,7 +184,6 @@ def _activate_gallery_dl(runtime_path):
         if runtime_path:
             sys.path.insert(0, runtime_path)
         _ACTIVE_GALLERY_DL_PATH = runtime_path
-        _SELECTED_GALLERY_DL_PATH = runtime_path
         importlib.invalidate_caches()
 
         import gallery_dl
@@ -103,7 +193,6 @@ def _activate_gallery_dl(runtime_path):
 
 
 def _runtime_options(options):
-    _select_gallery_runtime(options.get("gallery_dl_path"))
     runtime = {}
     if options.get("quickjs_path"):
         runtime["quickjs"] = {"path": options["quickjs_path"]}
@@ -263,25 +352,52 @@ def _needs_gallery_discovery(info):
     return not any(_has_codec(item, "audio_codec") for item in formats)
 
 
+_URL_IN_ERROR = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
+_STATUS_PATTERNS = {
+    code: re.compile(
+        rf"(?:(?:http(?:\s+error)?|status(?:\s+code)?|error|failed|returned|responded)"
+        rf"\s*(?:with|code|:|=|-)?\s*['\"(]?\s*{code}\b"
+        rf"|(?:['\"(]\s*|\b){code}\s*[:=-]?\s*"
+        rf"(?:forbidden|unauthorized|not found|too many requests|client error|access denied|rate limit))"
+    )
+    for code in ("401", "403", "404", "429")
+}
+_GEO_PATTERN = re.compile(
+    r"(?:geo[- ]?(?:restricted|blocked|location|targeted)|"
+    r"(?:not |un)?available (?:in|from) your (?:country|region|location)|"
+    r"(?:blocked|restricted) (?:in|from) your (?:country|region|location)|"
+    r"region[- ]?(?:locked|restricted|blocked)|country[- ]?(?:blocked|restricted)|"
+    r"地区)"
+)
+_DRM_PATTERN = re.compile(r"\bdrm\b|protected content|digital rights management")
+_LOGIN_PATTERN = re.compile(r"login required|\bsign[ -]?in\b|private video|members-only|需要登录")
+
+
 def _classify_error(error):
-    text = str(error).lower()
+    # Strip URLs first so path segments such as /403 or /geocities do not
+    # get mistaken for HTTP status codes or geo restrictions.
+    text = _URL_IN_ERROR.sub(" ", str(error).lower())
     if any(value in text for value in ("no downloadable media", "no images found", "no gallery-dl extractor", "no extractor")):
         return "NO_MEDIA", "链接中没有可下载的视频、音频或图片"
     if "unsupported url" in text or "no suitable extractor" in text:
         return "UNSUPPORTED_URL", "暂不支持这个链接，请检查地址或更换平台"
     if "is live" in text or "live stream" in text or "直播" in text:
         return "LIVE_UNSUPPORTED", "暂不支持下载直播流"
-    if "drm" in text or "protected content" in text:
+    if _DRM_PATTERN.search(text):
         return "DRM_UNSUPPORTED", "该内容受 DRM 保护，无法下载"
-    if any(value in text for value in ("login required", "sign in", "private video", "members-only", "需要登录")):
+    if _LOGIN_PATTERN.search(text):
         return "LOGIN_REQUIRED", "该内容需要登录或会员权限，当前无法访问"
-    if any(value in text for value in ("429", "too many requests", "rate limit")):
+    if _STATUS_PATTERNS["429"].search(text) or any(
+        value in text for value in ("too many requests", "rate limit", "ratelimit", "throttl")
+    ):
         return "RATE_LIMITED", "请求过于频繁，请稍后再试"
-    if any(value in text for value in ("401", "403", "forbidden", "access denied")):
+    if _STATUS_PATTERNS["401"].search(text) or _STATUS_PATTERNS["403"].search(text) or any(
+        value in text for value in ("forbidden", "access denied", "unauthorized")
+    ):
         return "ACCESS_DENIED", "平台拒绝了访问，可能是链接失效或权限不足"
-    if "404" in text or "not found" in text:
+    if _STATUS_PATTERNS["404"].search(text) or "not found" in text:
         return "NOT_FOUND", "没有找到对应内容，链接可能已删除"
-    if any(value in text for value in ("geo", "region", "country", "地区")):
+    if _GEO_PATTERN.search(text):
         return "GEO_RESTRICTED", "该内容受地区限制，当前网络无法访问"
     if any(value in text for value in ("timed out", "timeout", "超时")):
         return "TIMEOUT", "连接超时，请检查网络后重试"
@@ -352,7 +468,11 @@ def _media_info(info):
 
 def inspect(options_json):
     options = json.loads(options_json)
-    _select_gallery_runtime(options.get("gallery_dl_path"))
+    with _ytdlp_runtime(options["archive_path"]):
+        return _inspect_locked(options)
+
+
+def _inspect_locked(options):
     yt_dlp = _activate(options["archive_path"])
     task_id = "inspect"
     opts = _runtime_options(options)
@@ -373,7 +493,9 @@ def inspect(options_json):
 
 def _merge_media_info(yt_info, gallery_info):
     merged = dict(yt_info)
-    items = list(yt_info.get("items") or []) + list(gallery_info.get("items") or [])
+    items = _dedupe_media_items(
+        list(yt_info.get("items") or []) + list(gallery_info.get("items") or []),
+    )
     merged["items"] = items
     merged["engine"] = "yt-dlp + gallery-dl"
     if not yt_info.get("formats") and yt_info.get("kind") not in ("IMAGE", "GIF"):
@@ -383,16 +505,44 @@ def _merge_media_info(yt_info, gallery_info):
     return merged
 
 
+def _dedupe_media_items(items):
+    """Both engines can discover the same direct image/GIF; keep one stable item per URL."""
+    result = []
+    seen_urls = set()
+    seen_ids = set()
+    for item in items:
+        url = item.get("url") if isinstance(item.get("url"), str) else ""
+        if url and url in seen_urls:
+            continue
+        item = dict(item)
+        item_id = str(item.get("id") or "")
+        if item_id in seen_ids:
+            suffix = 2
+            candidate = f"{item_id}#{suffix}"
+            while candidate in seen_ids:
+                suffix += 1
+                candidate = f"{item_id}#{suffix}"
+            item["id"] = candidate
+            item_id = candidate
+        if url:
+            seen_urls.add(url)
+        seen_ids.add(item_id)
+        result.append(item)
+    return result
+
+
 def inspect_media(options_json):
     options = json.loads(options_json)
+    gallery_dl_path = options.get("gallery_dl_path")
     yt_error = None
     yt_info = None
     yt_payload = None
     gallery_error = None
     gallery_info = None
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+    try:
         yt_future = executor.submit(inspect, options_json)
-        gallery_future = executor.submit(_gallery_info, options["url"])
+        gallery_future = executor.submit(_gallery_info, options["url"], gallery_dl_path)
         try:
             yt_payload = yt_future.result()
             yt_info = json.loads(yt_payload)
@@ -401,45 +551,53 @@ def inspect_media(options_json):
         except Exception as error:
             yt_error = str(error)
             _emit({"type": "log", "task_id": "inspect", "level": "warning", "message": f"yt-dlp: {yt_error}"[:4000]})
+        # When yt-dlp already returned complete media there is no reason to
+        # block on gallery-dl. The gallery request is still submitted eagerly
+        # so slow yt-dlp extractions overlap with it.
+        if yt_info is not None and _has_media_result(yt_info) and not _needs_gallery_discovery(yt_info):
+            gallery_future.cancel()
+            executor.shutdown(wait=False, cancel_futures=True)
+            return yt_payload
         try:
             gallery_info = gallery_future.result()
         except Exception as error:
             gallery_error = error
-    if yt_info is not None and _has_media_result(yt_info) and not _needs_gallery_discovery(yt_info):
-        return yt_payload
-    if gallery_error is not None:
+        if gallery_error is not None:
+            if yt_info is not None and _has_media_result(yt_info):
+                return yt_payload
+            yt_code, yt_message = _classify_error(yt_error)
+            gallery_code, gallery_message = _classify_error(gallery_error)
+            if gallery_code != "EXTRACTION_FAILED" or yt_code == "EXTRACTION_FAILED":
+                code, message = gallery_code, gallery_message
+            else:
+                code, message = yt_code, yt_message
+            _raise_media_error(code, message, f"yt-dlp: {yt_error}; gallery-dl: {gallery_error}")
+        gallery_items = [
+            item for item in gallery_info.get("items") or []
+            if item.get("extension") in IMAGE_EXTENSIONS
+        ]
+        if not gallery_items:
+            if yt_info is not None and _has_media_result(yt_info):
+                return yt_payload
+            _raise_media_error("NO_MEDIA", "链接中没有可下载的视频、音频或图片", "gallery-dl returned no image items")
+        gallery_info = dict(gallery_info)
+        gallery_info["items"] = gallery_items
+        first = gallery_items[0]
+        gallery_info["kind"] = "GALLERY" if len(gallery_items) > 1 else ("GIF" if first["extension"] == "gif" else "IMAGE")
+        gallery_info["direct_url"] = first["url"] if len(gallery_items) == 1 else None
+        gallery_info["extension"] = first["extension"]
         if yt_info is not None and _has_media_result(yt_info):
-            return yt_payload
-        yt_code, yt_message = _classify_error(yt_error)
-        gallery_code, gallery_message = _classify_error(gallery_error)
-        if gallery_code != "EXTRACTION_FAILED" or yt_code == "EXTRACTION_FAILED":
-            code, message = gallery_code, gallery_message
-        else:
-            code, message = yt_code, yt_message
-        _raise_media_error(code, message, f"yt-dlp: {yt_error}; gallery-dl: {gallery_error}")
-    gallery_items = [
-        item for item in gallery_info.get("items") or []
-        if item.get("extension") in IMAGE_EXTENSIONS
-    ]
-    if not gallery_items:
-        if yt_info is not None and _has_media_result(yt_info):
-            return yt_payload
-        _raise_media_error("NO_MEDIA", "链接中没有可下载的视频、音频或图片", "gallery-dl returned no image items")
-    gallery_info = dict(gallery_info)
-    gallery_info["items"] = gallery_items
-    first = gallery_items[0]
-    gallery_info["kind"] = "GALLERY" if len(gallery_items) > 1 else ("GIF" if first["extension"] == "gif" else "IMAGE")
-    gallery_info["direct_url"] = first["url"] if len(gallery_items) == 1 else None
-    gallery_info["extension"] = first["extension"]
-    if yt_info is not None and _has_media_result(yt_info):
-        return json.dumps(_merge_media_info(yt_info, gallery_info), ensure_ascii=False)
-    return json.dumps(gallery_info, ensure_ascii=False)
+            return json.dumps(_merge_media_info(yt_info, gallery_info), ensure_ascii=False)
+        return json.dumps(gallery_info, ensure_ascii=False)
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
 
 
 @_serialized_gallery
-def _gallery_discover(url, token=None, private=False):
-    _activate_gallery_dl(_SELECTED_GALLERY_DL_PATH)
-    from gallery_dl import config, extractor
+def _gallery_discover(url, runtime_path, token=None, private=False):
+    _check_cancelled(token)
+    _activate_gallery_dl(runtime_path)
+    from gallery_dl import config
     from gallery_dl.extractor.message import Message
     from gallery_dl.job import DataJob
 
@@ -456,17 +614,44 @@ def _gallery_discover(url, token=None, private=False):
     extr = _find_gallery_extractor(url)
     if not extr:
         raise RuntimeError("no gallery-dl extractor")
-    job = DataJob(extr, file=None, resolve=True)
+
+    class DiscoverJob(DataJob):
+        def __init__(self, extractor, parent=None, file=sys.stdout, ensure_ascii=True, resolve=False):
+            DataJob.__init__(self, extractor, parent, file, ensure_ascii, resolve)
+            self._cancel_token = token if token is not None else getattr(parent, "_cancel_token", None)
+
+        def _check(self):
+            _check_cancelled(self._cancel_token)
+
+        def handle_url(self, url, kwdict):
+            self._check()
+            DataJob.handle_url(self, url, kwdict)
+
+        def handle_directory(self, kwdict):
+            self._check()
+            DataJob.handle_directory(self, kwdict)
+
+        def handle_queue(self, url, kwdict):
+            self._check()
+            DataJob.handle_queue(self, url, kwdict)
+
+        def handle_queue_resolve(self, url, kwdict):
+            self._check()
+            DataJob.handle_queue_resolve(self, url, kwdict)
+
+    job = DiscoverJob(extr, file=None, resolve=True)
     job.run()
+    _check_cancelled(token)
     if job.exception is not None:
         raise job.exception
     items = []
     directory = {}
     for record in job.data:
-        if token and _cancelled(token):
-            raise RuntimeError("__VOLUMEN_CANCELLED__")
+        _check_cancelled(token)
         if record[0] == -1:
-            raise RuntimeError(str(record[1]))
+            payload = record[1]
+            message = payload.get("message") if isinstance(payload, dict) else payload
+            raise RuntimeError(str(message))
         if record[0] == Message.Directory:
             directory.update(record[1] or {})
         elif record[0] == Message.Url:
@@ -495,8 +680,9 @@ def _find_gallery_extractor(url):
     return extr
 
 
-def _gallery_info(url):
-    discovered, directory, extr = _gallery_discover(url, private=False)
+@_serialized_gallery
+def _gallery_info(url, runtime_path):
+    discovered, directory, extr = _gallery_discover(url, runtime_path, private=False)
     if not discovered:
         raise RuntimeError("no images found")
     items = []
@@ -565,8 +751,13 @@ def _progress_hook(task_id, token):
 
 def download(options_json, token):
     options = json.loads(options_json)
-    if _cancelled(token):
-        raise RuntimeError("__VOLUMEN_CANCELLED__")
+    _check_cancelled(token)
+    with _ytdlp_runtime(options["archive_path"]):
+        return _download_locked(options, token)
+
+
+def _download_locked(options, token):
+    _check_cancelled(token)
     yt_dlp = _activate(options["archive_path"])
     task_id = options["task_id"]
     output_directory = os.path.abspath(options["output_directory"])
@@ -664,7 +855,9 @@ def _canonicalize_image(path):
 
 @_serialized_gallery
 def _download_images(options, token, url):
-    _activate_gallery_dl(options.get("gallery_dl_path"))
+    _check_cancelled(token)
+    runtime_path = options.get("gallery_dl_path")
+    _activate_gallery_dl(runtime_path)
     from gallery_dl import config, version
     from gallery_dl.job import DownloadJob
     from gallery_dl.output import NullOutput
@@ -674,7 +867,7 @@ def _download_images(options, token, url):
     os.makedirs(output_directory, exist_ok=True)
     kind = options.get("media_kind", "IMAGE")
     if kind == "GALLERY":
-        discovered, _, _ = _gallery_discover(url, token, private=True)
+        discovered, _, _ = _gallery_discover(url, runtime_path, token, private=True)
         total = max(1, len(discovered))
     else:
         total = 1
@@ -685,6 +878,7 @@ def _download_images(options, token, url):
             self.completed_bytes = 0
 
         def start(self, path):
+            _check_cancelled(token)
             _emit({"type": "log", "task_id": task_id, "level": "info", "message": f"Downloading {os.path.basename(path)}"})
 
         def progress(self, bytes_total, bytes_downloaded, bytes_per_second):
@@ -702,11 +896,13 @@ def _download_images(options, token, url):
             })
 
         def success(self, path):
+            _check_cancelled(token)
             self.completed_bytes += os.path.getsize(path)
             self.paths.append(path)
             self._completed()
 
         def skip(self, path):
+            _check_cancelled(token)
             if os.path.isfile(path):
                 self.completed_bytes += os.path.getsize(path)
                 self.paths.append(path)
@@ -725,9 +921,33 @@ def _download_images(options, token, url):
             })
 
     class ReportingJob(DownloadJob):
-        def __init__(self, url, parent=None, sink=None):
+        def __init__(self, url, parent=None, sink=None, token=None):
             DownloadJob.__init__(self, url, parent)
             self.out = sink if sink is not None else parent.out
+            self._cancel_token = token if token is not None else getattr(parent, "_cancel_token", None)
+            self.exception = None
+
+        def _check(self):
+            _check_cancelled(self._cancel_token)
+
+        def handle_url(self, url, kwdict):
+            self._check()
+            return DownloadJob.handle_url(self, url, kwdict)
+
+        def handle_directory(self, kwdict):
+            self._check()
+            return DownloadJob.handle_directory(self, kwdict)
+
+        def handle_queue(self, url, kwdict):
+            self._check()
+            return DownloadJob.handle_queue(self, url, kwdict)
+
+        def run(self):
+            try:
+                return DownloadJob.run(self)
+            except BaseException as error:
+                self.exception = error
+                raise
 
     config.clear()
     config.set((), "base-directory", output_directory)
@@ -746,56 +966,74 @@ def _download_images(options, token, url):
     if not extr:
         raise RuntimeError("no gallery-dl extractor for download")
     sink = Sink()
-    job = ReportingJob(extr, sink=sink)
-    status = job.run()
-    if _cancelled(token):
-        raise RuntimeError("__VOLUMEN_CANCELLED__")
-    if status != 0 or not sink.paths:
-        raise RuntimeError(f"gallery-dl download failed (status {status})")
-    files = [_canonicalize_image(path) for path in sink.paths]
-    return json.dumps({
-        "files": files,
-        "runtime_version": version.__version__,
-    }, ensure_ascii=False)
+    job = ReportingJob(extr, sink=sink, token=token)
+    capture = _LogCapture()
+    root_logger = logging.getLogger()
+    previous_level = root_logger.level
+    root_logger.addHandler(capture)
+    if root_logger.getEffectiveLevel() > logging.WARNING:
+        root_logger.setLevel(logging.WARNING)
+    try:
+        status = job.run()
+        _check_cancelled(token)
+        if job.exception is not None:
+            raise job.exception
+        if status != 0 or not sink.paths:
+            detail = "; ".join(capture.messages[-5:])
+            message = f"gallery-dl download failed (status {status})"
+            if detail:
+                message = f"{message}: {detail}"
+            raise RuntimeError(message)
+        files = [_canonicalize_image(path) for path in sink.paths]
+        return json.dumps({
+            "files": files,
+            "runtime_version": version.__version__,
+        }, ensure_ascii=False)
+    finally:
+        root_logger.removeHandler(capture)
+        root_logger.setLevel(previous_level)
 
 
 def probe(options_json):
     options = json.loads(options_json)
-    yt_dlp = _activate(options["archive_path"])
-    version = yt_dlp.version.__version__
-    if version != options["expected_version"]:
-        raise RuntimeError("Runtime version does not match the expected release")
-    import yt_dlp_ejs
-    quickjs_path = options.get("quickjs_path")
-    ffmpeg_path = options.get("ffmpeg_path")
-    quickjs_available = False
-    ffmpeg_available = False
-    if quickjs_path and os.path.isfile(quickjs_path) and os.access(quickjs_path, os.X_OK):
-        result = subprocess.run(
-            [quickjs_path, "-e", "1 + 1"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            timeout=10, check=False,
-        )
-        quickjs_available = result.returncode == 0
-    if ffmpeg_path and os.path.isfile(ffmpeg_path) and os.access(ffmpeg_path, os.X_OK):
-        result = subprocess.run(
-            [ffmpeg_path, "-version"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            timeout=10, check=False,
-        )
-        ffmpeg_available = result.returncode == 0
+    with _YTDLP_LOCK.write_lock():
+        yt_dlp = _activate(options["archive_path"])
+        version = yt_dlp.version.__version__
+        if version != options["expected_version"]:
+            raise RuntimeError("Runtime version does not match the expected release")
+        import yt_dlp_ejs
+        ejs_version = getattr(yt_dlp_ejs, "version", None)
+        quickjs_path = options.get("quickjs_path")
+        ffmpeg_path = options.get("ffmpeg_path")
+        quickjs_available = False
+        ffmpeg_available = False
+        if quickjs_path and os.path.isfile(quickjs_path) and os.access(quickjs_path, os.X_OK):
+            result = subprocess.run(
+                [quickjs_path, "-e", "1 + 1"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=10, check=False,
+            )
+            quickjs_available = result.returncode == 0
+        if ffmpeg_path and os.path.isfile(ffmpeg_path) and os.access(ffmpeg_path, os.X_OK):
+            result = subprocess.run(
+                [ffmpeg_path, "-version"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=10, check=False,
+            )
+            ffmpeg_available = result.returncode == 0
     gallery_dl_available = False
     gallery_dl_version = None
-    try:
-        _activate_gallery_dl(options.get("gallery_dl_path"))
-        from gallery_dl import version as gallery_version
-        gallery_dl_available = True
-        gallery_dl_version = gallery_version.__version__
-    except Exception:
-        pass
+    with _GALLERY_LOCK:
+        try:
+            _activate_gallery_dl(options.get("gallery_dl_path"))
+            from gallery_dl import version as gallery_version
+            gallery_dl_available = True
+            gallery_dl_version = gallery_version.__version__
+        except Exception:
+            pass
     return json.dumps({
         "version": version,
-        "ejs_version": getattr(yt_dlp_ejs, "version", None),
+        "ejs_version": ejs_version,
         "quickjs_available": quickjs_available,
         "ffmpeg_available": ffmpeg_available,
         "gallery_dl_available": gallery_dl_available,
@@ -803,6 +1041,7 @@ def probe(options_json):
     }, ensure_ascii=False)
 
 
+@_serialized_gallery
 def probe_gallery_dl(options_json):
     options = json.loads(options_json)
     gallery_dl = _activate_gallery_dl(options.get("gallery_dl_path"))

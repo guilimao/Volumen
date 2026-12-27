@@ -156,6 +156,9 @@ class MediaDetailsLayoutTest {
         }
         compose.onNodeWithTag("gif-size-options").performScrollToNode(hasText("720p"))
         compose.onNodeWithText("720p").performClick()
+        // Selecting a fixed size reveals the width/height fields, pushing the frame-rate row
+        // further down the dialog's vertical scroll.
+        compose.onNodeWithTag("gif-fps-options").performScrollTo()
         compose.onNodeWithTag("gif-fps-options").performScrollToNode(hasText("30 fps"))
         compose.onNodeWithText("30 fps").performClick()
         compose.onNodeWithText("开始").performClick()

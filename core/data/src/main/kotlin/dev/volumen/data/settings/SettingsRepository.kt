@@ -2,10 +2,12 @@ package dev.volumen.data.settings
 
 import android.content.Context
 import androidx.datastore.core.DataStore
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
 import dagger.Module
 import dagger.Provides
@@ -24,7 +26,9 @@ class SettingsRepository @Inject constructor(
 ) {
     val settings: Flow<AppSettings> = dataStore.data.map { preferences ->
         AppSettings(
-            defaultQuality = preferences[QUALITY]?.let(QualityMode::valueOf) ?: QualityMode.COMPATIBLE,
+            defaultQuality = preferences[QUALITY]
+                ?.let { stored -> QualityMode.entries.firstOrNull { it.name == stored } }
+                ?: QualityMode.COMPATIBLE,
             automaticRuntimeUpdates = preferences[AUTO_UPDATE] ?: true,
             runtimeUpdatesOnUnmeteredOnly = preferences[UNMETERED_ONLY] ?: true,
             dynamicColor = preferences[DYNAMIC_COLOR] ?: true,
@@ -78,7 +82,9 @@ object DataStoreModule {
     @Provides
     @Singleton
     fun provideDataStore(@ApplicationContext context: Context): DataStore<Preferences> =
-        PreferenceDataStoreFactory.create {
+        PreferenceDataStoreFactory.create(
+            corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() },
+        ) {
             context.applicationContext.preferencesDataStoreFile("volumen.preferences_pb")
         }
 }

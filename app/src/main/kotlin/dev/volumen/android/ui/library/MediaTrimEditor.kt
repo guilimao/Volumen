@@ -103,17 +103,23 @@ import dev.volumen.model.MediaKind
 import java.io.File
 import java.io.IOException
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlin.math.roundToInt
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import pl.droidsonroids.gif.GifDrawable
+
+private const val MAX_GIF_PREVIEW_BYTES = 256L * 1024 * 1024
 
 /** Full-screen non-linear media editor. The caller owns the selected task/output pair. */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -128,7 +134,7 @@ fun MediaTrimEditorDialog(
     val export by viewModel.exportState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     var speedTargetId by remember { mutableStateOf<String?>(null) }
-    var textTarget by remember { mutableStateOf<Pair<MediaCanvasItem?, CanvasPoint?>?>(null) }
+    var textTarget by remember { mutableStateOf<CanvasTextTarget?>(null) }
     val speedTarget = state.segments.firstOrNull { it.id == speedTargetId }
 
     LaunchedEffect(task.id, output.name, output.uri) {
@@ -140,12 +146,10 @@ fun MediaTrimEditorDialog(
     }
 
     val closeEditor: () -> Unit = {
-        if (export.running) {
-            viewModel.cancelExport()
-        } else {
-            viewModel.close()
-            onDismiss()
-        }
+        // Best-effort cancellation even while PUBLISHING; back/close must never trap the user.
+        if (export.running) viewModel.cancelExport()
+        viewModel.close()
+        onDismiss()
     }
 
     if (state.project != null && state.source?.kind == MediaKind.VIDEO) {
@@ -187,6 +191,7 @@ fun MediaTrimEditorDialog(
                         state = state,
                         export = export,
                         onExport = viewModel::export,
+                        onRetry = viewModel::retryExport,
                         onCancel = viewModel::cancelExport,
                         onOpen = { openTrimResult(context, export.outputUri, state.source?.kind) },
                         onDone = {
@@ -240,7 +245,14 @@ fun MediaTrimEditorDialog(
                                     onBeginEdit = viewModel::beginCanvasEdit,
                                     onUpdateDraft = viewModel::updateCanvasItemDraft,
                                     onEndEdit = viewModel::endCanvasEdit,
-                                    onAddTextAt = { point -> textTarget = null to point },
+                                    onAddTextAt = { point ->
+                                        viewModel.pausePreview()
+                                        textTarget = CanvasTextTarget(
+                                            existingItem = null,
+                                            position = point,
+                                            startMs = state.playheadTimelineMs,
+                                        )
+                                    },
                                 )
                             }
                             Row(
@@ -343,7 +355,14 @@ fun MediaTrimEditorDialog(
                                     onUpdateDraft = viewModel::updateCanvasItemDraft,
                                     onEndEdit = viewModel::endCanvasEdit,
                                     onDelete = viewModel::deleteCanvasItem,
-                                    onEditText = { textTarget = it to null },
+                                    onEditText = { item ->
+                                        viewModel.pausePreview()
+                                        textTarget = CanvasTextTarget(
+                                            existingItem = item,
+                                            position = null,
+                                            startMs = item.startMs,
+                                        )
+                                    },
                                 )
                             }
                             TrimMessageCard(
@@ -388,14 +407,19 @@ fun MediaTrimEditorDialog(
         )
     }
 
-    textTarget?.let { (existingItem, position) ->
+    textTarget?.let { target ->
         MediaCanvasTextDialog(
             state = state,
-            existingItem = existingItem,
-            position = position,
+            existingItem = target.existingItem,
+            position = target.position,
+            startMs = target.startMs,
             onDismiss = { textTarget = null },
             onConfirm = { item ->
-                if (existingItem == null) viewModel.addCanvasItem(item) else viewModel.updateCanvasItem(item)
+                if (target.existingItem == null) {
+                    viewModel.addCanvasItem(item)
+                } else {
+                    viewModel.updateCanvasItem(item)
+                }
                 textTarget = null
             },
         )
@@ -462,46 +486,59 @@ private fun GifTrimPreview(state: MediaTrimEditorState) {
     var decodeFailed by remember(uri) { mutableStateOf(false) }
     var previewBitmap by remember(uri) { mutableStateOf<Bitmap?>(null) }
     val decodeMutex = remember(uri) { Mutex() }
-    var disposed by remember(uri) { mutableStateOf(false) }
+    val disposed = remember(uri) { AtomicBoolean(false) }
 
     LaunchedEffect(uri) {
-        disposed = false
+        disposed.set(false)
         decodeFailed = false
-        drawable = withContext(Dispatchers.IO) {
-            try {
+        var createdFile: File? = null
+        var createdDrawable: GifDrawable? = null
+        try {
+            val decoded = withContext(Dispatchers.IO) {
                 val sourceUri = Uri.parse(uri)
-                val file = if (sourceUri.scheme == "file") {
-                    sourceUri.path?.let(::File)?.also { sourceFile ->
-                        if (sourceFile.length() > 256L * 1024 * 1024) {
-                            throw IOException("GIF 文件过大，请先压缩后再剪辑")
-                        }
+                val file: File = if (sourceUri.scheme == "file") {
+                    val sourceFile = sourceUri.path?.let(::File) ?: throw IOException("无法读取 GIF")
+                    if (!sourceFile.isFile) throw IOException("GIF 文件不存在")
+                    if (sourceFile.length() > MAX_GIF_PREVIEW_BYTES) {
+                        throw IOException("GIF 文件过大，请先压缩后再剪辑")
                     }
+                    sourceFile
                 } else {
-                    context.contentResolver.openAssetFileDescriptor(sourceUri, "r")?.use { descriptor ->
-                        if (descriptor.length > 256L * 1024 * 1024) {
-                            throw IOException("GIF 文件过大，请先压缩后再剪辑")
-                        }
+                    val declaredLength = context.contentResolver
+                        .openAssetFileDescriptor(sourceUri, "r")
+                        ?.use { descriptor -> descriptor.length }
+                    if (declaredLength != null && declaredLength > MAX_GIF_PREVIEW_BYTES) {
+                        throw IOException("GIF 文件过大，请先压缩后再剪辑")
                     }
-                    File.createTempFile("gif-trim-preview-", ".gif", context.cacheDir).also { destination ->
-                        previewFile = destination
-                        context.contentResolver.openInputStream(sourceUri)?.use { input ->
-                            destination.outputStream().use { output ->
-                                val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-                                var totalBytes = 0L
-                                while (true) {
-                                    val read = input.read(buffer)
-                                    if (read < 0) break
-                                    totalBytes += read
-                                    if (totalBytes > 256L * 1024 * 1024) {
-                                        throw IOException("GIF 文件过大，请先压缩后再剪辑")
-                                    }
-                                    output.write(buffer, 0, read)
+                    val destination = File.createTempFile("gif-trim-preview-", ".gif", context.cacheDir)
+                    createdFile = destination
+                    context.contentResolver.openInputStream(sourceUri)?.use { input ->
+                        destination.outputStream().use { output ->
+                            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                            var totalBytes = 0L
+                            while (true) {
+                                currentCoroutineContext().ensureActive()
+                                if (disposed.get()) throw CancellationException("GIF preview disposed")
+                                val read = input.read(buffer)
+                                if (read < 0) break
+                                totalBytes += read
+                                if (totalBytes > MAX_GIF_PREVIEW_BYTES) {
+                                    throw IOException("GIF 文件过大，请先压缩后再剪辑")
                                 }
+                                output.write(buffer, 0, read)
                             }
-                        } ?: throw IOException("无法读取 GIF")
-                    }
+                        }
+                    } ?: throw IOException("无法读取 GIF")
+                    destination
                 }
-                val gif = file?.let(::GifDrawable) ?: throw IOException("无法读取 GIF")
+                // Parse the logical screen size before GifDrawable can allocate huge frames.
+                validateGifHeader(file)
+                val gif = try {
+                    GifDrawable(file)
+                } catch (error: IOException) {
+                    throw IOException("无法解码 GIF：${error.message ?: "文件无效"}")
+                }
+                createdDrawable = gif
                 if (gif.numberOfFrames <= 0) throw IOException("GIF 中没有动画帧")
                 if (gif.numberOfFrames > GifFrameExporter.MAX_SOURCE_FRAMES) {
                     throw IOException("GIF 帧数过多，请先压缩后再剪辑")
@@ -511,21 +548,34 @@ private fun GifTrimPreview(state: MediaTrimEditorState) {
                     elapsedMs += gif.getFrameDuration(index).toLong().takeIf { it > 0 } ?: 100L
                     elapsedMs
                 }
-                frameEnds = ends
-                gif
-            } catch (error: IOException) {
-                decodeFailed = true
-                null
-            } catch (error: UnsatisfiedLinkError) {
-                decodeFailed = true
-                null
+                gif to ends
             }
+            if (disposed.get()) {
+                runCatching { decoded.first.recycle() }
+                createdFile?.delete()
+            } else {
+                previewFile = createdFile
+                drawable = decoded.first
+                frameEnds = decoded.second
+                createdDrawable = null
+                createdFile = null
+            }
+        } catch (cancelled: CancellationException) {
+            createdDrawable?.let { gif -> runCatching { gif.recycle() } }
+            createdFile?.delete()
+            throw cancelled
+        } catch (error: Throwable) {
+            // IOException, oversized headers, IllegalArgumentException and OOM all degrade to the
+            // static/Coil fallback instead of crashing the editor.
+            createdDrawable?.let { gif -> runCatching { gif.recycle() } }
+            createdFile?.delete()
+            decodeFailed = true
         }
     }
 
     DisposableEffect(uri) {
         onDispose {
-            disposed = true
+            disposed.set(true)
             val gif = drawable
             if (gif != null) {
                 CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
@@ -538,20 +588,29 @@ private fun GifTrimPreview(state: MediaTrimEditorState) {
 
     val sourcePositionMs = trimTimelinePositionAt(state.segments, state.playheadTimelineMs)
         ?.sourcePositionMs ?: 0L
-    LaunchedEffect(drawable, frameEnds, sourcePositionMs) {
+    val frameIndex = frameEnds?.let { ends ->
+        if (ends.isEmpty()) 0 else ends.indices.firstOrNull { sourcePositionMs < ends[it] } ?: ends.lastIndex
+    }
+    // Keyed on the decoded frame index so playhead ticks within one GIF frame do not re-decode.
+    LaunchedEffect(drawable, frameEnds, frameIndex) {
         val gif = drawable ?: return@LaunchedEffect
-        val ends = frameEnds ?: return@LaunchedEffect
-        val frameIndex = ends.indices.firstOrNull { sourcePositionMs < ends[it] }
-            ?: ends.lastIndex
+        val index = frameIndex ?: return@LaunchedEffect
         decodeMutex.withLock {
-            if (disposed) return@withLock
-            val bitmap = withContext(Dispatchers.IO + NonCancellable) {
-                runCatching { gif.seekToFrameAndGet(frameIndex) }.getOrNull()
-            }
-            if (bitmap != null && !disposed) {
-                previewBitmap = bitmap
-            } else {
-                bitmap?.recycle()
+            if (disposed.get()) return@withLock
+            val holder = AtomicReference<Bitmap?>(null)
+            try {
+                withContext(Dispatchers.IO) {
+                    holder.set(runCatching { gif.seekToFrameAndGet(index) }.getOrNull())
+                    currentCoroutineContext().ensureActive()
+                }
+                val bitmap = holder.getAndSet(null)
+                if (bitmap != null && !disposed.get()) {
+                    previewBitmap = bitmap
+                } else {
+                    bitmap?.recycle()
+                }
+            } finally {
+                holder.getAndSet(null)?.recycle()
             }
         }
     }
@@ -1093,6 +1152,7 @@ private fun TrimExportControls(
     state: MediaTrimEditorState,
     export: MediaTrimExportState,
     onExport: () -> Unit,
+    onRetry: () -> Unit,
     onCancel: () -> Unit,
     onOpen: () -> Unit,
     onDone: () -> Unit,
@@ -1116,9 +1176,8 @@ private fun TrimExportControls(
                     }
                     TextButton(
                         onClick = onCancel,
-                        enabled = export.phase != MediaTrimPhase.PUBLISHING,
                     ) {
-                        Text(if (export.phase == MediaTrimPhase.PUBLISHING) "正在保存…" else "取消导出")
+                        Text("取消导出")
                     }
                 }
                 export.phase == MediaTrimPhase.COMPLETED -> {
@@ -1135,14 +1194,14 @@ private fun TrimExportControls(
                         style = MaterialTheme.typography.bodyMedium,
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = onExport, enabled = state.ready) { Text("重试导出") }
+                        Button(onClick = onRetry, enabled = state.ready) { Text("重试导出") }
                         TextButton(onClick = onDone) { Text("关闭") }
                     }
                 }
                 export.phase == MediaTrimPhase.CANCELLED -> {
                     Text(export.status, style = MaterialTheme.typography.bodyMedium)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = onExport, enabled = state.ready) { Text("重新导出") }
+                        Button(onClick = onRetry, enabled = state.ready) { Text("重新导出") }
                         TextButton(onClick = onDone) { Text("关闭") }
                     }
                 }

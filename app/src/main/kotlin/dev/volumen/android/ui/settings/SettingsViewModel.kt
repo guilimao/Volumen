@@ -13,11 +13,13 @@ import dev.volumen.model.RuntimeUpdateState
 import dev.volumen.ytdlp.GalleryDlRuntimeManager
 import dev.volumen.ytdlp.YtDlpRuntimeManager
 import javax.inject.Inject
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @HiltViewModel
 class SettingsViewModel @Inject constructor(
@@ -35,38 +37,42 @@ class SettingsViewModel @Inject constructor(
     val installedGalleryDlVersions = galleryDlRuntimeManager.installedVersions
 
     fun checkForUpdate() {
-        viewModelScope.launch { runtimeManager.checkForUpdate() }
+        runtimeManager.requestCheck()
     }
 
     fun installUpdate() {
         val release = (runtimeManager.state.value as? RuntimeUpdateState.Available)?.release ?: return
-        viewModelScope.launch { runtimeManager.update(release) }
+        runtimeManager.requestUpdate(release)
     }
 
     fun checkGalleryDlUpdate() {
-        viewModelScope.launch { galleryDlRuntimeManager.checkForUpdate() }
+        galleryDlRuntimeManager.requestCheck()
     }
 
     fun installGalleryDlUpdate() {
         val release = (galleryDlRuntimeManager.state.value as? GalleryDlUpdateState.Available)?.release ?: return
-        viewModelScope.launch { galleryDlRuntimeManager.update(release) }
+        galleryDlRuntimeManager.requestUpdate(release)
     }
 
     fun switchGalleryDlVersion(version: GalleryDlVersion) {
-        viewModelScope.launch { galleryDlRuntimeManager.switchTo(version) }
+        galleryDlRuntimeManager.requestSwitch(version)
     }
 
     fun setAutomaticUpdates(enabled: Boolean) {
         viewModelScope.launch {
-            repository.setAutomaticRuntimeUpdates(enabled)
-            scheduler.setAutomatic(enabled, repository.settings.first().runtimeUpdatesOnUnmeteredOnly)
+            withContext(NonCancellable) {
+                repository.setAutomaticRuntimeUpdates(enabled)
+                scheduler.setAutomatic(enabled, repository.settings.first().runtimeUpdatesOnUnmeteredOnly)
+            }
         }
     }
 
     fun setUnmeteredOnly(enabled: Boolean) {
         viewModelScope.launch {
-            repository.setRuntimeUpdatesOnUnmeteredOnly(enabled)
-            scheduler.setAutomatic(repository.settings.first().automaticRuntimeUpdates, enabled)
+            withContext(NonCancellable) {
+                repository.setRuntimeUpdatesOnUnmeteredOnly(enabled)
+                scheduler.setAutomatic(repository.settings.first().automaticRuntimeUpdates, enabled)
+            }
         }
     }
 

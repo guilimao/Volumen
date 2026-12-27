@@ -13,7 +13,8 @@
 6. 校验 ZIP 根目录只包含 `yt_dlp/`、`yt_dlp_ejs/` 和 `__main__.py`，拒绝路径穿越、
    原生文件和异常展开大小。
 7. 在独立下载进程导入候选版本，核对版本、EJS 和 QuickJS 可执行性。
-8. 写入临时 active 指针并 fsync，原子 rename 后清理旧版本。
+8. 写入临时 active 指针并 fsync、原子 rename；旧版本不会立即删除，至少保留上一版本，
+   待后续健康校验通过后再清理（保留 active 与最新其他版本，共 2 个）。
 
 ## 为什么不直接执行官方 Linux arm64 文件
 
@@ -30,8 +31,10 @@ Idle → Checking → Available → Downloading → Installing → Updated
 任何失败 → Failed（保留当前 active 版本）
 ```
 
-候选版本只有在健康检查成功后才会激活。激活后如果 DataStore 写入失败，不会删除
-仍被 active 指针引用的新版本。版本比较按数字段进行，只接受
+候选版本只有在健康检查成功后才会激活。激活前会再次检查下载队列，有排队/运行中任务
+时拒绝更新；激活后如果 DataStore 写入失败，不会删除仍被 active 指针引用的新版本。
+active 指针读取会校验 `.installed` 标记与归档 SHA-256；损坏或缺失时回退内置运行时。
+版本比较按数字段进行，只接受
 `YYYY.MM.DD[.rev]`，拒绝 nightly、prerelease 和降级。
 
 ## 回滚与密钥轮换
@@ -43,7 +46,9 @@ Idle → Checking → Available → Downloading → Installing → Updated
 ## 自动更新
 
 WorkManager 每天运行一次唯一周期任务，遵守网络类型与低电量约束。自动更新与手动
-更新共用同一状态机。下载队列非空时更新会失败并提示用户等待。
+更新共用同一状态机；后台周期任务不启动前台服务，避免 Android 12+ 的后台 FGS 限制。
+下载队列非空时 yt-dlp 更新会失败并提示用户等待；gallery-dl 更新与版本切换在激活前
+也会检查下载队列。
 
 ## 上游依据
 
@@ -60,8 +65,11 @@ Volumen 固定读取 `pypi.org/pypi/gallery-dl/json`，只接受
 `files.pythonhosted.org` 上的 `gallery_dl-X.Y.Z-py3-none-any.whl`，并校验：
 
 - PyPI 元数据中的 SHA-256、稳定三段式版本与非 yanked 状态；
-- wheel 内的 `version.py`、METADATA、WHEEL 与 GPL-2.0 LICENSE；
+- wheel 内的 `version.py`、METADATA、WHEEL 与 GPL-2.0 LICENSE（校验许可证正文）；
 - 纯 Python 标签、路径穿越、原生文件与异常展开大小。
+
+gallery-dl 的候选版本探测经 `EngineProvider` 在 `:downloader` 进程执行，主/UI 进程不会
+加载 Python。wheel 校验会拒绝重名条目、限制每条解压大小，并在校验/解压前后复核 SHA-256。
 
 该模型没有工件级 GPG 签名，也没有 PyPI provenance；SHA-256 用于检测损坏并绑定
 PyPI 元数据，不能防御 PyPI、发布者账号或设备 TLS 信任链被攻破。设置页会明确

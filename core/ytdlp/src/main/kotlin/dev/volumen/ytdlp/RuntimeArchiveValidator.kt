@@ -3,7 +3,6 @@ package dev.volumen.ytdlp
 import dev.volumen.model.RuntimeVersion
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.InputStream
 import java.io.PushbackInputStream
 import java.security.MessageDigest
 import java.util.zip.ZipInputStream
@@ -30,6 +29,7 @@ class RuntimeArchiveValidator @Inject constructor() {
                 var uncompressed = 0L
                 var entryCount = 0
                 var versionText: String? = null
+                val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
                 while (true) {
                     val entry = zip.nextEntry ?: break
                     entryCount++
@@ -47,25 +47,32 @@ class RuntimeArchiveValidator @Inject constructor() {
                         "Runtime archive must not contain native code"
                     }
                     require(entry.size <= MAX_ENTRY_BYTES) { "Runtime archive entry is too large" }
-                    names += name
+                    require(names.add(name)) { "Runtime archive has duplicate entries: $name" }
 
-                    if (name == "yt_dlp/version.py") {
-                        val bytes = readLimited(zip, MAX_VERSION_FILE_BYTES)
-                        require(bytes.size <= MAX_VERSION_FILE_BYTES) { "Runtime version module is too large" }
-                        versionText = bytes.toString(Charsets.UTF_8)
-                        uncompressed += bytes.size
-                    } else if (entry.size < 0) {
-                        var actual = 0L
-                        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-                        while (true) {
-                            val count = zip.read(buffer)
-                            if (count < 0) break
-                            actual += count
-                            require(actual <= MAX_ENTRY_BYTES) { "Runtime archive entry is too large" }
+                    // Always stream every entry through a bounded reader instead
+                    // of trusting the declared size, so deflate bombs and
+                    // inconsistent local headers cannot bypass the limits.
+                    val versionBytes = if (name == "yt_dlp/version.py") ByteArrayOutputStream() else null
+                    var actual = 0L
+                    while (true) {
+                        val count = zip.read(buffer)
+                        if (count < 0) break
+                        actual += count
+                        require(actual <= MAX_ENTRY_BYTES) { "Runtime archive entry is too large" }
+                        require(uncompressed + actual <= MAX_UNCOMPRESSED_BYTES) {
+                            "Runtime archive expands beyond the limit"
                         }
-                        uncompressed += actual
-                    } else {
-                        uncompressed += entry.size
+                        if (versionBytes != null) {
+                            require(actual <= MAX_VERSION_FILE_BYTES) { "Runtime version module is too large" }
+                            versionBytes.write(buffer, 0, count)
+                        }
+                    }
+                    if (entry.size >= 0) {
+                        require(actual == entry.size) { "Runtime archive entry size is inconsistent" }
+                    }
+                    uncompressed += actual
+                    if (versionBytes != null) {
+                        versionText = versionBytes.toByteArray().toString(Charsets.UTF_8)
                     }
                     require(uncompressed <= MAX_UNCOMPRESSED_BYTES) { "Runtime archive expands beyond the limit" }
                     zip.closeEntry()
@@ -103,22 +110,6 @@ class RuntimeArchiveValidator @Inject constructor() {
             }
         }
         input.unread(prefix)
-    }
-
-    private fun readLimited(input: InputStream, max: Int): ByteArray {
-        val output = ByteArrayOutputStream()
-        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-        while (true) {
-            val count = input.read(buffer)
-            if (count < 0) break
-            val remaining = max + 1 - output.size()
-            if (count >= remaining) {
-                output.write(buffer, 0, remaining)
-                return output.toByteArray()
-            }
-            output.write(buffer, 0, count)
-        }
-        return output.toByteArray()
     }
 
     private fun sha256(file: File): String {

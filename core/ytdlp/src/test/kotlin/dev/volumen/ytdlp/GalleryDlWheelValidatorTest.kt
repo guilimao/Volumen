@@ -68,4 +68,26 @@ class GalleryDlWheelValidatorTest {
         assertTrue(File(destination, "gallery_dl/version.py").isFile)
         assertFalse(File(destination, "gallery_dl-1.32.23.data").exists())
     }
+
+    @Test
+    fun `rejects a wheel without GPL-2 license text`() {
+        val mit = GalleryDlTestFixtures.wheel(temporaryFolder.root, licenseText = "MIT License\n")
+        assertThrows(IllegalArgumentException::class.java) { validator.validate(mit) }
+        val gpl3 = GalleryDlTestFixtures.wheel(
+            temporaryFolder.root,
+            licenseText = "GNU GENERAL PUBLIC LICENSE Version 3\n",
+        )
+        assertThrows(IllegalArgumentException::class.java) { validator.validate(gpl3) }
+    }
+
+    @Test
+    fun `extract rejects a wheel changed after validation`() {
+        val wheel = GalleryDlTestFixtures.wheel(temporaryFolder.root)
+        val validated = validator.validate(wheel)
+        wheel.appendBytes(byteArrayOf(0))
+        val destination = temporaryFolder.newFolder()
+        assertThrows(IllegalArgumentException::class.java) {
+            validator.extract(wheel, destination, validated)
+        }
+    }
 }

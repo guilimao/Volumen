@@ -335,9 +335,12 @@ class MediaTrimFlowTest {
                     val before = requireNotNull(retriever.getFrameAtTime(100_000, MediaMetadataRetriever.OPTION_CLOSEST))
                     val during = requireNotNull(retriever.getFrameAtTime(400_000, MediaMetadataRetriever.OPTION_CLOSEST))
                     try {
+                        val beforeCount = magentaPixelCount(before)
+                        val duringCount = magentaPixelCount(during)
                         assertTrue(
-                            "Canvas text was not burned into the second segment at its absolute timeline offset",
-                            magentaPixelCount(during) > magentaPixelCount(before) + 10,
+                            "Canvas text was not burned into the second segment at its absolute timeline offset " +
+                                "(before=$beforeCount, during=$duringCount)",
+                            duringCount > beforeCount + 10,
                         )
                     } finally {
                         before.recycle()

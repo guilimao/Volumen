@@ -111,3 +111,40 @@ fun nleProjectForSource(source: NleMediaSource): NleProject {
         height = source.height,
     )
 }
+
+/**
+ * Media3's constant-power stereo downmix matrix supports 1..6 input channels. Larger layouts are
+ * left untouched instead of crashing the composition builder.
+ */
+internal const val NLE_MAX_MIXABLE_CHANNELS = 6
+
+internal fun nleCanMixToStereo(channelCount: Int): Boolean =
+    channelCount in 1..NLE_MAX_MIXABLE_CHANNELS
+
+/** Which media tracks an item still contributes after clip flags and track state are applied. */
+internal data class NleClipOutputFlags(
+    val video: Boolean,
+    val audio: Boolean,
+) {
+    val isEmpty: Boolean
+        get() = !video && !audio
+}
+
+/**
+ * Resolves the effective audio/video tracks for one clip. Hidden video tracks and muted audio
+ * tracks never reach the composition builder; the remaining combinations never remove both tracks.
+ */
+internal fun nleClipOutputFlags(
+    track: NleTrack,
+    clip: NleClip,
+    source: NleMediaSource,
+): NleClipOutputFlags = NleClipOutputFlags(
+    video = track.type == NleTrackType.VIDEO && !track.hidden && clip.videoEnabled && source.hasVideo,
+    audio = !track.muted && clip.audioEnabled && source.hasAudio,
+)
+
+/** Hidden video tracks and muted audio tracks are omitted from the Media3 composition. */
+internal fun nleTrackIsExported(track: NleTrack): Boolean = when (track.type) {
+    NleTrackType.VIDEO -> !track.hidden
+    NleTrackType.AUDIO -> !track.muted
+}

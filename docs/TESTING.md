@@ -11,6 +11,7 @@
 当前单元测试包括：
 
 - `RuntimeVersionTest`：日期版本数值比较、patch 版本、拒绝不稳定版本。
+- `GalleryDlVersionTest`：三段版本比较与超长数字溢出保护。
 - `DownloadProgressTest`：未知总长、越界百分比。
 - `DownloadMappingTest`：Room 字段与领域模型往返。
 - `GitHubReleaseParserTest`：官方 URL、stable 通道、可选 digest。
@@ -19,6 +20,10 @@
 - `RuntimeArchiveValidatorTest`：shebang+ZIP、路径穿越、原生文件、版本不匹配。
 - `DownloadEventParserTest`：结构化进度事件与非法输入。
 - `DownloadFormatsTest`：FFmpeg 可用/不可用时的格式策略。
+- `Converter` 单元测试：命令参数（`-f mp4`、`afade=t=out`、有界校验）、锚定元数据解析、错误映射、有界 stderr 与临时文件命名。
+- `RuntimeInstallerTest` / `NetworkSecurityTest` / `GalleryDlRuntimeManagerTest`：跨进程锁、SHA 校验、保留旧版本、DNS 白名单与更新状态机。
+- `DownloadRepositoryPollingTest` / `DownloadLogStoreTest` / `MediaScanPlannerTest`：跨进程签名轮询、日志脱敏与限制、扫描重链接与 tombstone。
+- `test_bridge_concurrency.py` / `test_dual_engine_discovery.py` / `test_gallery_dl_runtime.py` / `test_media_errors.py`：Python 桥读写锁、延迟 gallery 等待、取消、错误传播与运行时切换（CI 运行）。
 
 ## Android 仪器测试
 
@@ -48,6 +53,11 @@
 - `MediaCanvasEditorTest`：验证画笔滑动、擦除点击和文字落点等 Compose 触摸交互。
 - `GifOutputTimelineTest`：验证小数变速下逐帧输出区间累计与选段总时长一致。
 - `MediaScanFlowTest`：验证保存目录增量扫描、重复扫描零新增、删除不复活和下载队列隔离。
+- `ConverterIntegrationTest`：真实执行内置 `libffmpeg.so`，验证 M4A 音频输出、音量/淡出、MPEG-4 往返转码、GIF 重编码保帧与 GIF 首帧图像操作。
+- `NleCompositionRuntimeTest`：验证 Media3 6 声道降混与静音音频轨组合构建。
+- `SharedUrlTest`：验证分享文本 URL 提取、大小写 scheme、IDN 与非 http(s) 拒绝。
+- `DownloadFlowTest`：验证下载中进度持久化（实时进度写入独立 `download_progress` 表，不触发下载库全表重读）。
+- Room 迁移 3→4：新增 `download_progress` 表与 `downloads(status, createdAtEpochMs, extractor)` 索引，schema 见 `core/data/schemas`。
 
 ## 手动矩阵
 
@@ -82,5 +92,6 @@
 ## CI
 
 `.github/workflows/android.yml` 在 PR 与 main 分支运行 JDK 17 + Python 3.11 +
-Android SDK 36 的 `lintDebug`、`testDebugUnitTest` 和 `assembleDebug`，并上传测试
-报告与 APK。原生二进制已提交，CI 不需要安装 NDK。
+Android SDK 36 的 `lintDebug`、`testDebugUnitTest`、Python 桥测试和 `assembleDebug`，并上传测试
+报告与 APK。原生二进制已提交，CI 不需要安装 NDK。Android 仪器测试（`connectedDebugAndroidTest`）
+需要模拟器/KVM，当前在本地或 nightly 运行。

@@ -25,8 +25,11 @@ import java.util.UUID
 import javax.inject.Inject
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -75,17 +78,11 @@ data class MediaTrimEditorState(
 
     val canSplitSelected: Boolean
         get() = selectedClip?.let { clip ->
-            val sourcePositionMs = clip.sourceStartMs +
-                ((playheadTimelineMs - clip.timelineStartMs).toDouble() * clip.speed).roundToLong()
-            playheadTimelineMs > clip.timelineStartMs &&
-                playheadTimelineMs < clip.timelineEndMs &&
-                sourcePositionMs - clip.sourceStartMs >= MEDIA_TRIM_MIN_SEGMENT_MS &&
-                clip.sourceEndMs - sourcePositionMs >= MEDIA_TRIM_MIN_SEGMENT_MS
+            project?.canSplitClipAt(clip.id, playheadTimelineMs) ?: false
         } ?: selectedSegment?.let { segment ->
             val position = trimTimelinePositionAt(segments, playheadTimelineMs) ?: return@let false
             position.segment.id == segment.id &&
-                position.sourcePositionMs - segment.sourceStartMs >= MEDIA_TRIM_MIN_SEGMENT_MS &&
-                segment.sourceEndMs - position.sourcePositionMs >= MEDIA_TRIM_MIN_SEGMENT_MS
+                segment.canSplitAtSourcePosition(position.sourcePositionMs)
         } ?: false
 
     // Kept as convenient read-only aliases for callers that still display the selected range.
@@ -120,6 +117,9 @@ class MediaTrimViewModel @Inject constructor(
     private var previewJob: Job? = null
     private var previewUpdateJob: Job? = null
     private var sourceTask: DownloadTask? = null
+    private var loadedKey: String? = null
+    private var lastExportRequest: MediaTrimRequest? = null
+    private var attached = false
     private val canvasUndoStack = ArrayDeque<List<MediaCanvasItem>>()
     private val canvasRedoStack = ArrayDeque<List<MediaCanvasItem>>()
     private var canvasEditSnapshot: List<MediaCanvasItem>? = null
@@ -129,7 +129,24 @@ class MediaTrimViewModel @Inject constructor(
     val previewPlayer: CompositionPlayer?
         get() = player
 
+    private fun editingLocked(): Boolean =
+        mutableState.value.importing || repository.state.value.running
+
     fun load(task: DownloadTask, output: DownloadOutput) {
+        attached = true
+        val key = "${task.id}\n${output.name}\n${output.uri}"
+        if (key == loadedKey) {
+            val current = mutableState.value
+            if (current.loading || current.ready) {
+                // Same media (configuration change / recomposition): keep the project, undo
+                // history and any in-flight export instead of resetting the editor.
+                if (current.ready && current.source?.kind == MediaKind.VIDEO && player == null) {
+                    current.source?.let(::restoreVideoPreview)
+                }
+                return
+            }
+        }
+        loadedKey = key
         loadJob?.cancel()
         importJob?.cancel()
         previewJob?.cancel()
@@ -140,12 +157,17 @@ class MediaTrimViewModel @Inject constructor(
         canvasEditSnapshot = null
         projectUndoStack.clear()
         projectRedoStack.clear()
-        MediaClipImporter.cleanup(context)
+        lastExportRequest = null
         sourceTask = task
         repository.clearResult()
         mutableState.value = MediaTrimEditorState()
         loadJob = viewModelScope.launch {
             try {
+                // Cleanup can delete imported NLE sources, so never run it while an export is
+                // reading them; also keep file IO off the main thread.
+                if (!repository.state.value.running) {
+                    withContext(Dispatchers.IO) { MediaClipImporter.cleanup(context) }
+                }
                 val source = repository.inspectSource(task, output)
                 val durationMs = source.durationMs
                     ?: throw MediaTrimException("无法读取媒体时长")
@@ -195,10 +217,12 @@ class MediaTrimViewModel @Inject constructor(
                         null
                     },
                 )
-                if (source.kind == MediaKind.VIDEO) prepareVideo(source)
-            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                // If the dialog was dismissed while loading, keep the ready state but do not
+                // allocate a preview player until load() attaches again.
+                if (source.kind == MediaKind.VIDEO && attached) prepareVideo(source)
+            } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (error: Exception) {
+            } catch (error: Throwable) {
                 mutableState.value = mutableState.value.copy(
                     loading = false,
                     error = error.message ?: "无法读取媒体",
@@ -243,18 +267,22 @@ class MediaTrimViewModel @Inject constructor(
     fun importClips(uris: List<Uri>) {
         val current = mutableState.value
         if (current.project == null || current.importing || repository.state.value.running) return
-        val before = current.project ?: return
+        val loadKey = loadedKey
         val importTrackId = current.selectedTrackId
         val importPlayheadMs = current.playheadTimelineMs
         mutableState.update { it.copy(importing = true, notice = null) }
         importJob = viewModelScope.launch {
             try {
                 val imported = MediaClipImporter.import(context, uris)
+                if (loadedKey != loadKey) return@launch
                 if (imported.isEmpty()) {
                     mutableState.update { it.copy(notice = "没有可导入的视频或音频片段") }
                     return@launch
                 }
-                var project = before
+                // Rebuild from the live project instead of a snapshot captured before the
+                // asynchronous import; mutators are locked while importing.
+                var project = mutableState.value.project ?: return@launch
+                val before = project
                 var lastClipId: String? = null
                 for (source in imported) {
                     val selectedTrack = project.track(importTrackId.orEmpty())
@@ -276,10 +304,12 @@ class MediaTrimViewModel @Inject constructor(
                         notice = "已导入 ${imported.size} 个片段",
                     )
                 }
-            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                mutableState.update { it.copy(notice = error.message ?: "导入片段失败") }
+                if (loadedKey == loadKey) {
+                    mutableState.update { it.copy(notice = error.message ?: "导入片段失败") }
+                }
             } finally {
                 mutableState.update { it.copy(importing = false) }
             }
@@ -287,6 +317,7 @@ class MediaTrimViewModel @Inject constructor(
     }
 
     fun addTrack(type: NleTrackType) {
+        if (editingLocked()) return
         val project = mutableState.value.project ?: return
         if (project.tracks.count { it.type == type } >= 4) {
             mutableState.update { it.copy(notice = "最多支持 4 条${if (type == NleTrackType.VIDEO) "视频" else "音频"}轨") }
@@ -296,21 +327,25 @@ class MediaTrimViewModel @Inject constructor(
     }
 
     fun moveClip(clipId: String, timelineStartMs: Long, trackId: String? = null) {
+        if (editingLocked()) return
         val project = mutableState.value.project ?: return
         updateProject(project.moveClip(clipId, timelineStartMs, trackId))
     }
 
     fun trimClipStart(clipId: String, timelineStartMs: Long) {
+        if (editingLocked()) return
         val project = mutableState.value.project ?: return
         updateProject(project.trimClipStart(clipId, timelineStartMs))
     }
 
     fun trimClipEnd(clipId: String, timelineEndMs: Long) {
+        if (editingLocked()) return
         val project = mutableState.value.project ?: return
         updateProject(project.trimClipEnd(clipId, timelineEndMs))
     }
 
     fun setClipSpeed(clipId: String, speed: Float) {
+        if (editingLocked()) return
         val project = mutableState.value.project ?: return
         if (!speed.isFinite() || speed !in MEDIA_TRIM_MIN_SPEED..MEDIA_TRIM_MAX_SPEED) {
             mutableState.update { it.copy(notice = "变速范围仅支持 0.25× – 4×") }
@@ -347,6 +382,7 @@ class MediaTrimViewModel @Inject constructor(
 
     fun splitSelectedClip() {
         val current = mutableState.value
+        if (editingLocked()) return
         val clipId = current.selectedClipId ?: return
         val project = current.project ?: return
         val updated = project.splitClipAt(clipId, current.playheadTimelineMs)
@@ -361,12 +397,14 @@ class MediaTrimViewModel @Inject constructor(
     }
 
     fun duplicateSelectedClip() {
+        if (editingLocked()) return
         val clipId = mutableState.value.selectedClipId ?: return
         val project = mutableState.value.project ?: return
         updateProject(project.duplicateClip(clipId))
     }
 
     fun deleteSelectedClip() {
+        if (editingLocked()) return
         val clipId = mutableState.value.selectedClipId ?: return
         val project = mutableState.value.project ?: return
         val groupId = project.clip(clipId)?.linkGroupId
@@ -380,6 +418,7 @@ class MediaTrimViewModel @Inject constructor(
     }
 
     fun separateSelectedClipAudioVideo() {
+        if (editingLocked()) return
         val clipId = mutableState.value.selectedClipId ?: return
         val project = mutableState.value.project ?: return
         val updated = project.separateClipAudioVideo(clipId)
@@ -392,43 +431,47 @@ class MediaTrimViewModel @Inject constructor(
     }
 
     fun toggleSelectedTrackMuted() {
+        if (editingLocked()) return
         val trackId = mutableState.value.selectedTrackId ?: return
         val project = mutableState.value.project ?: return
         updateProject(project.toggleTrackMuted(trackId))
     }
 
     fun toggleSelectedTrackHidden() {
+        if (editingLocked()) return
         val trackId = mutableState.value.selectedTrackId ?: return
         val project = mutableState.value.project ?: return
         updateProject(project.toggleTrackHidden(trackId))
     }
 
     fun undoProject() {
-        if (repository.state.value.running) return
+        if (editingLocked()) return
         val previous = projectUndoStack.removeLastOrNull() ?: return
         projectRedoStack.addLast(mutableState.value.project ?: return)
+        pausePreview()
         applyProjectHistory(previous)
     }
 
     fun redoProject() {
-        if (repository.state.value.running) return
+        if (editingLocked()) return
         val next = projectRedoStack.removeLastOrNull() ?: return
         projectUndoStack.addLast(mutableState.value.project ?: return)
+        pausePreview()
         applyProjectHistory(next)
     }
 
     fun setCanvasTool(tool: MediaCanvasTool) {
-        if (repository.state.value.running) return
+        if (editingLocked()) return
         mutableState.update { it.copy(canvasTool = tool, notice = null) }
     }
 
     fun setCanvasColor(color: Int) {
-        if (repository.state.value.running) return
+        if (editingLocked()) return
         mutableState.update { it.copy(canvasColor = color) }
     }
 
     fun setCanvasStrokeWidth(width: Float) {
-        if (repository.state.value.running) return
+        if (editingLocked()) return
         val safeWidth = width.coerceIn(0.001f, 0.1f)
         mutableState.update { it.copy(canvasStrokeWidth = safeWidth) }
     }
@@ -441,7 +484,7 @@ class MediaTrimViewModel @Inject constructor(
 
     fun addCanvasItem(item: MediaCanvasItem) {
         val current = mutableState.value
-        if (!current.ready || repository.state.value.running) return
+        if (!current.ready || editingLocked()) return
         val safeStart = item.startMs.coerceIn(0L, (current.timelineDurationMs - 1L).coerceAtLeast(0L))
         val safeItem = item.copy(
             startMs = safeStart,
@@ -456,6 +499,7 @@ class MediaTrimViewModel @Inject constructor(
     }
 
     fun updateCanvasItem(item: MediaCanvasItem) {
+        if (editingLocked()) return
         val current = mutableState.value
         if (current.canvasItems.none { it.id == item.id }) return
         commitCanvasItems(
@@ -467,7 +511,7 @@ class MediaTrimViewModel @Inject constructor(
 
     fun beginCanvasEdit() {
         val current = mutableState.value
-        if (!current.ready || repository.state.value.running) return
+        if (!current.ready || editingLocked()) return
         if (canvasEditSnapshot == null) {
             canvasEditSnapshot = current.canvasItems
             pausePreview()
@@ -501,7 +545,7 @@ class MediaTrimViewModel @Inject constructor(
 
     fun deleteCanvasItem(itemId: String) {
         val current = mutableState.value
-        if (!current.ready || repository.state.value.running) return
+        if (!current.ready || editingLocked()) return
         if (current.canvasItems.none { it.id == itemId }) return
         commitCanvasItems(
             items = current.canvasItems.filterNot { it.id == itemId },
@@ -512,14 +556,14 @@ class MediaTrimViewModel @Inject constructor(
     }
 
     fun undoCanvas() {
-        if (repository.state.value.running) return
+        if (editingLocked()) return
         val previous = canvasUndoStack.removeLastOrNull() ?: return
         canvasRedoStack.addLast(mutableState.value.canvasItems)
         applyCanvasHistory(previous)
     }
 
     fun redoCanvas() {
-        if (repository.state.value.running) return
+        if (editingLocked()) return
         val next = canvasRedoStack.removeLastOrNull() ?: return
         canvasUndoStack.addLast(mutableState.value.canvasItems)
         applyCanvasHistory(next)
@@ -528,7 +572,7 @@ class MediaTrimViewModel @Inject constructor(
     fun onSelectedStartChange(position: Float) {
         val current = mutableState.value
         val segment = current.selectedSegment ?: return
-        if (!current.ready || repository.state.value.running) return
+        if (!current.ready || editingLocked()) return
         val start = position.roundToLong()
             .coerceIn(0L, segment.sourceEndMs - MEDIA_TRIM_MIN_SEGMENT_MS)
         updateSelectedSegment(segment.copy(sourceStartMs = start))
@@ -537,7 +581,7 @@ class MediaTrimViewModel @Inject constructor(
     fun onSelectedEndChange(position: Float) {
         val current = mutableState.value
         val segment = current.selectedSegment ?: return
-        if (!current.ready || repository.state.value.running) return
+        if (!current.ready || editingLocked()) return
         val end = position.roundToLong()
             .coerceIn(segment.sourceStartMs + MEDIA_TRIM_MIN_SEGMENT_MS, current.durationMs)
         updateSelectedSegment(segment.copy(sourceEndMs = end))
@@ -545,7 +589,7 @@ class MediaTrimViewModel @Inject constructor(
 
     fun setSegmentSpeed(segmentId: String, speed: Float) {
         val current = mutableState.value
-        if (!current.ready || repository.state.value.running) return
+        if (!current.ready || editingLocked()) return
         val segment = current.segments.firstOrNull { it.id == segmentId } ?: return
         if (!speed.isFinite() || speed !in MEDIA_TRIM_MIN_SPEED..MEDIA_TRIM_MAX_SPEED) {
             mutableState.update { it.copy(notice = "变速范围仅支持 0.25× – 4×") }
@@ -557,7 +601,7 @@ class MediaTrimViewModel @Inject constructor(
     fun splitAtPlayhead() {
         val current = mutableState.value
         val segment = current.selectedSegment ?: return
-        if (!current.ready || repository.state.value.running) return
+        if (!current.ready || editingLocked()) return
         val sourcePosition = trimTimelinePositionAt(current.segments, current.playheadTimelineMs)
             ?.takeIf { it.segment.id == segment.id }
             ?.sourcePositionMs
@@ -580,7 +624,7 @@ class MediaTrimViewModel @Inject constructor(
 
     fun deleteSegment(segmentId: String) {
         val current = mutableState.value
-        if (!current.ready || repository.state.value.running) return
+        if (!current.ready || editingLocked()) return
         if (current.segments.size <= 1) {
             mutableState.update { it.copy(notice = "至少需要保留一个选段") }
             return
@@ -599,7 +643,7 @@ class MediaTrimViewModel @Inject constructor(
 
     fun moveSegment(segmentId: String, targetIndex: Int) {
         val current = mutableState.value
-        if (!current.ready || repository.state.value.running) return
+        if (!current.ready || editingLocked()) return
         val moved = current.segments.moved(segmentId, targetIndex)
         if (moved == current.segments) return
         commitSegments(
@@ -618,7 +662,7 @@ class MediaTrimViewModel @Inject constructor(
 
     fun addSegment() {
         val current = mutableState.value
-        if (!current.ready || repository.state.value.running) return
+        if (!current.ready || editingLocked()) return
         val uncovered = current.segments.firstUncoveredTrimRange(current.durationMs)
         val selected = current.selectedSegment
         val range = uncovered ?: selected?.let { segment ->
@@ -726,7 +770,7 @@ class MediaTrimViewModel @Inject constructor(
         endCanvasEdit()
         val current = mutableState.value
         val source = current.source ?: return
-        if (!current.ready || repository.state.value.running) return
+        if (!current.ready || editingLocked()) return
         if (current.project != null && current.project.clips.none { clip ->
                 clip.videoEnabled &&
                     current.project.track(clip.trackId)?.type == NleTrackType.VIDEO &&
@@ -741,15 +785,17 @@ class MediaTrimViewModel @Inject constructor(
         pausePreview()
         val canvasItems = normalizeCanvasItems(current.canvasItems, current.timelineDurationMs)
         val project = current.project?.copy(canvasItems = canvasItems)
+        val request = MediaTrimRequest(
+            segments = current.project?.let { listOf(TrimSegment("nle", 0, it.durationMs)) }
+                ?: current.segments,
+            canvasItems = canvasItems,
+            project = project,
+        )
+        lastExportRequest = request
         repository.start(
             task,
             source.output,
-            MediaTrimRequest(
-                segments = current.project?.let { listOf(TrimSegment("nle", 0, it.durationMs)) }
-                    ?: current.segments,
-                canvasItems = canvasItems,
-                project = project,
-            ),
+            request,
         )
     }
 
@@ -757,7 +803,7 @@ class MediaTrimViewModel @Inject constructor(
         endCanvasEdit()
         val current = mutableState.value
         val source = current.source ?: return
-        if (!current.ready || repository.state.value.running) return
+        if (!current.ready || editingLocked()) return
         val segment = current.segments.firstOrNull { it.id == segmentId } ?: return
         val task = sourceTask ?: return
         pausePreview()
@@ -771,15 +817,29 @@ class MediaTrimViewModel @Inject constructor(
                     endMs = (item.endMs - outputStartMs).coerceAtMost(segment.outputDurationMs),
                 )
             }
-        repository.start(
-            task,
-            source.output,
-            MediaTrimRequest(
-                segments = listOf(segment),
-                exportKind = MediaTrimExportKind.CLIP,
-                canvasItems = canvasItems,
-            ),
+        val request = MediaTrimRequest(
+            segments = listOf(segment),
+            exportKind = MediaTrimExportKind.CLIP,
+            canvasItems = canvasItems,
         )
+        lastExportRequest = request
+        repository.start(task, source.output, request)
+    }
+
+    /** Retries the exact last export request (including clip vs. full edit) after a failure. */
+    fun retryExport() {
+        endCanvasEdit()
+        val current = mutableState.value
+        val source = current.source ?: return
+        if (!current.ready || editingLocked()) return
+        val task = sourceTask ?: return
+        val request = lastExportRequest
+        if (request == null) {
+            export()
+            return
+        }
+        pausePreview()
+        repository.start(task, source.output, request)
     }
 
     fun cancelExport() {
@@ -791,17 +851,17 @@ class MediaTrimViewModel @Inject constructor(
     }
 
     fun close() {
-        loadJob?.cancel()
+        attached = false
         importJob?.cancel()
         previewJob?.cancel()
         previewUpdateJob?.cancel()
+        pausePreview()
         releasePlayer()
-        canvasUndoStack.clear()
-        canvasRedoStack.clear()
         canvasEditSnapshot = null
     }
 
     override fun onCleared() {
+        attached = false
         loadJob?.cancel()
         importJob?.cancel()
         previewJob?.cancel()
@@ -809,8 +869,33 @@ class MediaTrimViewModel @Inject constructor(
         releasePlayer()
         projectUndoStack.clear()
         projectRedoStack.clear()
-        MediaClipImporter.cleanup(context)
+        canvasUndoStack.clear()
+        canvasRedoStack.clear()
+        canvasEditSnapshot = null
+        loadedKey = null
+        if (!repository.state.value.running) {
+            CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                MediaClipImporter.cleanup(context)
+            }
+        }
         super.onCleared()
+    }
+
+    private fun restoreVideoPreview(source: MediaTrimSource) {
+        val current = mutableState.value
+        val composition = current.composition ?: try {
+            current.project?.let(::buildProjectComposition)
+                ?: buildComposition(source, current.segments)
+        } catch (error: Throwable) {
+            mutableState.update {
+                it.copy(previewError = "无法更新预览：${error.message ?: "未知错误"}")
+            }
+            return
+        }
+        if (current.composition == null) {
+            mutableState.update { it.copy(composition = composition, previewReady = false) }
+        }
+        prepareVideo(source)
     }
 
     private fun prepareVideo(source: MediaTrimSource) {
@@ -881,13 +966,14 @@ class MediaTrimViewModel @Inject constructor(
         notice: String? = null,
     ) {
         val current = mutableState.value
-        val source = current.source ?: return
-        if (items.any { it.endMs > current.timelineDurationMs }) return
+        if (current.source == null) return
         pausePreview()
         repository.clearResult()
         if (recordHistory) pushCanvasHistory(current.canvasItems)
+        val updatedProject = current.project?.copy(canvasItems = items)
         mutableState.update {
             it.copy(
+                project = updatedProject ?: it.project,
                 canvasItems = items,
                 selectedCanvasItemId = selectedId,
                 canUndoCanvas = canvasUndoStack.isNotEmpty(),
@@ -906,13 +992,14 @@ class MediaTrimViewModel @Inject constructor(
 
     private fun applyCanvasHistory(items: List<MediaCanvasItem>) {
         val current = mutableState.value
-        val normalizedItems = normalizeCanvasItems(items, current.timelineDurationMs)
         repository.clearResult()
+        val updatedProject = current.project?.copy(canvasItems = items)
         mutableState.update {
             it.copy(
-                canvasItems = normalizedItems,
+                project = updatedProject ?: it.project,
+                canvasItems = items,
                 selectedCanvasItemId = it.selectedCanvasItemId?.takeIf { selectedId ->
-                    normalizedItems.any { item -> item.id == selectedId }
+                    items.any { item -> item.id == selectedId }
                 },
                 canUndoCanvas = canvasUndoStack.isNotEmpty(),
                 canRedoCanvas = canvasRedoStack.isNotEmpty(),
@@ -931,24 +1018,13 @@ class MediaTrimViewModel @Inject constructor(
         pausePreview()
         repository.clearResult()
         val clampedPlayhead = playheadTimelineMs.coerceIn(0L, segments.totalOutputDurationMs())
-        val timelineDurationMs = segments.totalOutputDurationMs()
-        val canvasItems = normalizeCanvasItems(current.canvasItems, timelineDurationMs)
-        val timelineDurationChanged = timelineDurationMs != current.timelineDurationMs
-        if (timelineDurationChanged) {
-            canvasUndoStack.clear()
-            canvasRedoStack.clear()
-        }
         mutableState.update {
             it.copy(
                 segments = segments,
                 selectedSegmentId = selectedSegmentId,
                 playheadTimelineMs = clampedPlayhead,
-                canvasItems = canvasItems,
-                selectedCanvasItemId = it.selectedCanvasItemId?.takeIf { selectedId ->
-                    canvasItems.any { item -> item.id == selectedId }
-                },
-                canUndoCanvas = if (timelineDurationChanged) false else it.canUndoCanvas,
-                canRedoCanvas = if (timelineDurationChanged) false else it.canRedoCanvas,
+                // Canvas items keep their original timing; preview/export clamp them to the
+                // current timeline so a transient shrink (delete/undo) never destroys layers.
                 composition = null,
                 previewReady = false,
                 notice = notice ?: it.notice,
@@ -958,6 +1034,7 @@ class MediaTrimViewModel @Inject constructor(
         if (source.kind == MediaKind.VIDEO) schedulePreviewUpdate()
     }
 
+    /** Export/preview projection only: never store the truncated result back into editor state. */
     private fun normalizeCanvasItems(
         items: List<MediaCanvasItem>,
         timelineDurationMs: Long,
@@ -979,17 +1056,18 @@ class MediaTrimViewModel @Inject constructor(
     ) {
         val current = mutableState.value
         if (project == current.project) return
-        val before = historySnapshot ?: current.project
+        val canvasItems = current.canvasItems
+        val updatedProject = project.copy(canvasItems = canvasItems)
+        val before = (historySnapshot ?: current.project)?.copy(canvasItems = canvasItems)
         if (before != null) pushProjectHistory(before)
-        val canvasItems = normalizeCanvasItems(current.canvasItems, project.durationMs)
         pausePreview()
         repository.clearResult()
         mutableState.update {
             it.copy(
-                project = project,
-                selectedClipId = it.selectedClipId?.takeIf { id -> project.clip(id) != null },
-                selectedTrackId = it.selectedTrackId?.takeIf { id -> project.track(id) != null },
-                playheadTimelineMs = it.playheadTimelineMs.coerceIn(0L, project.durationMs),
+                project = updatedProject,
+                selectedClipId = it.selectedClipId?.takeIf { id -> updatedProject.clip(id) != null },
+                selectedTrackId = it.selectedTrackId?.takeIf { id -> updatedProject.track(id) != null },
+                playheadTimelineMs = it.playheadTimelineMs.coerceIn(0L, updatedProject.durationMs),
                 canvasItems = canvasItems,
                 selectedCanvasItemId = it.selectedCanvasItemId?.takeIf { id ->
                     canvasItems.any { item -> item.id == id }
@@ -1012,8 +1090,7 @@ class MediaTrimViewModel @Inject constructor(
     }
 
     private fun applyProjectHistory(project: NleProject) {
-        val current = mutableState.value
-        val canvasItems = normalizeCanvasItems(current.canvasItems, project.durationMs)
+        val canvasItems = project.canvasItems
         repository.clearResult()
         mutableState.update {
             it.copy(
@@ -1022,6 +1099,9 @@ class MediaTrimViewModel @Inject constructor(
                 selectedTrackId = it.selectedTrackId?.takeIf { id -> project.track(id) != null },
                 playheadTimelineMs = it.playheadTimelineMs.coerceIn(0L, project.durationMs),
                 canvasItems = canvasItems,
+                selectedCanvasItemId = it.selectedCanvasItemId?.takeIf { id ->
+                    canvasItems.any { item -> item.id == id }
+                },
                 composition = null,
                 previewReady = false,
                 canUndoProject = projectUndoStack.isNotEmpty(),
@@ -1086,7 +1166,7 @@ class MediaTrimViewModel @Inject constructor(
                 onReady()
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
-            } catch (error: Exception) {
+            } catch (error: Throwable) {
                 mutableState.update {
                     it.copy(previewError = "无法更新预览：${error.message ?: "未知错误"}")
                 }
@@ -1129,7 +1209,7 @@ class MediaTrimViewModel @Inject constructor(
         }
     }
 
-    private fun pausePreview() {
+    fun pausePreview() {
         previewJob?.cancel()
         player?.pause()
         mutableState.update { it.copy(playing = false) }

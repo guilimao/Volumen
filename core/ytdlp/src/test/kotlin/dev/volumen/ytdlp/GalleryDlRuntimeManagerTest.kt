@@ -7,11 +7,15 @@ import dev.volumen.network.GalleryDlDownloader
 import dev.volumen.network.GalleryDlReleaseSource
 import java.io.File
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -105,7 +109,51 @@ class GalleryDlRuntimeManagerTest {
         assertEquals("1.32.23", harness.store.active()?.version?.raw)
     }
 
-    private fun harness(dispatcher: CoroutineDispatcher): Harness {
+    @Test
+    fun `update refuses to activate while a download is active`() = runTest {
+        val harness = harness(UnconfinedTestDispatcher(testScheduler), activeDownloads = { true })
+        val wheel = GalleryDlTestFixtures.wheel(temporaryFolder.root, "1.32.24")
+        val release = GalleryDlTestFixtures.release(wheel, "1.32.24")
+        harness.downloader.wheel = wheel
+
+        val state = harness.manager.update(release)
+
+        assertTrue(state is GalleryDlUpdateState.Failed)
+        assertEquals("1.32.23", harness.store.active()?.version?.raw)
+        assertEquals(listOf("1.32.23"), harness.manager.installedVersions.value.map { it.raw })
+    }
+
+    @Test
+    fun `checkForUpdate maps failures to Failed state`() = runTest {
+        val harness = harness(UnconfinedTestDispatcher(testScheduler))
+        harness.source.error = IllegalStateException("offline")
+
+        val state = harness.manager.checkForUpdate()
+
+        assertTrue(state is GalleryDlUpdateState.Failed)
+        assertEquals(state, harness.manager.state.value)
+    }
+
+    @Test
+    fun `requestCheck completes in the manager scope`() = runBlocking {
+        val harness = harness(Dispatchers.IO)
+        val latest = GalleryDlTestFixtures.wheel(temporaryFolder.root, "1.32.24")
+        harness.source.release = GalleryDlTestFixtures.release(latest, "1.32.24")
+
+        harness.manager.requestCheck()
+
+        val state = withTimeout(5_000) {
+            harness.manager.state.first {
+                it is GalleryDlUpdateState.Available || it is GalleryDlUpdateState.Failed
+            }
+        }
+        assertTrue(state is GalleryDlUpdateState.Available)
+    }
+
+    private fun harness(
+        dispatcher: CoroutineDispatcher,
+        activeDownloads: suspend () -> Boolean = { false },
+    ): Harness {
         val installer = GalleryDlInstaller(temporaryFolder.newFolder())
         val store = FailingActivationStore(installer)
         val previousWheel = GalleryDlTestFixtures.wheel(temporaryFolder.root, "1.32.23")
@@ -125,6 +173,7 @@ class GalleryDlRuntimeManagerTest {
             workRoot = temporaryFolder.newFolder(),
             bundledVersion = GalleryDlVersion(GalleryDlRuntimeManager.BUNDLED_VERSION),
             dispatcher = dispatcher,
+            activeDownloads = activeDownloads,
         )
         return Harness(manager, store, installer, source, downloader, probe)
     }
@@ -154,7 +203,11 @@ class GalleryDlRuntimeManagerTest {
 
     private class FakeSource : GalleryDlReleaseSource {
         var release: GalleryDlRelease? = null
-        override suspend fun fetchLatest(): GalleryDlRelease = checkNotNull(release)
+        var error: Exception? = null
+        override suspend fun fetchLatest(): GalleryDlRelease {
+            error?.let { throw it }
+            return checkNotNull(release)
+        }
     }
 
     private class FakeDownloader : GalleryDlDownloader {

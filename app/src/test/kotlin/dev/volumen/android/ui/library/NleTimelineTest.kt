@@ -408,6 +408,44 @@ class NleTimelineTest {
         assertSame(project, project.toggleTrackHidden("missing"))
     }
 
+    @Test
+    fun splitEnablementUsesOutputDurationsForClipsAndLinkedGroups() {
+        val project = nleProjectForSource(mediaSource(durationMs = 2_000L)).let {
+            it.copy(clips = it.clips.map { clip -> clip.copy(speed = 2f) })
+        }
+        assertTrue(project.canSplitClipAt("clip-source", 400L))
+        assertFalse(project.canSplitClipAt("clip-source", 50L))
+        assertFalse(project.canSplitClipAt("clip-source", 1_000L))
+        assertFalse(project.canSplitClipAt("missing", 400L))
+        // A 4x clip lasts 250ms on the timeline; 25ms of output is below the 100ms minimum.
+        val fast = nleProjectForSource(mediaSource(durationMs = 1_000L)).let {
+            it.copy(clips = it.clips.map { clip -> clip.copy(speed = 4f) })
+        }
+        assertFalse(fast.canSplitClipAt("clip-source", 25L))
+        assertTrue(fast.canSplitClipAt("clip-source", 100L))
+
+        val separated = nleProjectForSource(mediaSource(durationMs = 2_000L))
+            .separateClipAudioVideo("clip-source")
+        val video = separated.clips.single { it.videoEnabled }
+        val audio = separated.clips.single { it.audioEnabled }
+        val offset = separated.copy(
+            clips = separated.clips.map {
+                if (it.id == audio.id) it.copy(timelineStartMs = 100L) else it
+            },
+        )
+        assertTrue(offset.canSplitClipAt(video.id, 500L))
+        assertFalse(offset.canSplitClipAt(video.id, 50L))
+        // Every split candidate agrees with the actual split operation.
+        assertEquals(
+            offset != offset.splitClipAt(video.id, 500L),
+            offset.canSplitClipAt(video.id, 500L),
+        )
+        assertEquals(
+            offset != offset.splitClipAt(video.id, 50L),
+            offset.canSplitClipAt(video.id, 50L),
+        )
+    }
+
     private fun mediaSource(
         id: String = "source",
         durationMs: Long = 1_000L,

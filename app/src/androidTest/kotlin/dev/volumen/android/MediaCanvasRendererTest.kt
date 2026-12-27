@@ -6,6 +6,7 @@ import android.graphics.Color
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import dev.volumen.android.ui.library.CanvasPoint
 import dev.volumen.android.ui.library.MediaCanvasItem
+import dev.volumen.android.ui.library.MediaCanvasOverlay
 import dev.volumen.android.ui.library.MediaCanvasRenderer
 import dev.volumen.android.ui.library.MediaCanvasType
 import org.junit.Assert.assertEquals
@@ -101,6 +102,74 @@ class MediaCanvasRendererTest {
             } finally {
                 bitmap.recycle()
             }
+        }
+    }
+
+    @Test
+    fun wrappedTextInSmallBoxStillDrawsVisiblePixels() {
+        val item = MediaCanvasItem(
+            id = "title",
+            type = MediaCanvasType.TEXT,
+            startMs = 0,
+            endMs = 1_000,
+            color = Color.MAGENTA,
+            x = 0.05f,
+            y = 0.1f,
+            width = 0.9f,
+            height = 0.8f,
+            text = "HELLO",
+        )
+        val bitmap = requireNotNull(MediaCanvasRenderer.render(listOf(item), width = 64, height = 64))
+        try {
+            val pixels = IntArray(bitmap.width * bitmap.height)
+            bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+            val magenta = pixels.count { pixel ->
+                val red = pixel shr 16 and 0xFF
+                val green = pixel shr 8 and 0xFF
+                val blue = pixel and 0xFF
+                red > 180 && blue > 180 && green < 100
+            }
+            assertTrue("Expected magenta text pixels, got $magenta", magenta > 100)
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    @Test
+    fun overlayDrawsActiveTextAtTimelinePosition() {
+        val item = MediaCanvasItem(
+            id = "title",
+            type = MediaCanvasType.TEXT,
+            startMs = 300,
+            endMs = 450,
+            color = Color.MAGENTA,
+            x = 0.05f,
+            y = 0.1f,
+            width = 0.9f,
+            height = 0.8f,
+            text = "HELLO",
+        )
+        val overlay = MediaCanvasOverlay(listOf(item))
+        val bitmap = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
+        try {
+            overlay.onDraw(Canvas(bitmap), 100_000L)
+            assertEquals(0, magentaCount(bitmap))
+            overlay.onDraw(Canvas(bitmap), 400_000L)
+            val count = magentaCount(bitmap)
+            assertTrue("Expected overlay text pixels, got $count", count > 10)
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    private fun magentaCount(bitmap: Bitmap): Int {
+        val pixels = IntArray(bitmap.width * bitmap.height)
+        bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+        return pixels.count { pixel ->
+            val red = pixel shr 16 and 0xFF
+            val green = pixel shr 8 and 0xFF
+            val blue = pixel and 0xFF
+            red > 180 && blue > 180 && green < 100
         }
     }
 

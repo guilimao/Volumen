@@ -1,6 +1,9 @@
 package dev.volumen.android.ui.download
 
 import android.content.Context
+import android.net.Uri
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import dev.volumen.data.downloads.DownloadRepository
@@ -14,23 +17,25 @@ import dev.volumen.model.FormatCatalog
 import dev.volumen.model.FormatCategory
 import dev.volumen.model.FormatChoice
 import dev.volumen.model.FormatGroup
-import dev.volumen.model.MediaInfo
-import dev.volumen.model.MediaErrorMapper
 import dev.volumen.model.MediaErrorCode
+import dev.volumen.model.MediaErrorMapper
 import dev.volumen.model.MediaException
+import dev.volumen.model.MediaInfo
 import dev.volumen.model.QualityMode
-import java.net.URI
+import java.net.IDN
+import java.util.Locale
 import javax.inject.Inject
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
-import androidx.lifecycle.ViewModel
-import androidx.lifecycle.viewModelScope
 
 @HiltViewModel
 class DownloadViewModel @Inject constructor(
@@ -67,15 +72,31 @@ class DownloadViewModel @Inject constructor(
     val tasks: StateFlow<List<DownloadTask>> = repository.observeTasks()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
+    private var inspectJob: Job? = null
+    private var inspectGeneration = 0L
+    private var draftRevision = 0L
+
     init {
         viewModelScope.launch {
-            mutableQuality.value = settings.settings.first().defaultQuality
+            settings.settings
+                .map { it.defaultQuality }
+                .distinctUntilChanged()
+                .collect { mutableQuality.value = it }
         }
     }
 
     fun setUrl(value: String) {
         mutableUrl.value = value
+        cancelInspect()
         resetSelection()
+        draftRevision += 1
+    }
+
+    private fun cancelInspect() {
+        inspectGeneration += 1
+        inspectJob?.cancel()
+        inspectJob = null
+        mutableInspecting.value = false
     }
 
     private fun resetSelection() {
@@ -87,57 +108,67 @@ class DownloadViewModel @Inject constructor(
         mutableSelectedImageIds.value = emptySet()
         mutableSelectedCategory.value = null
         mutableFormatGroups.value = emptyList()
+        draftRevision += 1
     }
 
     fun importUrl(value: String) {
         setUrl(value)
-        inspect(value)
+        inspect()
     }
 
     fun inspect(urlOverride: String? = null) {
-        val candidate = (urlOverride ?: mutableUrl.value).trim()
-        if (!isSupportedUrl(candidate)) {
+        val candidate = extractUrlFromText(urlOverride ?: mutableUrl.value)
+        cancelInspect()
+        resetSelection()
+        if (candidate == null) {
             mutableError.value = "请输入有效的 http 或 https 媒体链接"
             return
         }
+        val generation = inspectGeneration
         mutableInspecting.value = true
-        mutableError.value = null
-        viewModelScope.launch {
+        inspectJob = viewModelScope.launch {
             try {
+                // Read the latest saved default so a cold-start shared link uses the current setting.
+                val preferredQuality = settings.settings.first().defaultQuality
+                mutableQuality.value = preferredQuality
                 val info = engineGateway.inspect(candidate)
+                if (generation != inspectGeneration) return@launch
                 if (info.isLive) {
                     mutableMedia.value = null
                     mutableError.value = "暂不支持下载直播流"
-                } else {
-                    val groups = FormatCatalog.build(info, ffmpegAvailable = true)
-                    val selected = FormatCatalog.defaultChoice(info, groups, mutableQuality.value)
-                    if (selected == null) {
-                        throw MediaException(MediaErrorCode.NO_MEDIA, "链接中没有可下载的格式")
-                    }
-                    mutableFormatGroups.value = groups
-                    mutableSelectedImageIds.value = groups
-                        .firstOrNull { it.category == FormatCategory.IMAGE }
-                        ?.choices
-                        .orEmpty()
-                        .map { it.id }
-                        .toSet()
-                    mutableSelectedFormat.value = selected
-                    mutableSelectedCategory.value = selected.category
-                    mutableSelectedAudioFormat.value = groups
-                        .firstOrNull { it.category == FormatCategory.AUDIO }
-                        ?.customChoices
-                        ?.firstOrNull()
-                    mutableCustomExpanded.value = false
-                    mutableMedia.value = info
-                    mutableUrl.value = candidate
+                    return@launch
                 }
+                val groups = FormatCatalog.build(info, ffmpegAvailable = true)
+                val selected = FormatCatalog.defaultChoice(info, groups, preferredQuality)
+                    ?: throw MediaException(MediaErrorCode.NO_MEDIA, "链接中没有可下载的格式")
+                if (generation != inspectGeneration) return@launch
+                mutableFormatGroups.value = groups
+                mutableSelectedImageIds.value = groups
+                    .firstOrNull { it.category == FormatCategory.IMAGE }
+                    ?.choices
+                    .orEmpty()
+                    .map { it.id }
+                    .toSet()
+                mutableSelectedFormat.value = selected
+                mutableSelectedCategory.value = selected.category
+                mutableSelectedAudioFormat.value = groups
+                    .firstOrNull { it.category == FormatCategory.AUDIO }
+                    ?.customChoices
+                    ?.firstOrNull()
+                mutableCustomExpanded.value = false
+                mutableMedia.value = info
+                mutableUrl.value = candidate
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                mutableMedia.value = null
-                mutableError.value = friendlyError(error)
+                if (generation == inspectGeneration) {
+                    mutableMedia.value = null
+                    mutableError.value = friendlyError(error)
+                }
             } finally {
-                mutableInspecting.value = false
+                if (generation == inspectGeneration) {
+                    mutableInspecting.value = false
+                }
             }
         }
     }
@@ -153,6 +184,7 @@ class DownloadViewModel @Inject constructor(
                 .firstOrNull { it.category == category }
                 ?.let { group -> group.choices.firstOrNull() ?: group.customChoices.firstOrNull() }
         }
+        draftRevision += 1
     }
 
     fun selectFormat(choice: FormatChoice) {
@@ -167,10 +199,12 @@ class DownloadViewModel @Inject constructor(
                 ?.customChoices
                 ?.firstOrNull()
         }
+        draftRevision += 1
     }
 
     fun selectAudioFormat(choice: FormatChoice) {
         mutableSelectedAudioFormat.value = choice
+        draftRevision += 1
     }
 
     fun setImageSelected(choice: FormatChoice, selected: Boolean) {
@@ -183,6 +217,7 @@ class DownloadViewModel @Inject constructor(
         if (mutableSelectedCategory.value == FormatCategory.IMAGE) {
             mutableSelectedFormat.value = imageChoices().firstOrNull { it.id in mutableSelectedImageIds.value }
         }
+        draftRevision += 1
     }
 
     fun setAllImagesSelected(selected: Boolean) {
@@ -191,10 +226,12 @@ class DownloadViewModel @Inject constructor(
         if (mutableSelectedCategory.value == FormatCategory.IMAGE) {
             mutableSelectedFormat.value = choices.firstOrNull { it.id in mutableSelectedImageIds.value }
         }
+        draftRevision += 1
     }
 
     fun toggleCustomFormats() {
         mutableCustomExpanded.value = !mutableCustomExpanded.value
+        draftRevision += 1
     }
 
     fun download() {
@@ -206,6 +243,7 @@ class DownloadViewModel @Inject constructor(
         val audio = mutableSelectedAudioFormat.value
         val groups = mutableFormatGroups.value
         val sourceUrl = mutableUrl.value
+        val startRevision = draftRevision
         mutableEnqueuing.value = true
         viewModelScope.launch {
             try {
@@ -228,13 +266,18 @@ class DownloadViewModel @Inject constructor(
                 val requests = choices.map { choice ->
                     buildDownloadRequest(info, choice, audio, sourceUrl)
                 }
+                val saveFolder = settings.settings.first().saveFolder
                 requests.forEach { request ->
                     val task = repository.enqueue(request)
-                    DownloadService.start(context, DownloadService.ACTION_ENQUEUE, task.id)
+                    DownloadService.start(context, DownloadService.ACTION_ENQUEUE, task.id, saveFolder)
                 }
-                mutableMedia.value = null
-                mutableUrl.value = ""
-                resetSelection()
+                // Only clear the form if the user did not edit it while the enqueue was running.
+                if (draftRevision == startRevision) {
+                    mutableUrl.value = ""
+                    resetSelection()
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (error: Exception) {
                 mutableError.value = friendlyError(error)
             } finally {
@@ -248,14 +291,22 @@ class DownloadViewModel @Inject constructor(
         ?.choices
         .orEmpty()
 
-    fun pause(taskId: String) = DownloadService.start(context, DownloadService.ACTION_PAUSE, taskId)
-    fun resume(taskId: String) = DownloadService.start(context, DownloadService.ACTION_RESUME, taskId)
-    fun cancel(taskId: String) = DownloadService.start(context, DownloadService.ACTION_CANCEL, taskId)
+    private fun startService(action: String, taskId: String?) {
+        viewModelScope.launch {
+            val saveFolder = settings.settings.first().saveFolder
+            DownloadService.start(context, action, taskId, saveFolder)
+        }
+    }
+
+    fun pause(taskId: String) = startService(DownloadService.ACTION_PAUSE, taskId)
+    fun resume(taskId: String) = startService(DownloadService.ACTION_RESUME, taskId)
+    fun cancel(taskId: String) = startService(DownloadService.ACTION_CANCEL, taskId)
 
     fun retry(taskId: String) {
         viewModelScope.launch {
+            val saveFolder = settings.settings.first().saveFolder
             repository.updateStatus(taskId, DownloadStatus.QUEUED, null)
-            DownloadService.start(context, DownloadService.ACTION_RETRY, taskId)
+            DownloadService.start(context, DownloadService.ACTION_RETRY, taskId, saveFolder)
         }
     }
 
@@ -267,12 +318,43 @@ class DownloadViewModel @Inject constructor(
         MediaErrorMapper.fromThrowable(error).message
 
     companion object {
-        fun isSupportedUrl(value: String): Boolean = runCatching {
-            val uri = URI(value.trim())
-            (uri.scheme == "https" || uri.scheme == "http") && !uri.host.isNullOrBlank()
-        }.getOrDefault(false)
-
+        fun isSupportedUrl(value: String): Boolean = extractUrlFromText(value) != null
     }
+}
+
+private val SHARED_URL_PATTERN = Regex("https?://[^\\s<>\"'，。；：！？）】》]+", RegexOption.IGNORE_CASE)
+private const val URL_TRAILING_PUNCTUATION = ".,;:!?)]}>\"'，。；：！？）】》"
+
+/**
+ * Extracts the first http(s) URL from pasted or shared text, trimming trailing punctuation.
+ * Accepts uppercase schemes and IDN hosts, and rejects anything that is not http(s).
+ */
+fun extractUrlFromText(value: String): String? {
+    val trimmed = value.trim()
+    if (trimmed.isEmpty()) return null
+    val match = SHARED_URL_PATTERN.find(trimmed)
+    val raw = when {
+        match != null -> match.value
+        trimmed.none(Char::isWhitespace) -> trimmed
+        else -> return null
+    }
+    val candidate = raw.trimEnd { it in URL_TRAILING_PUNCTUATION }
+    if (candidate.isEmpty()) return null
+    val uri = runCatching { Uri.parse(candidate) }.getOrNull() ?: return null
+    val scheme = uri.scheme?.lowercase(Locale.ROOT)
+    if (scheme != "http" && scheme != "https") return null
+    val host = uri.host
+    if (host.isNullOrBlank()) {
+        // Some Uri implementations do not expose a host for IDN authorities; validate manually.
+        val authority = uri.authority ?: return null
+        val hostPart = authority.substringAfterLast('@').substringBefore(':')
+        if (hostPart.isBlank() || hostPart.any(Char::isWhitespace)) return null
+        val asciiHost = runCatching { IDN.toASCII(hostPart) }.getOrNull() ?: return null
+        if (asciiHost.isBlank()) return null
+    } else if (host.any(Char::isWhitespace)) {
+        return null
+    }
+    return candidate
 }
 
 internal fun buildDownloadRequest(

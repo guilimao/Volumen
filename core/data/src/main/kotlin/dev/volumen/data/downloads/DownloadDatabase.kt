@@ -5,7 +5,11 @@ import androidx.room.migration.Migration
 import androidx.room.RoomDatabase
 import androidx.sqlite.db.SupportSQLiteDatabase
 
-@Database(entities = [DownloadRecordEntity::class, MediaScanIndexEntity::class], version = 3, exportSchema = true)
+@Database(
+    entities = [DownloadRecordEntity::class, MediaScanIndexEntity::class, DownloadProgressEntity::class],
+    version = 4,
+    exportSchema = true,
+)
 abstract class DownloadDatabase : RoomDatabase() {
     abstract fun downloadDao(): DownloadDao
 
@@ -39,6 +43,26 @@ abstract class DownloadDatabase : RoomDatabase() {
                 """.trimIndent())
                 db.execSQL("CREATE INDEX IF NOT EXISTS `index_media_scan_index_saveFolder` ON `media_scan_index` (`saveFolder`)")
                 db.execSQL("CREATE INDEX IF NOT EXISTS `index_media_scan_index_taskId` ON `media_scan_index` (`taskId`)")
+            }
+        }
+
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_downloads_status` ON `downloads` (`status`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_downloads_createdAtEpochMs` ON `downloads` (`createdAtEpochMs`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_downloads_extractor` ON `downloads` (`extractor`)")
+                db.execSQL("""
+                    CREATE TABLE IF NOT EXISTS `download_progress` (
+                        `taskId` TEXT NOT NULL,
+                        `downloadedBytes` INTEGER NOT NULL,
+                        `totalBytes` INTEGER,
+                        `speedBytesPerSecond` REAL,
+                        `etaSeconds` INTEGER,
+                        `fragmentIndex` INTEGER,
+                        `fragmentCount` INTEGER,
+                        PRIMARY KEY(`taskId`)
+                    )
+                """.trimIndent())
             }
         }
     }

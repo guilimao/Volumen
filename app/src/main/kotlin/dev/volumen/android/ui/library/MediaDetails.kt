@@ -1,5 +1,6 @@
 package dev.volumen.android.ui.library
 
+import android.net.Uri
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -73,6 +74,7 @@ fun MediaDetailsSheet(
     sourceMetadata: MediaMetadata? = null,
     onStartGif: (GifConversionConfig, List<DownloadOutput>) -> Unit = { _, _ -> },
     onGifSettingsOpened: () -> Unit = {},
+    conversionRunning: Boolean = false,
 ) {
     val context = LocalContext.current
     MediaDetailsSheet(
@@ -84,6 +86,7 @@ fun MediaDetailsSheet(
         sourceMetadata = sourceMetadata,
         onStartGif = onStartGif,
         onGifSettingsOpened = onGifSettingsOpened,
+        conversionRunning = conversionRunning,
         mediaLoader = { selectedTask, selectedOutput ->
             LibraryMediaResolver.inspect(context, selectedTask, selectedOutput)
         },
@@ -102,6 +105,7 @@ internal fun MediaDetailsSheet(
     sourceMetadata: MediaMetadata? = null,
     onStartGif: (GifConversionConfig, List<DownloadOutput>) -> Unit = { _, _ -> },
     onGifSettingsOpened: () -> Unit = {},
+    conversionRunning: Boolean = false,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
@@ -138,6 +142,7 @@ internal fun MediaDetailsSheet(
                     sourceMetadata = sourceMetadata,
                     onStartGif = onStartGif,
                     onGifSettingsOpened = onGifSettingsOpened,
+                    conversionRunning = conversionRunning,
                 )
             }
         }
@@ -155,14 +160,20 @@ private fun MediaDetailsSheetContent(
     sourceMetadata: MediaMetadata?,
     onStartGif: (GifConversionConfig, List<DownloadOutput>) -> Unit,
     onGifSettingsOpened: () -> Unit,
+    conversionRunning: Boolean,
 ) {
     val context = LocalContext.current
     val resolvedOutput = media?.output ?: output
-    val kind = media?.kind ?: LibraryMediaResolver.mediaKind(context, task, resolvedOutput)
+    // While metadata is loading, avoid a main-thread ContentResolver.getType query; extension and
+    // task kind are enough for the initial action list and are replaced by the resolved kind.
+    val kind = media?.kind ?: remember(task.id, output.name, output.uri) {
+        fallbackMediaKind(task, resolvedOutput)
+    }
     val previewTask = task.copy(outputName = resolvedOutput.name, outputUri = resolvedOutput.uri)
     val previewModel = if (kind == MediaKind.IMAGE || kind == MediaKind.GIF) resolvedOutput.uri else task.request.thumbnail
     var showGifSettings by remember { mutableStateOf(false) }
     var gifConfig by remember { mutableStateOf(GifConversionConfig()) }
+    var gifFieldsValid by remember { mutableStateOf(true) }
     val sequenceCandidates = remember(task.outputs, kind) {
         if (kind == MediaKind.IMAGE || kind == MediaKind.GALLERY) {
             task.outputs.filter { output ->
@@ -264,8 +275,9 @@ private fun MediaDetailsSheetContent(
                     Card(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable {
+                            .clickable(enabled = !conversionRunning) {
                                 if (action == ConversionAction.MAKE_GIF) {
+                                    gifFieldsValid = true
                                     onGifSettingsOpened()
                                     showGifSettings = true
                                 } else {
@@ -286,9 +298,16 @@ private fun MediaDetailsSheetContent(
                         }
                     }
                 }
+                if (conversionRunning) {
+                    Text(
+                        "已有转换任务正在进行，请等待完成后再试。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
                 if (showGifSettings) {
                     val selectedSequence = sequenceSelection.selectedOutputs()
-                    val gifError = gifConfig.validationError()
+                    val gifError = gifConfig.validationError(sourceMetadata)
                     Card(
                         modifier = Modifier.fillMaxWidth().testTag("gif-settings-card"),
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
@@ -305,11 +324,13 @@ private fun MediaDetailsSheetContent(
                                 sequenceOutputs = sequenceCandidates,
                                 sequenceSelection = sequenceSelection,
                                 onSequenceSelectionChange = { sequenceSelection = it },
+                                onFieldValidityChange = { gifFieldsValid = it },
                             )
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 TextButton(onClick = { showGifSettings = false }) { Text("收起") }
                                 TextButton(
-                                    enabled = gifError == null && (sequenceCandidates.size <= 1 || selectedSequence.isNotEmpty()),
+                                    enabled = !conversionRunning && gifError == null && gifFieldsValid &&
+                                        (sequenceCandidates.size <= 1 || selectedSequence.isNotEmpty()),
                                     onClick = {
                                         val outputs = if (sequenceCandidates.size > 1) selectedSequence else listOf(resolvedOutput)
                                         onStartGif(gifConfig, outputs)
@@ -317,6 +338,9 @@ private fun MediaDetailsSheetContent(
                                 ) { Text("开始制作") }
                             }
                             gifError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                            if (!gifFieldsValid) {
+                                Text("请修正标红的数值输入", color = MaterialTheme.colorScheme.error)
+                            }
                         }
                     }
                 }
@@ -335,12 +359,14 @@ fun ConversionConfigDialog(
     onDismiss: () -> Unit,
     onStart: (ConversionConfig) -> Unit,
     sourceMetadata: MediaMetadata? = null,
+    conversionRunning: Boolean = false,
 ) {
     var format by remember(action, kind) { mutableStateOf(defaultFormat(action, kind)) }
     var quality by remember(action, kind) { mutableStateOf(80) }
     var gifConfig by remember(action, kind) { mutableStateOf(GifConversionConfig()) }
     var volume by remember(action, kind) { mutableStateOf(1f) }
     var fade by remember(action, kind) { mutableStateOf(0) }
+    var gifFieldsValid by remember(action, kind) { mutableStateOf(true) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -362,7 +388,16 @@ fun ConversionConfigDialog(
                         }
                     }
                 }
-                if (action == ConversionAction.COMPRESS || action == ConversionAction.TRANSCODE) {
+                if (conversionRunning) {
+                    Text(
+                        "已有转换任务正在进行，请等待完成后再试。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+                if ((action == ConversionAction.COMPRESS || action == ConversionAction.TRANSCODE) &&
+                    kind != MediaKind.AUDIO
+                ) {
                     Text("质量", style = MaterialTheme.typography.labelLarge)
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         items(listOf(90 to "高质量", 80 to "均衡", 60 to "小体积")) { (value, label) ->
@@ -379,8 +414,14 @@ fun ConversionConfigDialog(
                         config = gifConfig,
                         onConfigChange = { gifConfig = it },
                         sourceMetadata = sourceMetadata,
+                        onFieldValidityChange = { gifFieldsValid = it },
                     )
-                    gifConfig.validationError()?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                    gifConfig.validationError(sourceMetadata)?.let {
+                        Text(it, color = MaterialTheme.colorScheme.error)
+                    }
+                    if (!gifFieldsValid) {
+                        Text("请修正标红的数值输入", color = MaterialTheme.colorScheme.error)
+                    }
                 }
                 if (action == ConversionAction.ADJUST_AUDIO) {
                     Text("音量", style = MaterialTheme.typography.labelLarge)
@@ -418,7 +459,12 @@ fun ConversionConfigDialog(
                         ),
                     ),
                 )
-            }, enabled = action != ConversionAction.MAKE_GIF || gifConfig.validationError() == null) { Text("开始") }
+            },
+                enabled = !conversionRunning && (
+                    action != ConversionAction.MAKE_GIF ||
+                        (gifConfig.validationError(sourceMetadata) == null && gifFieldsValid)
+                    ),
+            ) { Text("开始") }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("取消") }
@@ -476,3 +522,20 @@ private val MediaKind.label: String
         MediaKind.VIDEO -> "视频"
         MediaKind.AUDIO -> "音频"
     }
+
+/** Pure extension-based fallback used before the asynchronous media inspection completes. */
+private fun fallbackMediaKind(task: DownloadTask, output: DownloadOutput): MediaKind {
+    val extension = output.name.substringAfterLast('.', "").lowercase().ifBlank {
+        Uri.parse(output.uri).lastPathSegment.orEmpty()
+            .substringBefore('?')
+            .substringAfterLast('.', "")
+            .lowercase()
+    }
+    return when (extension) {
+        "gif" -> MediaKind.GIF
+        "jpg", "jpeg", "jpe", "jfif", "png", "apng", "webp", "bmp", "heic", "heif" -> MediaKind.IMAGE
+        "m4a", "m4b", "mp3", "aac", "ogg", "oga", "opus", "flac", "wav", "mka", "weba" -> MediaKind.AUDIO
+        "mp4", "m4v", "mkv", "webm", "mov", "avi", "mpeg", "mpg", "3gp", "ts" -> MediaKind.VIDEO
+        else -> task.request.mediaKind
+    }
+}

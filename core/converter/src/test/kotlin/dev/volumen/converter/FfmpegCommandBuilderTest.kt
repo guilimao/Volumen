@@ -74,7 +74,9 @@ class FfmpegCommandBuilderTest {
     }
 
     @Test
-    fun `MP4 transcode selects native MPEG-4 and AAC`() {
+    fun `MP4 mpeg4 round-trip transcode uses bundled decoder and native encoder`() {
+        // The bundled FFmpeg enables the mpeg4 decoder as well as the mpeg4 encoder, so an MP4
+        // produced by this module can be transcoded again without an external decoder.
         val output = File("/output/clip-transcoded.mp4")
 
         val command = builder.video(
@@ -87,6 +89,7 @@ class FfmpegCommandBuilderTest {
         assertEquals("mpeg4", valueAfter(command, "-c:v"))
         assertEquals("aac", valueAfter(command, "-c:a"))
         assertEquals("4", valueAfter(command, "-q:v"))
+        assertEquals("yuv420p", valueAfter(command, "-pix_fmt"))
     }
 
     @Test
@@ -159,6 +162,31 @@ class FfmpegCommandBuilderTest {
             assertTrue(valueAfter(command, "-i").endsWith("frame-%04d.png"))
             assertFalse(graph.contains("fps="))
             assertFalse(graph.contains("setpts="))
+            assertEquals("0", valueAfter(command, "-vsync"))
+            assertFalse(command.contains("-r"))
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `timestamped GIF fixed frame rate is applied through output rate`() {
+        val directory = Files.createTempDirectory("volumen-gif-fixed-rate").toFile()
+        try {
+            val first = File(directory, "frame-0000.png")
+            val second = File(directory, "frame-0001.png")
+            first.writeText("")
+            second.writeText("")
+            check(first.setLastModified(1_600_000_000_000L))
+            check(second.setLastModified(1_600_000_000_200L))
+            val command = builder.gifFromTimestampedImages(
+                listOf(first, second),
+                File(directory, "out.gif"),
+                GifOptions(frameDurationsMillis = listOf(200, 100), fps = 10.0),
+            )
+
+            assertEquals("10.000", valueAfter(command, "-r"))
+            assertFalse(command.contains("-vsync"))
         } finally {
             directory.deleteRecursively()
         }
@@ -495,6 +523,7 @@ class FfmpegCommandBuilderTest {
                 outputFormat = AudioFormat.M4A,
                 bitrateKbps = 160,
             ),
+            durationSeconds = 10.0,
         )
 
         assertCommonArguments(command, output)
@@ -502,9 +531,50 @@ class FfmpegCommandBuilderTest {
         assertTrue(command.contains("-vn"))
         assertEquals("aac", valueAfter(command, "-c:a"))
         assertEquals("160k", valueAfter(command, "-b:a"))
+        assertEquals("mp4", valueAfter(command, "-f"))
         val filter = valueAfter(command, "-af")
         assertTrue(filter.startsWith("volume=1.500,afade=t=in:st=0:d=0.250"))
-        assertTrue(filter.contains("areverse,afade=t=in:st=0:d=0.500,areverse"))
+        assertTrue(filter.contains("afade=t=out:st=9.500:d=0.500"))
+        assertFalse(filter.contains("areverse"))
+    }
+
+    @Test
+    fun `audio fade out clamps start when the fade is longer than the media`() {
+        val command = builder.audio(
+            File("/input/clip.mp4"),
+            File("/output/clip-adjusted.m4a"),
+            AudioAdjustOptions(fadeOutMillis = 500),
+            durationSeconds = 0.2,
+        )
+
+        assertTrue(valueAfter(command, "-af").contains("afade=t=out:st=0.000:d=0.500"))
+    }
+
+    @Test
+    fun `audio fade out requires a known duration`() {
+        val error = assertThrows(ConversionException::class.java) {
+            builder.audio(
+                File("/input/clip.mp4"),
+                File("/output/clip-adjusted.m4a"),
+                AudioAdjustOptions(fadeOutMillis = 500),
+            )
+        }
+
+        assertEquals(ConversionException.Kind.INVALID_INPUT, error.kind)
+    }
+
+    @Test
+    fun `audio rejects invalid volume before building filters`() {
+        listOf(0f, -1f, 100.1f, Float.NaN, Float.POSITIVE_INFINITY).forEach { volume ->
+            val error = assertThrows(ConversionException::class.java) {
+                builder.audio(
+                    File("/input/clip.mp4"),
+                    File("/output/clip-adjusted.m4a"),
+                    AudioAdjustOptions(volume = volume),
+                )
+            }
+            assertEquals(ConversionException.Kind.INVALID_INPUT, error.kind)
+        }
     }
 
     @Test
@@ -521,6 +591,7 @@ class FfmpegCommandBuilderTest {
         assertFalse(command.contains("-af"))
         assertEquals("aac", valueAfter(command, "-c:a"))
         assertEquals("0:a:0", valueAfter(command, "-map"))
+        assertEquals("mp4", valueAfter(command, "-f"))
     }
 
     @Test
@@ -536,6 +607,7 @@ class FfmpegCommandBuilderTest {
         assertCommonArguments(command, output)
         assertEquals("aac", valueAfter(command, "-c:a"))
         assertEquals("96k", valueAfter(command, "-b:a"))
+        assertEquals("mp4", valueAfter(command, "-f"))
         assertFalse(command.contains("-af"))
     }
 
@@ -552,6 +624,37 @@ class FfmpegCommandBuilderTest {
         assertCommonArguments(command, output)
         assertEquals("aac", valueAfter(command, "-c:a"))
         assertEquals("192k", valueAfter(command, "-b:a"))
+        assertEquals("mp4", valueAfter(command, "-f"))
+    }
+
+    @Test
+    fun `animation range and crop options reject oversized or overflowing values`() {
+        val invalidOptions = listOf(
+            GifOptions(startSeconds = 86_401.0),
+            GifOptions(durationSeconds = 86_401.0),
+            GifOptions(crop = AnimationCrop(0, 0, 16_385, 10)),
+            GifOptions(crop = AnimationCrop(16_384, 0, 1, 10)),
+            GifOptions(crop = AnimationCrop(Int.MAX_VALUE, 0, 1, 10)),
+            GifOptions(crop = AnimationCrop(-1, 0, 10, 10)),
+        )
+        invalidOptions.forEach { options ->
+            val error = assertThrows(ConversionException::class.java) {
+                builder.gifFromMedia(File("/input/clip.mp4"), File("/output/clip.gif"), options)
+            }
+            assertEquals(ConversionException.Kind.INVALID_INPUT, error.kind)
+        }
+    }
+
+    @Test
+    fun `sub-millisecond positive durations round up instead of formatting as zero`() {
+        val command = builder.gifFromMedia(
+            File("/input/photo.png"),
+            File("/output/photo.gif"),
+            GifOptions(durationSeconds = 0.0004),
+            MediaMetadata(width = 64, height = 64, isStillImage = true),
+        )
+
+        assertEquals("0.001", valueAfter(command, "-t"))
     }
 
     @Test

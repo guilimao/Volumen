@@ -177,4 +177,34 @@ class FormatCatalogTest {
         )
         assertEquals(listOf("format:a2"), groups.first { it.category == FormatCategory.AUDIO }.customChoices.map { it.id })
     }
+
+    @Test
+    fun `default choice honors audio quality modes`() {
+        val info = MediaInfo(
+            id = "1",
+            title = "Media",
+            webpageUrl = "https://example.com",
+            formats = listOf(
+                MediaFormat("v1", "mp4", height = 720, videoCodec = "h264", audioCodec = "aac"),
+                MediaFormat("a1", "m4a", audioCodec = "aac"),
+            ),
+        )
+        val groups = FormatCatalog.build(info, ffmpegAvailable = true)
+        assertEquals(
+            "managed:audio-original",
+            FormatCatalog.defaultChoice(info, groups, QualityMode.AUDIO_ORIGINAL)?.id,
+        )
+        assertEquals(
+            "managed:audio-m4a",
+            FormatCatalog.defaultChoice(info, groups, QualityMode.AUDIO_M4A)?.id,
+        )
+        assertEquals(
+            "managed:best",
+            FormatCatalog.defaultChoice(info, groups, QualityMode.BEST)?.id,
+        )
+        assertEquals(
+            "managed:compatible",
+            FormatCatalog.defaultChoice(info, groups, QualityMode.COMPATIBLE)?.id,
+        )
+    }
 }

@@ -7,6 +7,8 @@ import java.util.Locale
 internal object FfmpegCommandBuilder {
     private const val DEFAULT_STILL_IMAGE_DURATION_SECONDS = 3.0
     private const val MAX_MP4_LOOP_COUNT = 300
+    private const val MAX_ANIMATION_SECONDS = 86_400.0
+    private const val MAX_CROP_DIMENSION = 16_384
 
     fun image(input: File, output: File, options: ImageCompressOptions): List<String> {
         validateImageOptions(options.quality, options.pngCompressionLevel, options.maxWidth, options.maxHeight)
@@ -141,8 +143,8 @@ internal object FfmpegCommandBuilder {
         val arguments = baseCommand()
         val frameDurations = options.frameDurationsMillis
             ?: List(images.size) { options.frameDurationMillis }
-        require(frameDurations.size == images.size) {
-            "GIF frame duration count must match the image count"
+        if (frameDurations.size != images.size) {
+            throw invalidInput("GIF frame duration count must match the image count")
         }
         val frameRate = decimal(
             if (options.useNativeFrameRate) {
@@ -231,13 +233,20 @@ internal object FfmpegCommandBuilder {
     ): List<String> {
         validateGifOptions(options)
         if (images.isEmpty()) throw invalidInput("GIF image sequences require at least one image")
-        val durations = requireNotNull(options.frameDurationsMillis)
-        require(durations.size == images.size) {
-            "GIF frame duration count must match the image count"
+        val durations = options.frameDurationsMillis
+            ?: throw invalidInput("Timestamped GIF frames require per-frame durations")
+        if (durations.size != images.size) {
+            throw invalidInput("GIF frame duration count must match the image count")
         }
         val baseEpochMs = images.first().lastModified()
-        require(baseEpochMs > 0) { "GIF frame files must have valid timestamps" }
-        val pattern = File(requireNotNull(images.first().parentFile), "frame-%04d.png")
+        if (baseEpochMs <= 0) throw invalidInput("GIF frame files must have valid timestamps")
+        val parentDirectory = images.first().parentFile
+            ?: throw invalidInput("GIF frame files must have a parent directory")
+        val extension = images.first().extension.ifBlank { "png" }
+        if (images.any { !it.extension.equals(extension, ignoreCase = true) }) {
+            throw invalidInput("Timestamped GIF frames must share the same image format")
+        }
+        val pattern = File(parentDirectory, "frame-%04d.$extension")
         val arguments = baseCommand()
         arguments += listOf(
             "-itsoffset", decimal(-baseEpochMs / 1_000.0),
@@ -275,12 +284,19 @@ internal object FfmpegCommandBuilder {
         val sourceDurationSeconds = durations.sum() / 1_000.0
         val selectedDurationSeconds = options.durationSeconds
             ?: (sourceDurationSeconds - (options.startSeconds ?: 0.0)).coerceAtLeast(0.0)
+        if (!selectedDurationSeconds.isFinite() || selectedDurationSeconds <= 0.0) {
+            throw invalidInput("Selected range exceeds the image sequence duration")
+        }
         arguments += listOf(
             "-filter_complex", graph,
             "-map", "[out]",
             "-t", decimal(selectedDurationSeconds / options.speed),
-            "-vsync", "0",
         )
+        if (options.useNativeFrameRate) {
+            arguments += listOf("-vsync", "0")
+        } else {
+            arguments += listOf("-r", decimal(gifFrameRate(options, sourceMetadata = null, stillImage = false)))
+        }
         arguments += animationOutputOptions(options)
         arguments += output.absolutePath
         return arguments
@@ -305,7 +321,12 @@ internal object FfmpegCommandBuilder {
         append(",setpts=PTS-STARTPTS")
     }
 
-    fun audio(input: File, output: File, options: AudioAdjustOptions): List<String> {
+    fun audio(
+        input: File,
+        output: File,
+        options: AudioAdjustOptions,
+        durationSeconds: Double? = null,
+    ): List<String> {
         if (!options.volume.isFinite() || options.volume <= 0f || options.volume > 100f) {
             throw invalidInput("volume must be greater than 0 and no greater than 100")
         }
@@ -328,9 +349,14 @@ internal object FfmpegCommandBuilder {
             filters += "afade=t=in:st=0:d=${decimal(options.fadeInMillis / 1_000.0)}"
         }
         if (options.fadeOutMillis > 0) {
-            // Reversing around an input fade produces an end-of-stream fade without needing to
-            // know the source duration in advance.
-            filters += "areverse,afade=t=in:st=0:d=${decimal(options.fadeOutMillis / 1_000.0)},areverse"
+            // The bundled FFmpeg has afade but not areverse, so the fade-out start must be
+            // derived from the source duration by the caller.
+            if (durationSeconds == null || !durationSeconds.isFinite() || durationSeconds <= 0.0) {
+                throw invalidInput("durationSeconds must be a positive finite number to apply a fade-out")
+            }
+            val fadeSeconds = options.fadeOutMillis / 1_000.0
+            val fadeStartSeconds = (durationSeconds - fadeSeconds).coerceAtLeast(0.0)
+            filters += "afade=t=out:st=${decimal(fadeStartSeconds)}:d=${decimal(fadeSeconds)}"
         }
         if (filters.isNotEmpty()) {
             arguments += listOf("-af", filters.joinToString(","))
@@ -340,6 +366,8 @@ internal object FfmpegCommandBuilder {
             "-c:a", "aac",
             "-b:a", "${options.bitrateKbps}k",
             "-movflags", "+faststart",
+            // Be explicit so M4A works even with builds whose ipod muxer is absent.
+            "-f", "mp4",
         )
         arguments += output.absolutePath
         return arguments
@@ -556,9 +584,26 @@ internal object FfmpegCommandBuilder {
         }
         options.startSeconds?.let { requireNonNegative(it, "startSeconds") }
         options.durationSeconds?.let { requirePositive(it, "durationSeconds") }
+        options.startSeconds?.let {
+            if (it > MAX_ANIMATION_SECONDS) {
+                throw invalidInput("startSeconds must not exceed $MAX_ANIMATION_SECONDS")
+            }
+        }
+        options.durationSeconds?.let {
+            if (it > MAX_ANIMATION_SECONDS) {
+                throw invalidInput("durationSeconds must not exceed $MAX_ANIMATION_SECONDS")
+            }
+        }
         options.crop?.let { crop ->
             if (crop.x < 0 || crop.y < 0 || crop.width <= 0 || crop.height <= 0) {
                 throw invalidInput("Crop x/y must be non-negative and width/height must be positive")
+            }
+            if (crop.width > MAX_CROP_DIMENSION || crop.height > MAX_CROP_DIMENSION ||
+                crop.x > MAX_CROP_DIMENSION || crop.y > MAX_CROP_DIMENSION ||
+                crop.x.toLong() + crop.width > MAX_CROP_DIMENSION ||
+                crop.y.toLong() + crop.height > MAX_CROP_DIMENSION
+            ) {
+                throw invalidInput("Crop rectangle must stay within ${MAX_CROP_DIMENSION}x${MAX_CROP_DIMENSION}")
             }
         }
         if (!options.speed.isFinite() || options.speed !in 0.1..10.0) {
@@ -609,7 +654,12 @@ internal object FfmpegCommandBuilder {
     private fun jpegQuality(quality: Int): Int = (31 - quality * 29 / 100).coerceIn(2, 31)
     private fun mpeg4Quality(quality: Int): Int = (31 - quality * 30 / 100).coerceIn(1, 31)
 
-    private fun decimal(value: Double): String = String.format(Locale.ROOT, "%.3f", value)
+    private fun decimal(value: Double): String {
+        if (!value.isFinite()) throw invalidInput("Numeric argument must be finite")
+        val text = String.format(Locale.ROOT, "%.3f", value)
+        // Never emit "0.000" for a positive duration; FFmpeg treats it as invalid or empty.
+        return if (value > 0.0 && text == "0.000") "0.001" else text
+    }
 
     private fun invalidInput(message: String) = ConversionException(
         ConversionException.Kind.INVALID_INPUT,
