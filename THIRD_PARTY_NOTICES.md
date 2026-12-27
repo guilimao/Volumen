@@ -20,6 +20,8 @@ constraints.
 | Hilt / Dagger | Dependency injection | Apache-2.0 |
 | Kotlin / kotlinx.serialization / Coroutines | Language and concurrency | Apache-2.0 |
 | Coil | Thumbnail loading | Apache-2.0 |
+| AndroidX Media3 1.11.2 | Video preview and Transformer-based non-linear trimming | Apache-2.0 |
+| android-gif-drawable 1.2.34 | GIF frame decoding for animation-preserving trim export | MIT |
 
 Reference projects consulted for design evidence include
 [Seal](https://github.com/JunkFood02/Seal),

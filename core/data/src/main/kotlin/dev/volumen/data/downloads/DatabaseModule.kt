@@ -17,6 +17,7 @@ object DatabaseModule {
     fun provideDatabase(@ApplicationContext context: Context): DownloadDatabase =
         Room.databaseBuilder(context, DownloadDatabase::class.java, "volumen.db")
             .addMigrations(DownloadDatabase.MIGRATION_1_2)
+            .addMigrations(DownloadDatabase.MIGRATION_2_3)
             .fallbackToDestructiveMigration()
             .build()
 

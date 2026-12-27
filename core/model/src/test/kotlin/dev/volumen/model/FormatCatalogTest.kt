@@ -45,20 +45,90 @@ class FormatCatalogTest {
     }
 
     @Test
-    fun `image gallery gets one original download choice`() {
+    fun `image gallery exposes each original as an independent choice`() {
         val info = MediaInfo(
             id = "1",
             title = "Gallery",
             webpageUrl = "https://example.com",
             kind = MediaKind.GALLERY,
             items = listOf(
-                MediaItem("1", "https://example.com/1.jpg", "jpg"),
+                MediaItem("1", "https://example.com/1.jpg", "jpg", title = "First image"),
                 MediaItem("2", "https://example.com/2.jpg", "jpg"),
             ),
         )
-        val choice = FormatCatalog.defaultChoice(info, FormatCatalog.build(info, true), QualityMode.COMPATIBLE)
-        assertEquals("gallery:all", choice?.id)
-        assertEquals(MediaKind.GALLERY, choice?.mediaKind)
+        val groups = FormatCatalog.build(info, ffmpegAvailable = true)
+        val imageGroup = groups.single { it.category == FormatCategory.IMAGE }
+        assertEquals(listOf("image:1", "image:2"), imageGroup.choices.map { it.id })
+        assertEquals(listOf("First image", "图像 2 · JPG"), imageGroup.choices.map { it.title })
+        assertEquals(listOf("1", "2"), imageGroup.choices.map { it.mediaItemId })
+        assertEquals(
+            listOf("https://example.com/1.jpg", "https://example.com/2.jpg"),
+            imageGroup.choices.map { it.directUrl },
+        )
+        assertTrue(imageGroup.choices.all { it.selector == "direct" && it.mediaKind == MediaKind.IMAGE })
+        assertEquals("image:1", FormatCatalog.defaultChoice(info, groups, QualityMode.COMPATIBLE)?.id)
+    }
+
+    @Test
+    fun `mixed gallery keeps video and image choices in separate ordered groups`() {
+        val info = MediaInfo(
+            id = "1",
+            title = "Mixed gallery",
+            webpageUrl = "https://example.com",
+            kind = MediaKind.GALLERY,
+            engine = "yt-dlp + gallery-dl",
+            items = listOf(
+                MediaItem("1", "https://example.com/1.jpg", "jpg"),
+                MediaItem("2", "https://example.com/2.png", "png"),
+            ),
+            formats = listOf(
+                MediaFormat("v1", "mp4", height = 720, videoCodec = "h264", audioCodec = "aac"),
+                MediaFormat("a1", "m4a", audioCodec = "aac"),
+            ),
+        )
+        val groups = FormatCatalog.build(info, ffmpegAvailable = true)
+        assertEquals(
+            listOf(FormatCategory.IMAGE, FormatCategory.VIDEO, FormatCategory.AUDIO),
+            groups.map { it.category },
+        )
+        assertEquals("managed:compatible", FormatCatalog.defaultChoice(info, groups, QualityMode.COMPATIBLE)?.id)
+    }
+
+    @Test
+    fun `download selection only includes selected media from the active category`() {
+        val info = MediaInfo(
+            id = "1",
+            title = "Mixed gallery",
+            webpageUrl = "https://example.com",
+            kind = MediaKind.VIDEO,
+            items = listOf(
+                MediaItem("1", "https://example.com/1.jpg", "jpg"),
+                MediaItem("2", "https://example.com/2.jpg", "jpg"),
+            ),
+            formats = listOf(MediaFormat("v1", "mp4", videoCodec = "h264", audioCodec = "aac")),
+        )
+        val groups = FormatCatalog.build(info, ffmpegAvailable = true)
+        val video = FormatCatalog.defaultChoice(info, groups, QualityMode.COMPATIBLE)!!
+
+        val selectedImages = FormatCatalog.choicesForDownload(
+            groups = groups,
+            selectedCategory = FormatCategory.IMAGE,
+            selectedFormat = video,
+            selectedImageIds = setOf("image:2"),
+        )
+        assertEquals(listOf("image:2"), selectedImages.map { it.id })
+        assertEquals("https://example.com/2.jpg", selectedImages.single().directUrl)
+
+        val noImages = FormatCatalog.choicesForDownload(groups, FormatCategory.IMAGE, video, emptySet())
+        assertTrue(noImages.isEmpty())
+
+        val selectedVideo = FormatCatalog.choicesForDownload(
+            groups = groups,
+            selectedCategory = FormatCategory.VIDEO,
+            selectedFormat = video,
+            selectedImageIds = setOf("image:1"),
+        )
+        assertEquals(listOf(video.id), selectedVideo.map { it.id })
     }
 
     @Test

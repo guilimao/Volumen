@@ -1,5 +1,6 @@
 package dev.volumen.android
 
+import android.graphics.BitmapFactory
 import android.net.Uri
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.test.core.app.ActivityScenario
@@ -82,7 +83,12 @@ class ConversionFlowTest {
                         finished,
                         finished.outputs.single(),
                         ConversionAction.MAKE_GIF,
-                        ConversionConfig(format = "gif", gifSeconds = 1.0, gifWidth = 120),
+                        ConversionConfig(
+                            format = "gif",
+                            gifSeconds = 1.0,
+                            gifWidth = 120,
+                            gifNativeResolution = false,
+                        ),
                     )
                 }
                 val gif = entryPoint.downloadRepository().observeTasks()
@@ -94,6 +100,29 @@ class ConversionFlowTest {
                 assertEquals("image/gif", context.contentResolver.getType(Uri.parse(gifOutput.uri)))
                 context.contentResolver.delete(Uri.parse(gifOutput.uri), null, null)
                 entryPoint.downloadRepository().delete(gifId)
+                val nativeGifId = withTimeout(90_000) {
+                    conversionRepository.convert(
+                        finished,
+                        finished.outputs.single(),
+                        ConversionAction.MAKE_GIF,
+                        ConversionConfig(format = "gif", gifSeconds = 1.0),
+                    )
+                }
+                val nativeGif = entryPoint.downloadRepository().observeTasks()
+                    .map { tasks -> tasks.firstOrNull { it.id == nativeGifId } }
+                    .filterNotNull()
+                    .first()
+                assertEquals(DownloadStatus.COMPLETED, nativeGif.status)
+                val nativeGifOutput = nativeGif.outputs.single()
+                val expectedSize = bitmapSize(asset("test1.png"))
+                val actualSize = bitmapSize(
+                    context.contentResolver.openInputStream(Uri.parse(nativeGifOutput.uri))?.use { it.readBytes() }
+                        ?: error("无法读取原生 GIF"),
+                )
+                assertEquals(expectedSize.first, actualSize.first)
+                assertEquals(expectedSize.second, actualSize.second)
+                context.contentResolver.delete(Uri.parse(nativeGifOutput.uri), null, null)
+                entryPoint.downloadRepository().delete(nativeGifId)
                 context.contentResolver.delete(Uri.parse(output.uri), null, null)
                 context.contentResolver.delete(Uri.parse(finished.outputs.single().uri), null, null)
                 entryPoint.downloadRepository().delete(convertedId)
@@ -104,4 +133,10 @@ class ConversionFlowTest {
 
     private fun asset(name: String): ByteArray =
         InstrumentationRegistry.getInstrumentation().context.assets.open(name).use { it.readBytes() }
+
+    private fun bitmapSize(bytes: ByteArray): Pair<Int, Int> {
+        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+        return options.outWidth to options.outHeight
+    }
 }

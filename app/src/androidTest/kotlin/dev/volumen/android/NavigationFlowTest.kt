@@ -54,7 +54,10 @@ class NavigationFlowTest {
 
             compose.onNodeWithText(taskTitle).performScrollTo().performClick()
             compose.onNodeWithText("媒体库").assertIsSelected()
-            compose.onNode(hasText("分享")).assertIsDisplayed()
+            compose.waitUntil(timeoutMillis = 10_000) {
+                compose.onAllNodesWithText("分享").fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onNode(hasText("分享")).performScrollTo().assertIsDisplayed()
 
             compose.onNodeWithText("下载").performClick()
 

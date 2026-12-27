@@ -57,6 +57,8 @@ class DownloadViewModel @Inject constructor(
     val selectedFormat: StateFlow<FormatChoice?> = mutableSelectedFormat.asStateFlow()
     private val mutableSelectedAudioFormat = MutableStateFlow<FormatChoice?>(null)
     val selectedAudioFormat: StateFlow<FormatChoice?> = mutableSelectedAudioFormat.asStateFlow()
+    private val mutableSelectedImageIds = MutableStateFlow<Set<String>>(emptySet())
+    val selectedImageIds: StateFlow<Set<String>> = mutableSelectedImageIds.asStateFlow()
     private val mutableSelectedCategory = MutableStateFlow<FormatCategory?>(null)
     val selectedCategory: StateFlow<FormatCategory?> = mutableSelectedCategory.asStateFlow()
     private val mutableCustomExpanded = MutableStateFlow(false)
@@ -73,11 +75,17 @@ class DownloadViewModel @Inject constructor(
 
     fun setUrl(value: String) {
         mutableUrl.value = value
+        resetSelection()
+    }
+
+    private fun resetSelection() {
         mutableMedia.value = null
         mutableError.value = null
         mutableCustomExpanded.value = false
         mutableSelectedFormat.value = null
         mutableSelectedAudioFormat.value = null
+        mutableSelectedImageIds.value = emptySet()
+        mutableSelectedCategory.value = null
         mutableFormatGroups.value = emptyList()
     }
 
@@ -107,6 +115,12 @@ class DownloadViewModel @Inject constructor(
                         throw MediaException(MediaErrorCode.NO_MEDIA, "链接中没有可下载的格式")
                     }
                     mutableFormatGroups.value = groups
+                    mutableSelectedImageIds.value = groups
+                        .firstOrNull { it.category == FormatCategory.IMAGE }
+                        ?.choices
+                        .orEmpty()
+                        .map { it.id }
+                        .toSet()
                     mutableSelectedFormat.value = selected
                     mutableSelectedCategory.value = selected.category
                     mutableSelectedAudioFormat.value = groups
@@ -132,7 +146,9 @@ class DownloadViewModel @Inject constructor(
         mutableSelectedCategory.value = category
         mutableCustomExpanded.value = false
         val current = mutableSelectedFormat.value
-        if (current == null || current.category != category) {
+        if (category == FormatCategory.IMAGE) {
+            mutableSelectedFormat.value = imageChoices().firstOrNull { it.id in mutableSelectedImageIds.value }
+        } else if (current == null || current.category != category) {
             mutableSelectedFormat.value = mutableFormatGroups.value
                 .firstOrNull { it.category == category }
                 ?.let { group -> group.choices.firstOrNull() ?: group.customChoices.firstOrNull() }
@@ -142,6 +158,9 @@ class DownloadViewModel @Inject constructor(
     fun selectFormat(choice: FormatChoice) {
         mutableSelectedFormat.value = choice
         mutableSelectedCategory.value = choice.category
+        if (choice.category == FormatCategory.IMAGE && choice.id !in mutableSelectedImageIds.value) {
+            mutableSelectedImageIds.value = mutableSelectedImageIds.value + choice.id
+        }
         if (choice.needsAudio && mutableSelectedAudioFormat.value == null) {
             mutableSelectedAudioFormat.value = mutableFormatGroups.value
                 .firstOrNull { it.category == FormatCategory.AUDIO }
@@ -154,6 +173,26 @@ class DownloadViewModel @Inject constructor(
         mutableSelectedAudioFormat.value = choice
     }
 
+    fun setImageSelected(choice: FormatChoice, selected: Boolean) {
+        if (choice.category != FormatCategory.IMAGE) return
+        mutableSelectedImageIds.value = if (selected) {
+            mutableSelectedImageIds.value + choice.id
+        } else {
+            mutableSelectedImageIds.value - choice.id
+        }
+        if (mutableSelectedCategory.value == FormatCategory.IMAGE) {
+            mutableSelectedFormat.value = imageChoices().firstOrNull { it.id in mutableSelectedImageIds.value }
+        }
+    }
+
+    fun setAllImagesSelected(selected: Boolean) {
+        val choices = imageChoices()
+        mutableSelectedImageIds.value = if (selected) choices.map { it.id }.toSet() else emptySet()
+        if (mutableSelectedCategory.value == FormatCategory.IMAGE) {
+            mutableSelectedFormat.value = choices.firstOrNull { it.id in mutableSelectedImageIds.value }
+        }
+    }
+
     fun toggleCustomFormats() {
         mutableCustomExpanded.value = !mutableCustomExpanded.value
     }
@@ -161,40 +200,41 @@ class DownloadViewModel @Inject constructor(
     fun download() {
         val info = mutableMedia.value ?: return
         if (mutableEnqueuing.value) return
+        val category = mutableSelectedCategory.value ?: mutableSelectedFormat.value?.category
+        val selectedChoice = mutableSelectedFormat.value
+        val selectedImageIds = mutableSelectedImageIds.value
+        val audio = mutableSelectedAudioFormat.value
+        val groups = mutableFormatGroups.value
+        val sourceUrl = mutableUrl.value
         mutableEnqueuing.value = true
         viewModelScope.launch {
             try {
-                val choice = mutableSelectedFormat.value
-                    ?: throw MediaException(MediaErrorCode.NO_MEDIA, "请先选择可用的下载格式")
-                val audio = mutableSelectedAudioFormat.value
-                val availableAudio = mutableFormatGroups.value
+                val choices = FormatCatalog.choicesForDownload(groups, category, selectedChoice, selectedImageIds)
+                if (choices.isEmpty()) {
+                    throw MediaException(
+                        MediaErrorCode.NO_MEDIA,
+                        if (category == FormatCategory.IMAGE) "请至少选择一张图像" else "请先选择可用的下载格式",
+                    )
+                }
+                val availableAudio = groups
                     .firstOrNull { it.category == FormatCategory.AUDIO }
                     ?.customChoices
                     .orEmpty()
-                if (choice.needsAudio && availableAudio.isNotEmpty() && audio == null) {
-                    throw MediaException(MediaErrorCode.NO_MEDIA, "请选择配套音轨")
+                choices.forEach { choice ->
+                    if (choice.needsAudio && availableAudio.isNotEmpty() && audio == null) {
+                        throw MediaException(MediaErrorCode.NO_MEDIA, "请选择配套音轨")
+                    }
                 }
-                val plan = FormatCatalog.resolveDownload(choice, audio)
-                val request = DownloadRequest(
-                    url = info.webpageUrl.ifBlank { mutableUrl.value },
-                    webpageUrl = info.webpageUrl,
-                    title = info.title,
-                    thumbnail = info.thumbnail,
-                    extractor = info.extractor,
-                    formatSelector = plan.selector,
-                    formatLabel = plan.label,
-                    engine = info.engine,
-                    mediaKind = choice.mediaKind,
-                    directUrl = choice.directUrl ?: info.directUrl,
-                    directExtension = choice.extension ?: info.extension,
-                    mergeOutputFormat = plan.mergeOutputFormat,
-                    extractAudioM4A = choice.extractAudioM4A,
-                )
-                val task = repository.enqueue(request)
-                DownloadService.start(context, DownloadService.ACTION_ENQUEUE, task.id)
+                val requests = choices.map { choice ->
+                    buildDownloadRequest(info, choice, audio, sourceUrl)
+                }
+                requests.forEach { request ->
+                    val task = repository.enqueue(request)
+                    DownloadService.start(context, DownloadService.ACTION_ENQUEUE, task.id)
+                }
                 mutableMedia.value = null
                 mutableUrl.value = ""
-                mutableError.value = null
+                resetSelection()
             } catch (error: Exception) {
                 mutableError.value = friendlyError(error)
             } finally {
@@ -202,6 +242,11 @@ class DownloadViewModel @Inject constructor(
             }
         }
     }
+
+    private fun imageChoices(): List<FormatChoice> = mutableFormatGroups.value
+        .firstOrNull { it.category == FormatCategory.IMAGE }
+        ?.choices
+        .orEmpty()
 
     fun pause(taskId: String) = DownloadService.start(context, DownloadService.ACTION_PAUSE, taskId)
     fun resume(taskId: String) = DownloadService.start(context, DownloadService.ACTION_RESUME, taskId)
@@ -228,4 +273,33 @@ class DownloadViewModel @Inject constructor(
         }.getOrDefault(false)
 
     }
+}
+
+internal fun buildDownloadRequest(
+    info: MediaInfo,
+    choice: FormatChoice,
+    audio: FormatChoice?,
+    sourceUrl: String,
+): DownloadRequest {
+    val plan = FormatCatalog.resolveDownload(choice, audio)
+    val itemUrl = choice.mediaItemId?.let { itemId -> info.items.firstOrNull { it.id == itemId }?.url }
+    val directUrl = choice.directUrl ?: itemUrl ?: info.directUrl.takeIf { choice.mediaItemId == null }
+    if (choice.category == FormatCategory.IMAGE && directUrl == null) {
+        throw MediaException(MediaErrorCode.NO_MEDIA, "所选图像缺少下载地址")
+    }
+    return DownloadRequest(
+        url = directUrl ?: info.webpageUrl.ifBlank { sourceUrl },
+        webpageUrl = info.webpageUrl,
+        title = info.title,
+        thumbnail = info.thumbnail,
+        extractor = info.extractor,
+        formatSelector = plan.selector,
+        formatLabel = plan.label,
+        engine = info.engine,
+        mediaKind = choice.mediaKind,
+        directUrl = directUrl,
+        directExtension = choice.extension ?: info.extension,
+        mergeOutputFormat = plan.mergeOutputFormat,
+        extractAudioM4A = choice.extractAudioM4A,
+    )
 }

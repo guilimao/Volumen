@@ -4,6 +4,9 @@ import java.io.File
 import java.util.Locale
 
 internal object ConversionFiles {
+    fun isStillImage(file: File): Boolean =
+        file.extension.lowercase(Locale.US) in setOf("jpg", "jpeg", "png", "webp", "bmp")
+
     fun validateInput(file: File, vararg allowedKinds: MediaKind): MediaKind {
         if (!file.isFile) {
             throw ConversionException(

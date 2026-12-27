@@ -10,6 +10,7 @@
 - `:core:ytdlp` 管理版本目录、原子 active 指针、Chaquopy Python 桥接和更新状态机。
 - `:core:downloader` 实现 Binder IPC、前台 Service、队列、取消与进度节流。
 - `:core:converter` 实现轻量 FFmpeg 转换、取消、进度与错误映射。
+- Media3 Transformer 在 app 层实现视频 `Composition`/`EditedMediaItem` 剪辑、预览和 MP4 导出。
 - `:core:native` 只打包 APK 内置的 QuickJS/FFmpeg 可执行文件。
 
 ## 2. 进程模型
@@ -96,6 +97,28 @@ shell，支持取消、超时、结构化进度和原子输出。工具只生成
 音频为 AAC M4A。
 转换任务运行在单例仓库的应用级作用域中，离开媒体库不会取消；界面使用内联
 进度条展示，不弹出阻塞对话框。
+
+GIF 配置通过 `libffmpeg.so -i` 的只读元数据探测获取显示宽高、小数帧率和时长；
+原生分辨率不添加缩放，原生帧率直接写入 `fps` 滤镜，静态图使用安全回退帧率。
+多段视频剪辑使用 Media3 `ClippingConfiguration + EditedMediaItemSequence + Composition`，
+每个选段可设置 `SpeedProvider`，预览与导出共用同一 Composition，保留原分辨率。
+由于 Media3 默认只能读取 GIF 的单帧且没有 GIF 编码器，动图剪辑共享同一选段顺序/区间/变速模型，
+使用 GifDrawable 按顺序解码帧并保留帧时长，再通过 FFmpeg `makeGif(List<File>)` 兼容导出 GIF。
+导出使用 image2 纳秒文件时间戳与末尾哨兵帧保留可变帧率，并限制帧数、像素和临时磁盘预算。
+内置 FFmpeg 对 GIF 输入只能输出首帧，因此不能直接用 `makeGif(File)` 处理动画 GIF。
+
+## 保存目录增量扫描
+
+API 29–32 通过 `MediaStore.Downloads` 的 `RELATIVE_PATH` 前缀批量读取元数据，API 33+
+并行查询 Images/Video/Audio 媒体集合以兼容新的媒体访问边界，API 26–28 在 IO 线程遍历
+文件目录；扫描不调用 FFmpeg，也不逐文件打开描述符。`media_scan_index` 以 URI 为主键记录
+指纹、关联任务和忽略墓碑，Room 事务批量写入，
+未变化文件零写入，缺失文件只统计不删除，用户删除的记录不会自动复活。
+
+下载队列的 `observeTasks()` 过滤 `local-scan` 记录，媒体库使用 `observeLibraryTasks()`。
+稳定空闲时轮询只执行活动任务计数，有任务时读取全表并在 active→idle 时再读一次，
+避免上千媒体空闲时每秒全表加载。扫描记录与 FFmpeg/Media3 新记录跳过逐文件 URI 修复，
+旧下载记录仍保留按文件名修复逻辑。
 
 ## 5. 网络与安全
 

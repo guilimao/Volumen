@@ -1,0 +1,1112 @@
+@file:androidx.annotation.OptIn(
+    androidx.media3.common.util.UnstableApi::class,
+    androidx.media3.common.util.ExperimentalApi::class,
+)
+
+package dev.volumen.android.ui.library
+
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.net.Uri
+import android.widget.Toast
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCut
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DragHandle
+import androidx.compose.material.icons.filled.FileUpload
+import androidx.compose.material.icons.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.zIndex
+import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.PlayerView
+import coil.compose.AsyncImage
+import dev.volumen.model.DownloadOutput
+import dev.volumen.model.DownloadTask
+import dev.volumen.model.MediaKind
+import java.io.File
+import java.io.IOException
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.roundToInt
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import pl.droidsonroids.gif.GifDrawable
+
+/** Full-screen non-linear media editor. The caller owns the selected task/output pair. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun MediaTrimEditorDialog(
+    task: DownloadTask,
+    output: DownloadOutput,
+    onDismiss: () -> Unit,
+    viewModel: MediaTrimViewModel = hiltViewModel(),
+) {
+    val state by viewModel.state.collectAsStateWithLifecycle()
+    val export by viewModel.exportState.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    var speedTargetId by remember { mutableStateOf<String?>(null) }
+    val speedTarget = state.segments.firstOrNull { it.id == speedTargetId }
+
+    LaunchedEffect(task.id, output.name, output.uri) {
+        viewModel.load(task, output)
+    }
+
+    DisposableEffect(viewModel) {
+        onDispose { viewModel.close() }
+    }
+
+    val closeEditor: () -> Unit = {
+        if (export.running) {
+            viewModel.cancelExport()
+        } else {
+            viewModel.close()
+            onDismiss()
+        }
+    }
+
+    Dialog(
+        onDismissRequest = closeEditor,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+            Scaffold(
+                topBar = {
+                    TopAppBar(
+                        title = { Text(if (state.source?.kind == MediaKind.GIF) "剪辑动图" else "多段剪辑") },
+                        navigationIcon = {
+                            IconButton(onClick = closeEditor) {
+                                Icon(Icons.Default.Close, contentDescription = "关闭剪辑器")
+                            }
+                        },
+                    )
+                },
+                bottomBar = {
+                    TrimExportControls(
+                        state = state,
+                        export = export,
+                        onExport = viewModel::export,
+                        onCancel = viewModel::cancelExport,
+                        onOpen = { openTrimResult(context, export.outputUri, state.source?.kind) },
+                        onDone = {
+                            viewModel.close()
+                            onDismiss()
+                        },
+                    )
+                },
+            ) { innerPadding ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding)
+                        .verticalScroll(rememberScrollState())
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    when {
+                        state.loading -> {
+                            Box(
+                                modifier = Modifier.fillMaxWidth().height(220.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    CircularProgressIndicator()
+                                    Text("正在读取媒体…")
+                                }
+                            }
+                        }
+                        state.error != null -> {
+                            TrimMessageCard(
+                                title = "无法打开媒体",
+                                message = state.error.orEmpty(),
+                                error = true,
+                            )
+                            Button(onClick = { viewModel.load(task, output) }) {
+                                Text("重新加载")
+                            }
+                        }
+                        else -> {
+                            TrimPreview(state = state, player = viewModel.previewPlayer)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        "${formatTrimTime(state.playheadTimelineMs)} / " +
+                                            formatTrimTime(state.timelineDurationMs),
+                                        style = MaterialTheme.typography.titleSmall,
+                                    )
+                                    Text(
+                                        "${state.segments.size} 个选段 · 输出时长已计入变速",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                TextButton(
+                                    onClick = viewModel::previewFromStart,
+                                    enabled = state.ready && !export.running,
+                                ) {
+                                    Text("从头预览")
+                                }
+                                TextButton(
+                                    onClick = viewModel::togglePreview,
+                                    enabled = state.ready && !export.running,
+                                ) {
+                                    Icon(
+                                        if (state.playing) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                    Text(if (state.playing) "暂停" else "预览")
+                                }
+                            }
+                            PreviewPositionSlider(
+                                positionMs = state.playheadTimelineMs,
+                                durationMs = state.timelineDurationMs,
+                                enabled = state.ready && !export.running,
+                                onValueChange = viewModel::onPreviewPositionChange,
+                                onScrubbingChanged = viewModel::onScrubbingChanged,
+                            )
+                            state.previewError?.let { message ->
+                                TrimMessageCard(
+                                    title = "预览不可用",
+                                    message = "$message；仍可编辑并导出。",
+                                    error = true,
+                                )
+                            }
+                            state.notice?.let { message ->
+                                TrimMessageCard(title = "剪辑提示", message = message, error = false)
+                            }
+                            TrimTimeline(
+                                state = state,
+                                enabled = state.ready && !export.running,
+                                onSelect = viewModel::selectSegment,
+                                onFocus = {
+                                    viewModel.selectSegment(it)
+                                    viewModel.seekToSelectionStart()
+                                },
+                                onMove = viewModel::moveSegment,
+                                onAdd = viewModel::addSegment,
+                                onSplit = viewModel::splitAtPlayhead,
+                                onDelete = viewModel::deleteSegment,
+                                onMoveBy = viewModel::moveSegmentBy,
+                                onSpeed = { speedTargetId = it.id },
+                                onExport = viewModel::exportSegment,
+                            )
+                            state.selectedSegment?.let { segment ->
+                                TrimSegmentEditor(
+                                    state = state,
+                                    segment = segment,
+                                    enabled = state.ready && !export.running,
+                                    onStartChange = viewModel::onSelectedStartChange,
+                                    onEndChange = viewModel::onSelectedEndChange,
+                                    onSeekStart = viewModel::seekToSelectionStart,
+                                    onSplit = viewModel::splitAtPlayhead,
+                                    onDelete = { viewModel.deleteSegment(segment.id) },
+                                    onMoveBy = { viewModel.moveSegmentBy(segment.id, it) },
+                                    onSpeed = { speedTargetId = segment.id },
+                                    onExport = { viewModel.exportSegment(segment.id) },
+                                )
+                            }
+                            TrimMessageCard(
+                                title = if (state.source?.kind == MediaKind.GIF) {
+                                    "GIF 多段兼容导出"
+                                } else {
+                                    "Media3 原分辨率导出"
+                                },
+                                message = if (state.source?.kind == MediaKind.GIF) {
+                                    "预览与导出都按选段顺序、源区间和变速映射动画帧；" +
+                                        "导出使用 GifDrawable 解码与 FFmpeg 编码。"
+                                } else {
+                                    "预览和导出共用 CompositionPlayer / Transformer 的同一 " +
+                                        "EditedMediaItemSequence，不添加缩放效果，输出 MP4。"
+                                },
+                                error = false,
+                            )
+                            Text(
+                                listOfNotNull(
+                                    state.width.takeIf { it > 0 }?.let { "${it}×${state.height}" },
+                                    state.fps?.let { "%.2f fps".format(Locale.US, it) },
+                                    state.source?.kind?.let(::trimOutputFormat),
+                                ).joinToString(" · "),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    speedTarget?.let { segment ->
+        TrimSpeedDialog(
+            segment = segment,
+            onDismiss = { speedTargetId = null },
+            onConfirm = { speed ->
+                viewModel.setSegmentSpeed(segment.id, speed)
+                speedTargetId = null
+            },
+        )
+    }
+}
+
+@Composable
+private fun TrimPreview(state: MediaTrimEditorState, player: androidx.media3.transformer.CompositionPlayer?) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(220.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color.Black),
+        contentAlignment = Alignment.Center,
+    ) {
+        val source = state.source
+        if (source?.kind == MediaKind.GIF) {
+            GifTrimPreview(state = state)
+        } else {
+            AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = { context ->
+                    PlayerView(context).apply {
+                        useController = false
+                        resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                        setShutterBackgroundColor(android.graphics.Color.BLACK)
+                    }
+                },
+                update = { view -> view.player = player },
+                onRelease = { view -> view.player = null },
+            )
+            if (!state.previewReady && state.previewError == null) {
+                CircularProgressIndicator(color = Color.White)
+            }
+        }
+    }
+}
+
+@Composable
+private fun GifTrimPreview(state: MediaTrimEditorState) {
+    val context = LocalContext.current
+    val uri = state.source?.output?.uri.orEmpty()
+    var drawable by remember(uri) { mutableStateOf<GifDrawable?>(null) }
+    var frameEnds by remember(uri) { mutableStateOf<LongArray?>(null) }
+    var previewFile by remember(uri) { mutableStateOf<File?>(null) }
+    var decodeFailed by remember(uri) { mutableStateOf(false) }
+    var previewBitmap by remember(uri) { mutableStateOf<Bitmap?>(null) }
+
+    LaunchedEffect(uri) {
+        decodeFailed = false
+        drawable = withContext(Dispatchers.IO) {
+            try {
+                val sourceUri = Uri.parse(uri)
+                val file = if (sourceUri.scheme == "file") {
+                    sourceUri.path?.let(::File)
+                } else {
+                    File.createTempFile("gif-trim-preview-", ".gif", context.cacheDir).also { destination ->
+                        previewFile = destination
+                        context.contentResolver.openInputStream(sourceUri)?.use { input ->
+                            destination.outputStream().use { output -> input.copyTo(output) }
+                        } ?: throw IOException("无法读取 GIF")
+                    }
+                }
+                val gif = file?.let(::GifDrawable) ?: throw IOException("无法读取 GIF")
+                if (gif.numberOfFrames <= 0) throw IOException("GIF 中没有动画帧")
+                var elapsedMs = 0L
+                val ends = LongArray(gif.numberOfFrames) { index ->
+                    elapsedMs += gif.getFrameDuration(index).toLong().takeIf { it > 0 } ?: 100L
+                    elapsedMs
+                }
+                frameEnds = ends
+                gif
+            } catch (error: IOException) {
+                decodeFailed = true
+                null
+            } catch (error: UnsatisfiedLinkError) {
+                decodeFailed = true
+                null
+            }
+        }
+    }
+
+    DisposableEffect(uri) {
+        onDispose {
+            runCatching { drawable?.recycle() }
+            runCatching { previewFile?.delete() }
+        }
+    }
+
+    val sourcePositionMs = trimTimelinePositionAt(state.segments, state.playheadTimelineMs)
+        ?.sourcePositionMs ?: 0L
+    LaunchedEffect(drawable, frameEnds, sourcePositionMs) {
+        val gif = drawable ?: return@LaunchedEffect
+        val ends = frameEnds ?: return@LaunchedEffect
+        val frameIndex = ends.indices.firstOrNull { sourcePositionMs < ends[it] }
+            ?: ends.lastIndex
+        val bitmap = withContext(Dispatchers.IO) {
+            runCatching { gif.seekToFrameAndGet(frameIndex) }.getOrNull()
+        }
+        if (bitmap != null) {
+            previewBitmap = bitmap
+        }
+    }
+
+    DisposableEffect(previewBitmap) {
+        onDispose { previewBitmap?.recycle() }
+    }
+    when {
+        previewBitmap != null -> Image(
+            bitmap = requireNotNull(previewBitmap).asImageBitmap(),
+            contentDescription = "GIF 选段预览",
+            modifier = Modifier.fillMaxSize(),
+            contentScale = ContentScale.Fit,
+        )
+        decodeFailed -> Column(modifier = Modifier.fillMaxSize()) {
+            AsyncImage(
+                model = uri,
+                contentDescription = "GIF 动画预览",
+                modifier = Modifier.fillMaxWidth().weight(1f),
+                contentScale = ContentScale.Fit,
+            )
+            Text(
+                "无法精确预览 GIF 选段，导出仍会按当前时间轴生成。",
+                modifier = Modifier.fillMaxWidth().padding(8.dp),
+                style = MaterialTheme.typography.labelSmall,
+                color = Color.White,
+            )
+        }
+        else -> CircularProgressIndicator(color = Color.White)
+    }
+}
+
+@Composable
+private fun PreviewPositionSlider(
+    positionMs: Long,
+    durationMs: Long,
+    enabled: Boolean,
+    onValueChange: (Float) -> Unit,
+    onScrubbingChanged: (Boolean) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text("播放头", style = MaterialTheme.typography.labelLarge)
+        Slider(
+            value = positionMs.toFloat(),
+            onValueChange = {
+                onScrubbingChanged(true)
+                onValueChange(it)
+            },
+            onValueChangeFinished = { onScrubbingChanged(false) },
+            enabled = enabled,
+            valueRange = 0f..durationMs.coerceAtLeast(1L).toFloat(),
+        )
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun TrimTimeline(
+    state: MediaTrimEditorState,
+    enabled: Boolean,
+    onSelect: (String) -> Unit,
+    onFocus: (String) -> Unit,
+    onMove: (String, Int) -> Unit,
+    onAdd: () -> Unit,
+    onSplit: () -> Unit,
+    onDelete: (String) -> Unit,
+    onMoveBy: (String, Int) -> Unit,
+    onSpeed: (TrimSegment) -> Unit,
+    onExport: (String) -> Unit,
+) {
+    var menuSegmentId by remember { mutableStateOf<String?>(null) }
+    var draggedId by remember { mutableStateOf<String?>(null) }
+    var dragOffset by remember { mutableStateOf(0f) }
+    var targetIndex by remember { mutableStateOf(-1) }
+    val segmentBounds = remember { mutableStateMapOf<String, Rect>() }
+    val scrollState = rememberScrollState()
+    val totalDurationMs = state.timelineDurationMs.coerceAtLeast(1L)
+
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("输出时间轴", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+            TextButton(onClick = onAdd, enabled = enabled) { Text("添加选段") }
+            Text(
+                "${state.segments.size} 段 · ${formatTrimTime(totalDurationMs)}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        BoxWithConstraints(
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            val maximumCardWidth = maxWidth
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(scrollState),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                state.segments.forEachIndexed { index, segment ->
+                    key(segment.id) {
+                        val cardWidth = (maximumCardWidth * (segment.outputDurationMs.toFloat() / totalDurationMs))
+                            .coerceIn(96.dp, 260.dp)
+                        val outputStartMs = state.segments.take(index).sumOf { it.outputDurationMs }
+                        Box(
+                            modifier = Modifier
+                                .width(cardWidth)
+                                .onGloballyPositioned { coordinates ->
+                                    segmentBounds[segment.id] = coordinates.boundsInWindow()
+                                },
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .zIndex(if (draggedId == segment.id) 1f else 0f)
+                                    .offset {
+                                        IntOffset(
+                                            if (draggedId == segment.id) dragOffset.roundToInt() else 0,
+                                            0,
+                                        )
+                                    },
+                            ) {
+                                TrimSegmentCard(
+                                    segment = segment,
+                                    index = index,
+                                    selected = segment.id == state.selectedSegmentId,
+                                    dropTarget = draggedId != null &&
+                                        draggedId != segment.id && targetIndex == index,
+                                    playheadFraction = if (
+                                        state.playheadTimelineMs in outputStartMs until
+                                        outputStartMs + segment.outputDurationMs
+                                    ) {
+                                        ((state.playheadTimelineMs - outputStartMs).toFloat() /
+                                            segment.outputDurationMs).coerceIn(0f, 1f)
+                                    } else {
+                                        null
+                                    },
+                                    enabled = enabled,
+                                    onClick = {
+                                        onSelect(segment.id)
+                                        onFocus(segment.id)
+                                    },
+                                    onLongClick = {
+                                        onSelect(segment.id)
+                                        menuSegmentId = segment.id
+                                    },
+                                    onDragStart = {
+                                        draggedId = segment.id
+                                        dragOffset = 0f
+                                        targetIndex = index
+                                        onSelect(segment.id)
+                                    },
+                                    onDrag = { amount ->
+                                        dragOffset += amount
+                                        val bounds = segmentBounds[segment.id]
+                                        val draggedCenter = bounds?.center?.x?.plus(dragOffset)
+                                        if (draggedCenter != null) {
+                                            var bestIndex = index
+                                            var bestDistance = Float.MAX_VALUE
+                                            state.segments.forEachIndexed { candidateIndex, candidate ->
+                                                if (candidate.id == segment.id) return@forEachIndexed
+                                                val candidateBounds = segmentBounds[candidate.id]
+                                                    ?: return@forEachIndexed
+                                                val distance = abs(candidateBounds.center.x - draggedCenter)
+                                                if (distance < bestDistance) {
+                                                    bestDistance = distance
+                                                    bestIndex = candidateIndex
+                                                }
+                                            }
+                                            targetIndex = bestIndex
+                                        }
+                                    },
+                                    onDragEnd = {
+                                        draggedId?.let { id -> onMove(id, targetIndex) }
+                                        draggedId = null
+                                        dragOffset = 0f
+                                        targetIndex = -1
+                                    },
+                                    onDragCancel = {
+                                        draggedId = null
+                                        dragOffset = 0f
+                                        targetIndex = -1
+                                    },
+                                )
+                                DropdownMenu(
+                                    expanded = menuSegmentId == segment.id,
+                                    onDismissRequest = { menuSegmentId = null },
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text("在播放头分割") },
+                                        enabled = enabled && segment.id == state.selectedSegmentId &&
+                                            state.canSplitSelected,
+                                        onClick = {
+                                            menuSegmentId = null
+                                            onSplit()
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("变速…") },
+                                        enabled = enabled,
+                                        onClick = {
+                                            menuSegmentId = null
+                                            onSpeed(segment)
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("前移") },
+                                        enabled = enabled && index > 0,
+                                        onClick = {
+                                            menuSegmentId = null
+                                            onMoveBy(segment.id, -1)
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("后移") },
+                                        enabled = enabled && index < state.segments.lastIndex,
+                                        onClick = {
+                                            menuSegmentId = null
+                                            onMoveBy(segment.id, 1)
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("删除选段") },
+                                        enabled = enabled && state.segments.size > 1,
+                                        onClick = {
+                                            menuSegmentId = null
+                                            onDelete(segment.id)
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("导出此片段") },
+                                        enabled = enabled,
+                                        onClick = {
+                                            menuSegmentId = null
+                                            onExport(segment.id)
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Text(
+            "长按卡片打开菜单；拖动卡片右上角手柄可排序。点击卡片定位到该段。",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun TrimSegmentCard(
+    segment: TrimSegment,
+    index: Int,
+    selected: Boolean,
+    dropTarget: Boolean,
+    playheadFraction: Float?,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+    onDragStart: () -> Unit,
+    onDrag: (Float) -> Unit,
+    onDragEnd: () -> Unit,
+    onDragCancel: () -> Unit,
+) {
+    val haptics = LocalHapticFeedback.current
+    val borderColor = when {
+        dropTarget -> MaterialTheme.colorScheme.tertiary
+        selected -> MaterialTheme.colorScheme.primary
+        else -> MaterialTheme.colorScheme.outlineVariant
+    }
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(108.dp)
+            .combinedClickable(
+                enabled = enabled,
+                onClick = onClick,
+                onLongClick = {
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    onLongClick()
+                },
+            )
+            .border(if (selected || dropTarget) 2.dp else 1.dp, borderColor, RoundedCornerShape(12.dp)),
+        colors = CardDefaults.cardColors(
+            containerColor = if (selected) {
+                MaterialTheme.colorScheme.primaryContainer
+            } else {
+                MaterialTheme.colorScheme.surfaceVariant
+            },
+        ),
+    ) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            Column(
+                modifier = Modifier.fillMaxSize().padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "${index + 1}",
+                        style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        formatTrimSpeed(segment.speed),
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                    IconButton(
+                        onClick = {},
+                        enabled = enabled,
+                        modifier = Modifier
+                            .size(30.dp)
+                            .pointerInput(segment.id, index, enabled) {
+                                detectDragGestures(
+                                    onDragStart = { onDragStart() },
+                                    onDrag = { change, amount ->
+                                        change.consume()
+                                        onDrag(amount.x)
+                                    },
+                                    onDragEnd = { onDragEnd() },
+                                    onDragCancel = { onDragCancel() },
+                                )
+                            },
+                    ) {
+                        Icon(
+                            Icons.Default.DragHandle,
+                            contentDescription = "拖动排序选段 ${index + 1}",
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
+                Text(
+                    "${formatTrimTime(segment.sourceStartMs)} – ${formatTrimTime(segment.sourceEndMs)}",
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    "输出 ${formatTrimTime(segment.outputDurationMs)}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (playheadFraction != null) {
+                Canvas(modifier = Modifier.matchParentSize()) {
+                    val x = size.width * playheadFraction
+                    drawLine(
+                        color = Color.White,
+                        start = androidx.compose.ui.geometry.Offset(x, 0f),
+                        end = androidx.compose.ui.geometry.Offset(x, size.height),
+                        strokeWidth = 3.dp.toPx(),
+                        cap = StrokeCap.Butt,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TrimSegmentEditor(
+    state: MediaTrimEditorState,
+    segment: TrimSegment,
+    enabled: Boolean,
+    onStartChange: (Float) -> Unit,
+    onEndChange: (Float) -> Unit,
+    onSeekStart: () -> Unit,
+    onSplit: () -> Unit,
+    onDelete: () -> Unit,
+    onMoveBy: (Int) -> Unit,
+    onSpeed: () -> Unit,
+    onExport: () -> Unit,
+) {
+    val index = state.segments.indexOfFirst { it.id == segment.id }
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("选段 ${index + 1}", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        "源 ${formatTrimTime(segment.sourceStartMs)} – ${formatTrimTime(segment.sourceEndMs)}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                TextButton(onClick = onSpeed, enabled = enabled) {
+                    Icon(Icons.Default.Speed, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Text(formatTrimSpeed(segment.speed))
+                }
+            }
+            TrimTimeSlider(
+                label = "选段起点",
+                valueMs = segment.sourceStartMs,
+                durationMs = state.durationMs,
+                enabled = enabled,
+                onValueChange = onStartChange,
+                onValueChangeFinished = onSeekStart,
+            )
+            TrimTimeSlider(
+                label = "选段终点",
+                valueMs = segment.sourceEndMs,
+                durationMs = state.durationMs,
+                enabled = enabled,
+                onValueChange = onEndChange,
+                onValueChangeFinished = onSeekStart,
+            )
+            Text(
+                "源时长 ${formatTrimTime(segment.sourceDurationMs)} · " +
+                    "输出 ${formatTrimTime(segment.outputDurationMs)}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconButton(
+                    onClick = { onMoveBy(-1) },
+                    enabled = enabled && index > 0,
+                ) {
+                    Icon(Icons.Default.KeyboardArrowLeft, contentDescription = "选段前移")
+                }
+                IconButton(
+                    onClick = { onMoveBy(1) },
+                    enabled = enabled && index < state.segments.lastIndex,
+                ) {
+                    Icon(Icons.Default.KeyboardArrowRight, contentDescription = "选段后移")
+                }
+                TextButton(onClick = onSplit, enabled = enabled && state.canSplitSelected) {
+                    Icon(Icons.Default.ContentCut, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Text("分割")
+                }
+                IconButton(onClick = onDelete, enabled = enabled && state.segments.size > 1) {
+                    Icon(Icons.Default.Delete, contentDescription = "删除选段")
+                }
+            }
+            Button(
+                onClick = onExport,
+                enabled = enabled,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Icon(Icons.Default.FileUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                Text("导出此片段")
+            }
+        }
+    }
+}
+
+@Composable
+private fun TrimSpeedDialog(
+    segment: TrimSegment,
+    onDismiss: () -> Unit,
+    onConfirm: (Float) -> Unit,
+) {
+    var speed by remember(segment.id) { mutableStateOf(segment.speed) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("选段变速") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    "${formatTrimTime(segment.sourceStartMs)} – ${formatTrimTime(segment.sourceEndMs)}",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Text(
+                    "${formatTrimSpeed(speed)} · 输出 ${formatTrimTime(segment.copy(speed = speed).outputDurationMs)}",
+                    style = MaterialTheme.typography.titleSmall,
+                )
+                Slider(
+                    value = speed,
+                    onValueChange = { speed = (it * 4).roundToInt() / 4f },
+                    valueRange = MEDIA_TRIM_MIN_SPEED..MEDIA_TRIM_MAX_SPEED,
+                    steps = 14,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    listOf(0.5f, 1f, 2f, 4f).forEach { preset ->
+                        TextButton(onClick = { speed = preset }) { Text(formatTrimSpeed(preset)) }
+                    }
+                }
+                Text(
+                    "视频变速会保持音高；GIF 会按速度重新计算每帧显示时长。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onConfirm(speed) }) { Text("应用") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        },
+    )
+}
+
+@Composable
+private fun TrimTimeSlider(
+    label: String,
+    valueMs: Long,
+    durationMs: Long,
+    enabled: Boolean,
+    onValueChange: (Float) -> Unit,
+    onValueChangeFinished: () -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(label, style = MaterialTheme.typography.labelLarge)
+            Text(formatTrimTime(valueMs), style = MaterialTheme.typography.bodyMedium)
+        }
+        Slider(
+            value = valueMs.toFloat(),
+            onValueChange = onValueChange,
+            onValueChangeFinished = onValueChangeFinished,
+            enabled = enabled,
+            valueRange = 0f..durationMs.coerceAtLeast(1L).toFloat(),
+        )
+    }
+}
+
+@Composable
+private fun TrimExportControls(
+    state: MediaTrimEditorState,
+    export: MediaTrimExportState,
+    onExport: () -> Unit,
+    onCancel: () -> Unit,
+    onOpen: () -> Unit,
+    onDone: () -> Unit,
+) {
+    Surface(tonalElevation = 3.dp) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            when {
+                export.running -> {
+                    Text(export.status, style = MaterialTheme.typography.bodyMedium)
+                    val progress = export.progress
+                    if (progress != null) {
+                        LinearProgressIndicator(
+                            progress = { progress },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    } else {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+                    TextButton(
+                        onClick = onCancel,
+                        enabled = export.phase != MediaTrimPhase.PUBLISHING,
+                    ) {
+                        Text(if (export.phase == MediaTrimPhase.PUBLISHING) "正在保存…" else "取消导出")
+                    }
+                }
+                export.phase == MediaTrimPhase.COMPLETED -> {
+                    Text(export.outputName ?: export.status, style = MaterialTheme.typography.titleSmall)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = onOpen) { Text("打开结果") }
+                        TextButton(onClick = onDone) { Text("完成") }
+                    }
+                }
+                export.error != null -> {
+                    Text(
+                        export.error,
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = onExport, enabled = state.ready) { Text("重试导出") }
+                        TextButton(onClick = onDone) { Text("关闭") }
+                    }
+                }
+                export.phase == MediaTrimPhase.CANCELLED -> {
+                    Text(export.status, style = MaterialTheme.typography.bodyMedium)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = onExport, enabled = state.ready) { Text("重新导出") }
+                        TextButton(onClick = onDone) { Text("关闭") }
+                    }
+                }
+                else -> {
+                    Button(
+                        onClick = onExport,
+                        enabled = state.ready && !state.loading,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(if (state.segments.size > 1) "导出拼接结果" else "导出剪辑结果")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TrimMessageCard(title: String, message: String, error: Boolean) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = if (error) {
+                MaterialTheme.colorScheme.errorContainer
+            } else {
+                MaterialTheme.colorScheme.surfaceVariant
+            },
+        ),
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(title, style = MaterialTheme.typography.titleSmall)
+            Text(
+                message,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (error) {
+                    MaterialTheme.colorScheme.onErrorContainer
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
+            )
+        }
+    }
+}
+
+private fun openTrimResult(context: Context, uriString: String?, kind: MediaKind?) {
+    val uri = uriString?.let(Uri::parse) ?: return
+    val mime = if (kind == MediaKind.GIF) "image/gif" else "video/mp4"
+    runCatching {
+        context.startActivity(
+            Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, mime)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            },
+        )
+    }.onFailure {
+        Toast.makeText(context, "没有可打开此文件的应用", Toast.LENGTH_SHORT).show()
+    }
+}
+
+private fun trimOutputFormat(kind: MediaKind): String = when (kind) {
+    MediaKind.GIF -> "GIF"
+    MediaKind.VIDEO -> "MP4"
+    else -> kind.name
+}
+
+private fun formatTrimSpeed(speed: Float): String {
+    val hundredths = (speed * 100).roundToInt()
+    return if (hundredths % 100 == 0) {
+        "${hundredths / 100}×"
+    } else if (hundredths % 10 == 0) {
+        String.format(Locale.US, "%.1f×", speed)
+    } else {
+        String.format(Locale.US, "%.2f×", speed)
+    }
+}
+
+private fun formatTrimTime(timeMs: Long): String {
+    val safeMs = timeMs.coerceAtLeast(0)
+    val tenths = (safeMs + 50) / 100
+    val hours = tenths / 36_000
+    val minutes = (tenths / 600) % 60
+    val seconds = (tenths / 10) % 60
+    val decimal = tenths % 10
+    return if (hours > 0) {
+        String.format(Locale.US, "%d:%02d:%02d.%d", hours, minutes, seconds, decimal)
+    } else {
+        String.format(Locale.US, "%02d:%02d.%d", minutes, seconds, decimal)
+    }
+}

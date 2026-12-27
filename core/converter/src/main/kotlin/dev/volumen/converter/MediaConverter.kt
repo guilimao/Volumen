@@ -2,6 +2,7 @@ package dev.volumen.converter
 
 import android.content.Context
 import java.io.File
+import java.util.Locale
 
 /**
  * Lightweight FFmpeg-backed conversion API.
@@ -18,9 +19,23 @@ class MediaConverter(private val ffmpegExecutable: File) {
 
     private val commandBuilder = FfmpegCommandBuilder
     private val runner = FfmpegRunner(ffmpegExecutable)
+    private val metadataProbe = FfmpegMetadataProbe(ffmpegExecutable)
 
     val isAvailable: Boolean
         get() = ffmpegExecutable.isFile && ffmpegExecutable.canExecute()
+
+    /**
+     * Reads display width/height, fps and duration without producing an output file.
+     * Returns null when FFmpeg cannot provide reliable video metadata.
+     */
+    suspend fun probeMetadata(
+        input: File,
+        cancellation: ConversionCancellation? = null,
+        timeoutMillis: Long = DEFAULT_PROBE_TIMEOUT_MILLIS,
+    ): MediaMetadata? {
+        ConversionFiles.validateInput(input, MediaKind.IMAGE, MediaKind.VIDEO)
+        return metadataProbe.probe(input.absoluteFile, cancellation, timeoutMillis)
+    }
 
     suspend fun compress(
         input: File,
@@ -159,7 +174,12 @@ class MediaConverter(private val ffmpegExecutable: File) {
             extension = "gif",
             suffix = "animation",
         )
-        val arguments = commandBuilder.gifFromMedia(input.absoluteFile, output, options)
+        val metadata = if (options.useNativeResolution || options.useNativeFrameRate) {
+            probeMetadata(input, cancellation)
+        } else {
+            null
+        }
+        val arguments = commandBuilder.gifFromMedia(input.absoluteFile, output, options, metadata)
         val knownDuration = options.durationSeconds?.let { (it * 1_000).toLong() }
         return runner.run(arguments, output, MediaKind.IMAGE, cancellation, timeoutMillis, knownDuration, onProgress)
     }
@@ -173,10 +193,10 @@ class MediaConverter(private val ffmpegExecutable: File) {
         timeoutMillis: Long = DEFAULT_TIMEOUT_MILLIS,
         onProgress: (ConversionProgress) -> Unit = {},
     ): ConversionResult {
-        if (inputs.size < 2) {
+        if (inputs.isEmpty()) {
             throw ConversionException(
                 ConversionException.Kind.INVALID_INPUT,
-                "GIF image sequences require at least two images",
+                "GIF image sequences require at least one image",
             )
         }
         inputs.forEach { ConversionFiles.validateInput(it, MediaKind.IMAGE) }
@@ -187,9 +207,36 @@ class MediaConverter(private val ffmpegExecutable: File) {
             extension = "gif",
             suffix = "animation",
         )
-        val arguments = commandBuilder.gifFromImages(inputs.map(File::getAbsoluteFile), output, options)
-        val knownDuration = inputs.size * options.frameDurationMillis
-        return runner.run(arguments, output, MediaKind.IMAGE, cancellation, timeoutMillis, knownDuration, onProgress)
+        val durations = options.frameDurationsMillis
+        val metadata = if (durations == null && (options.useNativeResolution || options.useNativeFrameRate)) {
+            probeMetadata(inputs.first(), cancellation)
+        } else {
+            null
+        }
+        val absoluteInputs = inputs.map(File::getAbsoluteFile)
+        val knownDuration = durations?.sum() ?: (inputs.size * options.frameDurationMillis)
+        val sentinel = if (durations != null) {
+            require(absoluteInputs.mapIndexed { index, file ->
+                file.name == String.format(Locale.ROOT, "frame-%04d.png", index)
+            }.all { it }) { "Timestamped GIF frames must use sequential frame names" }
+            val last = absoluteInputs.last()
+            val file = File(requireNotNull(last.parentFile), String.format(Locale.ROOT, "frame-%04d.png", absoluteInputs.size))
+            last.copyTo(file, overwrite = true)
+            check(file.setLastModified(absoluteInputs.first().lastModified() + knownDuration))
+            file
+        } else {
+            null
+        }
+        return try {
+            val arguments = if (sentinel != null) {
+                commandBuilder.gifFromTimestampedImages(absoluteInputs, output, options)
+            } else {
+                commandBuilder.gifFromImages(absoluteInputs, output, options, metadata)
+            }
+            runner.run(arguments, output, MediaKind.IMAGE, cancellation, timeoutMillis, knownDuration, onProgress)
+        } finally {
+            sentinel?.delete()
+        }
     }
 
     /**
@@ -218,6 +265,7 @@ class MediaConverter(private val ffmpegExecutable: File) {
 
     companion object {
         const val DEFAULT_TIMEOUT_MILLIS: Long = 10 * 60 * 1_000L
+        const val DEFAULT_PROBE_TIMEOUT_MILLIS: Long = 15_000L
         private const val FFMPEG_FILE_NAME = "libffmpeg.so"
     }
 }

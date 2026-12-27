@@ -5,6 +5,8 @@ import java.util.Locale
 
 /** Builds FFmpeg argument arrays. No argument is ever interpreted by a shell. */
 internal object FfmpegCommandBuilder {
+    private const val DEFAULT_STILL_IMAGE_DURATION_SECONDS = 3.0
+
     fun image(input: File, output: File, options: ImageCompressOptions): List<String> {
         validateImageOptions(options.quality, options.pngCompressionLevel, options.maxWidth, options.maxHeight)
         return imageCommand(input, output, options.outputFormat, options)
@@ -43,20 +45,25 @@ internal object FfmpegCommandBuilder {
         ),
     )
 
-    fun gifFromMedia(input: File, output: File, options: GifOptions): List<String> {
+    fun gifFromMedia(
+        input: File,
+        output: File,
+        options: GifOptions,
+        sourceMetadata: MediaMetadata? = null,
+    ): List<String> {
         validateGifOptions(options)
         val arguments = baseCommand()
-        options.startSeconds?.let {
+        options.startSeconds?.takeIf { it > 0 }?.let {
             requireNonNegative(it, "startSeconds")
             arguments += listOf("-ss", decimal(it))
         }
-        val stillImage = input.extension.lowercase(Locale.US) in setOf("jpg", "jpeg", "png", "webp", "bmp", "gif")
+        val stillImage = sourceMetadata?.isStillImage ?: ConversionFiles.isStillImage(input)
+        val animatedGif = input.extension.equals("gif", ignoreCase = true) && !stillImage
         if (stillImage) {
+            val duration = options.durationSeconds ?: DEFAULT_STILL_IMAGE_DURATION_SECONDS
+            requirePositive(duration, "durationSeconds")
             arguments += listOf("-loop", "1")
-            options.durationSeconds?.let {
-                requirePositive(it, "durationSeconds")
-                arguments += listOf("-t", decimal(it))
-            }
+            arguments += listOf("-t", decimal(duration))
         }
         arguments += listOf("-i", input.absolutePath)
         if (!stillImage) {
@@ -66,37 +73,71 @@ internal object FfmpegCommandBuilder {
             }
         }
 
+        val videoFilters = buildList {
+            // The bundled FFmpeg's fps filter does not accept GIF timebases. Preserve
+            // native GIF timing directly; fixed frame rates use the output -r option.
+            if (!animatedGif) {
+                add("fps=${decimal(gifFrameRate(options, sourceMetadata, stillImage))}")
+            }
+            if (!options.useNativeResolution) {
+                scaleFilter(options.maxWidth, options.maxHeight)?.let(::add)
+            }
+        }
         val sourceFilter = buildString {
-            append("[0:v]fps=").append(options.fps)
-            append(',')
-            append(scaleFilter(options.maxWidth, options.maxHeight))
-            append(",setsar=1,split[palette_in][gif_in];")
+            append("[0:v]")
+            val activeFilters = videoFilters.filter(String::isNotBlank)
+            append((activeFilters + "setsar=1").joinToString(","))
+            append(",split[palette_in][gif_in];")
             append("[palette_in]palettegen=max_colors=").append(options.colors).append("[palette];")
             append("[gif_in][palette]paletteuse=dither=bayer[out]")
         }
         arguments += listOf("-filter_complex", sourceFilter, "-map", "[out]")
+        if (animatedGif && !options.useNativeFrameRate) {
+            arguments += listOf("-r", decimal(gifFrameRate(options, sourceMetadata, stillImage = false)))
+        }
         arguments += listOf("-an", "-c:v", "gif", "-loop", "0", output.absolutePath)
         return arguments
     }
 
-    fun gifFromImages(images: List<File>, output: File, options: GifOptions): List<String> {
+    fun gifFromImages(
+        images: List<File>,
+        output: File,
+        options: GifOptions,
+        sourceMetadata: MediaMetadata? = null,
+    ): List<String> {
         validateGifOptions(options)
-        if (images.size < 2) {
-            throw invalidInput("GIF image sequences require at least two images")
+        if (images.isEmpty()) {
+            throw invalidInput("GIF image sequences require at least one image")
         }
 
         val arguments = baseCommand()
-        val frameDuration = decimal(options.frameDurationMillis / 1_000.0)
-        images.forEach { image ->
+        val frameDurations = options.frameDurationsMillis
+            ?: List(images.size) { options.frameDurationMillis }
+        require(frameDurations.size == images.size) {
+            "GIF frame duration count must match the image count"
+        }
+        val frameRate = decimal(gifFrameRate(options, sourceMetadata, stillImage = sourceMetadata?.isStillImage == true))
+        val canvasWidth = if (options.useNativeResolution) {
+            sourceMetadata?.width ?: GifOptions.DEFAULT_GIF_MAX_SIZE
+        } else {
+            requireNotNull(options.maxWidth)
+        }
+        val canvasHeight = if (options.useNativeResolution) {
+            sourceMetadata?.height ?: GifOptions.DEFAULT_GIF_MAX_SIZE
+        } else {
+            requireNotNull(options.maxHeight)
+        }
+        images.forEachIndexed { index, image ->
+            val frameDuration = decimal(frameDurations[index] / 1_000.0)
             arguments += listOf("-loop", "1", "-t", frameDuration, "-i", image.absolutePath)
         }
 
         val graph = buildString {
             images.indices.forEach { index ->
                 append('[').append(index).append(":v]")
-                append("fps=").append(options.fps)
+                append("fps=").append(frameRate)
                 append(',')
-                append(fixedCanvasFilter(options.maxWidth, options.maxHeight))
+                append(fixedCanvasFilter(canvasWidth, canvasHeight, forceEven = !options.useNativeResolution))
                 append(",setsar=1,format=rgba[v").append(index).append("];")
             }
             images.indices.forEach { index ->
@@ -109,6 +150,52 @@ internal object FfmpegCommandBuilder {
         }
         arguments += listOf("-filter_complex", graph, "-map", "[out]")
         arguments += listOf("-an", "-c:v", "gif", "-loop", "0", output.absolutePath)
+        return arguments
+    }
+
+    fun gifFromTimestampedImages(
+        images: List<File>,
+        output: File,
+        options: GifOptions,
+    ): List<String> {
+        validateGifOptions(options)
+        if (images.isEmpty()) throw invalidInput("GIF image sequences require at least one image")
+        val durations = requireNotNull(options.frameDurationsMillis)
+        require(durations.size == images.size) {
+            "GIF frame duration count must match the image count"
+        }
+        val baseEpochMs = images.first().lastModified()
+        require(baseEpochMs > 0) { "GIF frame files must have valid timestamps" }
+        val pattern = File(requireNotNull(images.first().parentFile), "frame-%04d.png")
+        val arguments = baseCommand()
+        arguments += listOf(
+            "-itsoffset", decimal(-baseEpochMs / 1_000.0),
+            "-f", "image2",
+            "-pattern_type", "sequence",
+            "-start_number", "0",
+            "-ts_from_file", "2",
+            "-i", pattern.absolutePath,
+        )
+        val videoFilters = buildList {
+            if (!options.useNativeResolution) {
+                scaleFilter(options.maxWidth, options.maxHeight)?.let(::add)
+            }
+        }.filter(String::isNotBlank)
+        val graph = buildString {
+            append("[0:v]")
+            append((videoFilters + "setsar=1").joinToString(","))
+            append(",split[palette_in][gif_in];")
+            append("[palette_in]palettegen=max_colors=").append(options.colors).append("[palette];")
+            append("[gif_in][palette]paletteuse=dither=bayer[out]")
+        }
+        arguments += listOf(
+            "-filter_complex", graph,
+            "-map", "[out]",
+            "-an", "-c:v", "gif", "-loop", "0",
+            "-t", decimal(durations.sum() / 1_000.0),
+            "-vsync", "0",
+            output.absolutePath,
+        )
         return arguments
     }
 
@@ -268,9 +355,11 @@ internal object FfmpegCommandBuilder {
         else -> "scale=w=-2:h=min(ih\\,$maxHeight)"
     }
 
-    private fun fixedCanvasFilter(maxWidth: Int, maxHeight: Int): String = buildString {
+    private fun fixedCanvasFilter(maxWidth: Int, maxHeight: Int, forceEven: Boolean): String = buildString {
         append("scale=w=").append(maxWidth).append(":h=").append(maxHeight)
-        append(":force_original_aspect_ratio=decrease:force_divisible_by=2,")
+        append(":force_original_aspect_ratio=decrease")
+        if (forceEven) append(":force_divisible_by=2")
+        append(',')
         append("pad=").append(maxWidth).append(':').append(maxHeight)
         append(":(ow-iw)/2:(oh-ih)/2:color=white")
     }
@@ -295,16 +384,39 @@ internal object FfmpegCommandBuilder {
     }
 
     private fun validateGifOptions(options: GifOptions) {
-        if (options.fps !in 1..60) throw invalidInput("GIF fps must be between 1 and 60")
-        if (options.maxWidth !in 1..4_096 || options.maxHeight !in 1..4_096) {
-            throw invalidInput("GIF dimensions must be between 1 and 4096")
+        options.fps?.let {
+            if (it !in 1..60) throw invalidInput("GIF fps must be between 1 and 60")
+        }
+        if (options.fallbackFps !in 1..60) throw invalidInput("GIF fallback fps must be between 1 and 60")
+        if (!options.useNativeResolution && (options.maxWidth == null || options.maxHeight == null)) {
+            throw invalidInput("Fixed GIF dimensions require both maxWidth and maxHeight")
+        }
+        listOfNotNull(options.maxWidth, options.maxHeight).forEach {
+            if (it !in 1..4_096) throw invalidInput("GIF dimensions must be between 1 and 4096")
         }
         if (options.colors !in 2..256) throw invalidInput("GIF palette must contain between 2 and 256 colors")
         if (options.frameDurationMillis !in 1..60_000) {
             throw invalidInput("GIF frame duration must be between 1 and 60000 ms")
         }
+        options.frameDurationsMillis?.forEach { duration ->
+            if (duration !in 1..60_000) {
+                throw invalidInput("GIF frame durations must be between 1 and 60000 ms")
+            }
+        }
         options.startSeconds?.let { requireNonNegative(it, "startSeconds") }
         options.durationSeconds?.let { requirePositive(it, "durationSeconds") }
+    }
+
+    private fun gifFrameRate(
+        options: GifOptions,
+        sourceMetadata: MediaMetadata?,
+        stillImage: Boolean,
+    ): Double {
+        if (!options.useNativeFrameRate) return (options.fps ?: options.fallbackFps).toDouble()
+        if (!stillImage) {
+            sourceMetadata?.fps?.takeIf { it.isFinite() && it in 1.0..60.0 }?.let { return it }
+        }
+        return options.fallbackFps.toDouble()
     }
 
     private fun validateDimension(value: Int?, name: String) {

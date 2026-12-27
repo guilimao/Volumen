@@ -1,6 +1,7 @@
 package dev.volumen.converter
 
 import java.io.File
+import java.nio.file.Files
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
@@ -113,13 +114,59 @@ class FfmpegCommandBuilderTest {
     }
 
     @Test
+    fun `GIF image sequence preserves per-frame durations`() {
+        val command = builder.gifFromImages(
+            listOf(File("/input/1.png"), File("/input/2.png")),
+            File("/output/variable-timing.gif"),
+            GifOptions(fps = 5, frameDurationMillis = 200),
+        )
+
+        assertEquals(listOf("0.200", "0.200"), command.windowed(2).filter { it[0] == "-t" }.map { it[1] })
+    }
+
+    @Test
+    fun `GIF timestamped image sequence preserves variable frame timing`() {
+        val directory = Files.createTempDirectory("volumen-gif-timestamps").toFile()
+        try {
+            val first = File(directory, "frame-0000.png")
+            val second = File(directory, "frame-0001.png")
+            first.writeText("")
+            second.writeText("")
+            check(first.setLastModified(1_600_000_000_000L))
+            check(second.setLastModified(1_600_000_000_200L))
+            val command = builder.gifFromTimestampedImages(
+                listOf(first, second),
+                File(directory, "out.gif"),
+                GifOptions(frameDurationsMillis = listOf(200, 100)),
+            )
+            val graph = valueAfter(command, "-filter_complex")
+
+            assertEquals("2", valueAfter(command, "-ts_from_file"))
+            assertEquals("-1600000000.000", valueAfter(command, "-itsoffset"))
+            assertEquals("0.300", valueAfter(command, "-t"))
+            assertEquals("0", valueAfter(command, "-vsync"))
+            assertTrue(valueAfter(command, "-i").endsWith("frame-%04d.png"))
+            assertFalse(graph.contains("fps="))
+            assertFalse(graph.contains("setpts="))
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
     fun `GIF video uses seek before input and duration after input`() {
         val output = File("/output/clip-animation.gif")
 
         val command = builder.gifFromMedia(
             File("/input/clip.mp4"),
             output,
-            GifOptions(startSeconds = 1.25, durationSeconds = 3.5, fps = 10),
+            GifOptions(
+                startSeconds = 1.25,
+                durationSeconds = 3.5,
+                fps = 10,
+                maxWidth = 480,
+                maxHeight = 480,
+            ),
         )
 
         assertCommonArguments(command, output)
@@ -127,7 +174,7 @@ class FfmpegCommandBuilderTest {
         assertEquals("1.250", valueAfter(command, "-ss"))
         assertTrue(command.indexOf("-t") > command.indexOf("-i"))
         assertEquals("3.500", valueAfter(command, "-t"))
-        assertTrue(valueAfter(command, "-filter_complex").startsWith("[0:v]fps=10,scale="))
+        assertTrue(valueAfter(command, "-filter_complex").startsWith("[0:v]fps=10.000,scale="))
         assertTrue(valueAfter(command, "-filter_complex").contains("split[palette_in][gif_in]"))
         assertEquals("[out]", valueAfter(command, "-map"))
         assertEquals("gif", valueAfter(command, "-c:v"))
@@ -144,6 +191,102 @@ class FfmpegCommandBuilderTest {
         assertEquals("1", valueAfter(command, "-loop"))
         assertTrue(command.indexOf("-loop") < command.indexOf("-i"))
         assertTrue(command.indexOf("-t") < command.indexOf("-i"))
+    }
+
+    @Test
+    fun `GIF defaults preserve native resolution and frame rate`() {
+        val options = GifOptions()
+        val metadata = MediaMetadata(width = 1_920, height = 1_080, fps = 29.97)
+
+        val command = builder.gifFromMedia(File("/input/clip.mp4"), File("/output/clip.gif"), options, metadata)
+        val graph = valueAfter(command, "-filter_complex")
+
+        assertTrue(options.useNativeResolution)
+        assertTrue(options.useNativeFrameRate)
+        assertTrue(graph.startsWith("[0:v]fps=29.970,setsar=1"))
+        assertFalse(graph.contains("scale="))
+    }
+
+    @Test
+    fun `GIF native frame rate falls back when metadata has no reliable fps`() {
+        val command = builder.gifFromMedia(
+            File("/input/clip.webm"),
+            File("/output/clip.gif"),
+            GifOptions(fallbackFps = 12),
+            MediaMetadata(width = 640, height = 360),
+        )
+
+        assertTrue(valueAfter(command, "-filter_complex").startsWith("[0:v]fps=12.000,setsar=1"))
+    }
+
+    @Test
+    fun `GIF still image ignores nominal demuxer fps and gets a safe default duration`() {
+        val command = builder.gifFromMedia(
+            File("/input/photo.png"),
+            File("/output/photo.gif"),
+            GifOptions(),
+            MediaMetadata(width = 640, height = 480, fps = 25.0, isStillImage = true),
+        )
+
+        assertEquals("3.000", valueAfter(command, "-t"))
+        assertTrue(command.indexOf("-t") < command.indexOf("-i"))
+        assertTrue(valueAfter(command, "-filter_complex").startsWith("[0:v]fps=15.000,setsar=1"))
+    }
+
+    @Test
+    fun `animated GIF input keeps duration after input and does not loop as a still image`() {
+        val command = builder.gifFromMedia(
+            File("/input/animation.gif"),
+            File("/output/trimmed.gif"),
+            GifOptions(durationSeconds = 2.0),
+            MediaMetadata(width = 320, height = 240, fps = 20.0, durationSeconds = 5.0),
+        )
+
+        assertFalse(command.windowed(2).contains(listOf("-loop", "1")))
+        assertTrue(command.indexOf("-t") > command.indexOf("-i"))
+        assertEquals("2.000", valueAfter(command, "-t"))
+        val graph = valueAfter(command, "-filter_complex")
+        assertTrue("Unexpected GIF graph: $graph", graph.startsWith("[0:v]setsar=1"))
+        assertFalse(command.contains("-r"))
+    }
+
+    @Test
+    fun `fixed GIF frame rate uses output rate instead of unsupported fps filter`() {
+        val command = builder.gifFromMedia(
+            File("/input/animation.gif"),
+            File("/output/fixed-rate.gif"),
+            GifOptions(fps = 10, durationSeconds = 2.0),
+            MediaMetadata(width = 320, height = 240, fps = 20.0, durationSeconds = 5.0),
+        )
+
+        assertFalse(valueAfter(command, "-filter_complex").contains("fps="))
+        assertEquals("10.000", valueAfter(command, "-r"))
+    }
+
+    @Test
+    fun `zero GIF start does not add an unnecessary input seek`() {
+        val command = builder.gifFromMedia(
+            File("/input/animation.gif"),
+            File("/output/trimmed.gif"),
+            GifOptions(startSeconds = 0.0, durationSeconds = 0.3),
+            MediaMetadata(width = 32, height = 32, fps = 5.0, durationSeconds = 0.4),
+        )
+
+        assertFalse(command.contains("-ss"))
+        assertEquals("0.300", valueAfter(command, "-t"))
+    }
+
+    @Test
+    fun `fixed GIF resolution requires both dimensions`() {
+        val error = assertThrows(ConversionException::class.java) {
+            builder.gifFromMedia(
+                File("/input/clip.mp4"),
+                File("/output/clip.gif"),
+                GifOptions(maxWidth = 320, useNativeResolution = false),
+            )
+        }
+
+        assertEquals(ConversionException.Kind.INVALID_INPUT, error.kind)
     }
 
     @Test

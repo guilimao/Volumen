@@ -1,5 +1,7 @@
 package dev.volumen.android.ui.library
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Column
@@ -16,6 +18,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.outlined.VideoLibrary
 import androidx.compose.material3.AlertDialog
@@ -32,6 +35,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -47,6 +51,7 @@ import dev.volumen.android.ui.common.formatBytes
 import dev.volumen.android.ui.common.formatDate
 import dev.volumen.android.ui.common.openDownload
 import dev.volumen.android.ui.common.shareDownload
+import dev.volumen.converter.MediaMetadata
 import dev.volumen.model.DownloadTask
 import dev.volumen.model.DownloadOutput
 import kotlinx.coroutines.delay
@@ -55,13 +60,31 @@ import kotlinx.coroutines.delay
 fun LibraryScreen(viewModel: LibraryViewModel = hiltViewModel(), initialTaskId: String? = null) {
     val completed by viewModel.completed.collectAsStateWithLifecycle()
     val conversionState by viewModel.conversionState.collectAsStateWithLifecycle()
+    val scanState by viewModel.scanState.collectAsStateWithLifecycle()
+    val permissionRevision by MediaLibraryPermissions.revision.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { viewModel.scan() }
     var deleteTarget by remember { mutableStateOf<DownloadTask?>(null) }
     var selectedTask by remember { mutableStateOf<DownloadTask?>(null) }
     var selectedOutput by remember { mutableStateOf<DownloadOutput?>(null) }
     var selectedAction by remember { mutableStateOf<ConversionAction?>(null) }
+    var trimTaskId by rememberSaveable { mutableStateOf<String?>(null) }
+    var trimOutputName by rememberSaveable { mutableStateOf<String?>(null) }
+    var trimOutputUri by rememberSaveable { mutableStateOf<String?>(null) }
+    var gifMetadata by remember(selectedOutput) { mutableStateOf<MediaMetadata?>(null) }
     val listState = rememberLazyListState()
     var highlightedTask by remember { mutableStateOf(initialTaskId) }
+
+    LaunchedEffect(permissionRevision) {
+        if (MediaLibraryPermissions.missing(context).isEmpty() &&
+            !scanState.running &&
+            scanState.lastResult == null
+        ) {
+            viewModel.scan()
+        }
+    }
 
     LaunchedEffect(initialTaskId, completed) {
         val index = completed.indexOfFirst { it.id == initialTaskId }
@@ -82,6 +105,18 @@ fun LibraryScreen(viewModel: LibraryViewModel = hiltViewModel(), initialTaskId: 
         }
     }
 
+    LaunchedEffect(selectedAction, selectedOutput) {
+        if (selectedAction == ConversionAction.MAKE_GIF) {
+            gifMetadata = selectedOutput?.let { viewModel.probeGifMetadata(it) }
+        }
+    }
+
+    val trimTask = completed.firstOrNull { it.id == trimTaskId }
+    val trimOutput = trimTask?.outputs?.firstOrNull {
+        it.name == trimOutputName && (trimOutputUri == null || it.uri == trimOutputUri)
+    } ?: trimTask?.outputs?.firstOrNull { it.name == trimOutputName }
+        ?: trimTask?.outputs?.firstOrNull()
+
     LazyColumn(
         state = listState,
         contentPadding = PaddingValues(16.dp),
@@ -91,6 +126,69 @@ fun LibraryScreen(viewModel: LibraryViewModel = hiltViewModel(), initialTaskId: 
             item {
                 Card(colors = androidx.compose.material3.CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
                     Text(message, modifier = Modifier.padding(14.dp), color = MaterialTheme.colorScheme.onErrorContainer)
+                }
+            }
+        }
+        item {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("本地媒体", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                "Download/${scanState.saveFolder ?: "…"}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        TextButton(
+                            enabled = !scanState.running,
+                            onClick = {
+                                val missing = MediaLibraryPermissions.missing(context)
+                                if (missing.isEmpty()) {
+                                    viewModel.scan()
+                                } else {
+                                    permissionLauncher.launch(missing)
+                                }
+                            },
+                        ) {
+                            Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Text(if (MediaLibraryPermissions.missing(context).isNotEmpty()) "授权并扫描" else "扫描")
+                        }
+                    }
+                    if (scanState.running) {
+                        val phase = when (scanState.progress.phase) {
+                            MediaScanPhase.WRITING -> "正在写入媒体库…"
+                            else -> "正在扫描保存目录…"
+                        }
+                        Text(phase, style = MaterialTheme.typography.bodySmall)
+                        scanState.progress.fraction?.let { fraction ->
+                            LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
+                        } ?: LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+                    scanState.lastResult?.let { result ->
+                        Text(
+                            buildString {
+                                append("新增 ${result.added} · 更新 ${result.updated} · 未变化 ${result.unchanged}")
+                                if (result.ignored > 0) append(" · 已忽略 ${result.ignored}")
+                                if (result.missing > 0) append(" · 缺失 ${result.missing}")
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    scanState.error?.let { message ->
+                        Text(message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                    }
                 }
             }
         }
@@ -214,6 +312,27 @@ fun LibraryScreen(viewModel: LibraryViewModel = hiltViewModel(), initialTaskId: 
                     selectedOutput = resolvedOutput
                     selectedAction = action
                 },
+                onTrim = { resolvedOutput ->
+                    selectedTask = null
+                    selectedOutput = null
+                    trimTaskId = task.id
+                    trimOutputName = resolvedOutput.name
+                    trimOutputUri = resolvedOutput.uri
+                },
+            )
+        }
+    }
+
+    trimTask?.let { task ->
+        trimOutput?.let { output ->
+            MediaTrimEditorDialog(
+                task = task,
+                output = output,
+                onDismiss = {
+                    trimTaskId = null
+                    trimOutputName = null
+                    trimOutputUri = null
+                },
             )
         }
     }
@@ -226,6 +345,7 @@ fun LibraryScreen(viewModel: LibraryViewModel = hiltViewModel(), initialTaskId: 
             ConversionConfigDialog(
                 action = action,
                 kind = kind,
+                sourceMetadata = gifMetadata,
                 onDismiss = { selectedAction = null },
                 onStart = { config ->
                     viewModel.convert(task, output, action, config)
@@ -241,7 +361,7 @@ fun LibraryScreen(viewModel: LibraryViewModel = hiltViewModel(), initialTaskId: 
         AlertDialog(
             onDismissRequest = { deleteTarget = null },
             title = { Text("删除下载记录") },
-            text = { Text("只会删除应用内的记录，不会删除系统相册或 Downloads 中已导出的文件。") },
+            text = { Text("只会删除应用内的记录，不会删除系统相册或 Downloads 中已导出的文件。已删除记录的本地文件不会自动重新加入媒体库。") },
             confirmButton = {
                 TextButton(onClick = {
                     viewModel.delete(task.id)

@@ -5,13 +5,18 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import dagger.hilt.android.EntryPointAccessors
+import dev.volumen.android.ui.download.buildDownloadRequest
 import dev.volumen.android.ui.library.LibraryMediaResolver
 import dev.volumen.android.ui.library.withLegacyOutput
 import dev.volumen.downloader.DownloadService
 import dev.volumen.downloader.EngineEntryPoint
-import dev.volumen.model.FormatCatalog
 import dev.volumen.model.DownloadRequest
 import dev.volumen.model.DownloadStatus
+import dev.volumen.model.FormatCatalog
+import dev.volumen.model.FormatCategory
+import dev.volumen.model.MediaFormat
+import dev.volumen.model.MediaInfo
+import dev.volumen.model.MediaItem
 import dev.volumen.model.MediaKind
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.onEach
@@ -30,6 +35,39 @@ import org.junit.runner.RunWith
 class DownloadFlowTest {
     @get:Rule
     val compose = createEmptyComposeRule()
+
+    @Test
+    fun selectedGalleryImagesBecomeIndependentDirectRequests() {
+        val info = MediaInfo(
+            id = "mixed",
+            title = "Mixed gallery",
+            webpageUrl = "https://example.com/post",
+            kind = MediaKind.VIDEO,
+            engine = "yt-dlp + gallery-dl",
+            items = listOf(
+                MediaItem("1", "https://example.com/1.jpg", "jpg"),
+                MediaItem("2", "https://example.com/2.png", "png"),
+                MediaItem("3", "https://example.com/3.gif", "gif"),
+            ),
+            formats = listOf(
+                MediaFormat("v1", "mp4", videoCodec = "h264", audioCodec = "aac"),
+            ),
+        )
+        val groups = FormatCatalog.build(info, ffmpegAvailable = true)
+        val selected = FormatCatalog.choicesForDownload(
+            groups = groups,
+            selectedCategory = FormatCategory.IMAGE,
+            selectedFormat = null,
+            selectedImageIds = setOf("image:2", "image:3"),
+        )
+        val requests = selected.map { choice -> buildDownloadRequest(info, choice, null, info.webpageUrl) }
+
+        assertEquals(listOf("https://example.com/2.png", "https://example.com/3.gif"), requests.map { it.url })
+        assertEquals(listOf("https://example.com/2.png", "https://example.com/3.gif"), requests.map { it.directUrl })
+        assertEquals(listOf("direct", "direct"), requests.map { it.formatSelector })
+        assertEquals(listOf(MediaKind.IMAGE, MediaKind.GIF), requests.map { it.mediaKind })
+        assertEquals(listOf("png", "gif"), requests.map { it.directExtension })
+    }
 
     @Test
     fun downloadsAndPublishesLocalMedia() = runBlocking {

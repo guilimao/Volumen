@@ -91,6 +91,7 @@ data class FormatChoice(
     val directUrl: String? = null,
     val extension: String? = null,
     val needsAudio: Boolean = false,
+    val mediaItemId: String? = null,
 )
 
 data class FormatGroup(
@@ -112,6 +113,27 @@ object FormatCatalog {
         val usableFormats = info.formats.filter { it.available && it.formatId.isNotBlank() }
         val videoFormats = usableFormats.filter { it.hasVideo }
         val audioFormats = usableFormats.filter { it.isAudioOnly }
+
+        if (info.items.isNotEmpty()) {
+            val choices = info.items.mapIndexed { index, item ->
+                FormatChoice(
+                    id = "image:${item.id}",
+                    category = FormatCategory.IMAGE,
+                    title = item.title?.takeIf { it.isNotBlank() } ?: "图像 ${index + 1} · ${item.extension.uppercase()}",
+                    subtitle = listOfNotNull(
+                        item.width?.let { width -> item.height?.let { "${width}×$it" } },
+                        item.sizeBytes?.let(::formatSize),
+                    ).joinToString(" · "),
+                    selector = "direct",
+                    mediaKind = if (item.extension.equals("gif", ignoreCase = true)) MediaKind.GIF else MediaKind.IMAGE,
+                    sizeBytes = item.sizeBytes,
+                    directUrl = item.url,
+                    extension = item.extension,
+                    mediaItemId = item.id,
+                )
+            }
+            groups += FormatGroup(FormatCategory.IMAGE, choices)
+        }
 
         if (info.kind != MediaKind.AUDIO && videoFormats.isNotEmpty()) {
             val choices = mutableListOf<FormatChoice>()
@@ -198,49 +220,34 @@ object FormatCatalog {
             groups += FormatGroup(FormatCategory.AUDIO, choices, customChoices)
         }
 
-        if (info.items.isNotEmpty()) {
-            val choices = if (info.kind == MediaKind.GALLERY && info.items.size > 1) {
-                listOf(
-                    FormatChoice(
-                        id = "gallery:all",
-                        category = FormatCategory.IMAGE,
-                        title = "下载全部 ${info.items.size} 项",
-                        subtitle = "",
-                        selector = "gallery",
-                        mediaKind = MediaKind.GALLERY,
-                    ),
-                )
-            } else {
-                info.items.map { item ->
-                    FormatChoice(
-                        id = "image:${item.id}",
-                        category = FormatCategory.IMAGE,
-                        title = "原图 ${item.extension.uppercase()}",
-                        subtitle = listOfNotNull(
-                            item.width?.let { width -> item.height?.let { "${width}×$it" } },
-                            item.sizeBytes?.let(::formatSize),
-                        ).joinToString(" · "),
-                        selector = "direct",
-                        mediaKind = if (item.extension.equals("gif", ignoreCase = true)) MediaKind.GIF else MediaKind.IMAGE,
-                        sizeBytes = item.sizeBytes,
-                        directUrl = item.url,
-                        extension = item.extension,
-                    )
-                }
-            }
-            groups += FormatGroup(FormatCategory.IMAGE, choices)
-        }
-
         return groups
     }
 
     fun defaultChoice(info: MediaInfo, groups: List<FormatGroup>, preferredQuality: QualityMode): FormatChoice? {
-        if (info.isImage) return groups.firstOrNull { it.category == FormatCategory.IMAGE }?.choices?.firstOrNull()
-        if (info.kind == MediaKind.AUDIO) return groups.firstOrNull { it.category == FormatCategory.AUDIO }?.choices?.firstOrNull()
         val videoGroup = groups.firstOrNull { it.category == FormatCategory.VIDEO }
+        if (info.isImage && videoGroup == null) {
+            groups.firstOrNull { it.category == FormatCategory.IMAGE }?.choices?.firstOrNull()?.let { return it }
+        }
+        if (info.kind == MediaKind.AUDIO) return groups.firstOrNull { it.category == FormatCategory.AUDIO }?.choices?.firstOrNull()
         val video = videoGroup?.choices.orEmpty()
         val preferred = if (preferredQuality == QualityMode.BEST) "managed:best" else "managed:compatible"
         return video.firstOrNull { it.id == preferred } ?: video.firstOrNull() ?: videoGroup?.customChoices?.firstOrNull()
+    }
+
+    fun choicesForDownload(
+        groups: List<FormatGroup>,
+        selectedCategory: FormatCategory?,
+        selectedFormat: FormatChoice?,
+        selectedImageIds: Set<String>,
+    ): List<FormatChoice> {
+        val category = selectedCategory ?: selectedFormat?.category ?: return emptyList()
+        if (category == FormatCategory.IMAGE) {
+            return groups.firstOrNull { it.category == FormatCategory.IMAGE }
+                ?.choices
+                .orEmpty()
+                .filter { it.id in selectedImageIds }
+        }
+        return listOfNotNull(selectedFormat?.takeIf { it.category == category })
     }
 
     fun resolveDownload(choice: FormatChoice, audio: FormatChoice?): ResolvedFormat {

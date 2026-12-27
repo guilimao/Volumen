@@ -1,5 +1,7 @@
 package dev.volumen.android
 
+import android.Manifest
+import android.os.Build
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
@@ -31,9 +33,21 @@ class AppSmokeTest {
         @JvmStatic
         fun grantNotificationPermission() {
             val instrumentation = InstrumentationRegistry.getInstrumentation()
-            instrumentation.uiAutomation.executeShellCommand(
-                "pm grant ${instrumentation.targetContext.packageName} android.permission.POST_NOTIFICATIONS",
-            ).close()
+            val permissions = buildList {
+                add(Manifest.permission.POST_NOTIFICATIONS)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    add(Manifest.permission.READ_MEDIA_IMAGES)
+                    add(Manifest.permission.READ_MEDIA_VIDEO)
+                    add(Manifest.permission.READ_MEDIA_AUDIO)
+                } else {
+                    add(Manifest.permission.READ_EXTERNAL_STORAGE)
+                }
+            }
+            permissions.forEach { permission ->
+                instrumentation.uiAutomation.executeShellCommand(
+                    "pm grant ${instrumentation.targetContext.packageName} $permission",
+                ).close()
+            }
         }
     }
 }

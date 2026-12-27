@@ -1,0 +1,759 @@
+@file:androidx.annotation.OptIn(
+    androidx.media3.common.util.UnstableApi::class,
+    androidx.media3.common.util.ExperimentalApi::class,
+)
+
+package dev.volumen.android.ui.library
+
+import android.content.Context
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import android.os.Build
+import android.provider.MediaStore
+import android.util.Log
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.SpeedParameters
+import androidx.media3.common.audio.SpeedProvider
+import androidx.media3.transformer.Composition
+import androidx.media3.transformer.EditedMediaItem
+import androidx.media3.transformer.EditedMediaItemSequence
+import androidx.media3.transformer.ExportException
+import androidx.media3.transformer.ExportResult
+import androidx.media3.transformer.ProgressHolder
+import androidx.media3.transformer.Transformer
+import dagger.hilt.android.qualifiers.ApplicationContext
+import dev.volumen.converter.ConversionCancellation
+import dev.volumen.converter.ConversionException
+import dev.volumen.converter.GifOptions
+import dev.volumen.converter.MediaConverter
+import dev.volumen.data.downloads.DownloadRepository
+import dev.volumen.data.downloads.MediaStorePublisher
+import dev.volumen.model.DownloadOutput
+import dev.volumen.model.DownloadRequest
+import dev.volumen.model.DownloadTask
+import dev.volumen.model.MediaKind
+import java.io.File
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.roundToLong
+import kotlin.math.roundToInt
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+
+enum class MediaTrimPhase {
+    IDLE,
+    PREPARING,
+    EXPORTING,
+    PUBLISHING,
+    COMPLETED,
+    ERROR,
+    CANCELLED,
+}
+
+data class MediaTrimExportState(
+    val phase: MediaTrimPhase = MediaTrimPhase.IDLE,
+    val progress: Float? = null,
+    val status: String = "",
+    val error: String? = null,
+    val completedTaskId: String? = null,
+    val outputUri: String? = null,
+    val outputName: String? = null,
+) {
+    val running: Boolean
+        get() = phase == MediaTrimPhase.PREPARING ||
+            phase == MediaTrimPhase.EXPORTING ||
+            phase == MediaTrimPhase.PUBLISHING
+}
+
+data class MediaTrimSource(
+    val output: DownloadOutput,
+    val kind: MediaKind,
+    val durationMs: Long? = null,
+    val width: Int = 0,
+    val height: Int = 0,
+    val fps: Double? = null,
+    val hasAudio: Boolean = true,
+)
+
+/**
+ * Owns a single trim export. Transformer is deliberately created and accessed only on the main
+ * looper, as required by Media3; metadata reads, file copying and publishing run on IO dispatchers.
+ *
+ * Video uses one ordered EditedMediaItemSequence with per-item clipping and SpeedParameters.
+ * Animated GIF uses the same segment model, but Media3 cannot decode or encode GIF animation, so
+ * export explicitly uses the existing GifDrawable + FFmpeg compatibility path.
+ */
+class MediaTrimRepository(
+    @ApplicationContext private val context: Context,
+    private val converter: MediaConverter,
+    private val publisher: MediaStorePublisher,
+    private val downloads: DownloadRepository,
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val mutableState = MutableStateFlow(MediaTrimExportState())
+    val state = mutableState.asStateFlow()
+    private val reservedExportNames = ConcurrentHashMap.newKeySet<String>()
+    private val exportMutex = Mutex()
+    private var activeTrim: ActiveTrim? = null
+
+    suspend fun inspectSource(task: DownloadTask, output: DownloadOutput): MediaTrimSource {
+        val inspected = LibraryMediaResolver.inspect(context, task, output)
+        if (!inspected.exists) throw MediaTrimException("源文件不存在或无法读取")
+        if (inspected.kind != MediaKind.VIDEO && inspected.kind != MediaKind.GIF) {
+            throw MediaTrimException("只有视频和 GIF 动图可以裁剪")
+        }
+        if (inspected.kind == MediaKind.VIDEO) {
+            return inspectVideo(inspected.output)
+        }
+
+        val probeDirectory = File(context.cacheDir, "media-trim-probe/${UUID.randomUUID()}")
+        val metadata = withContext(Dispatchers.IO) {
+            try {
+                val input = copyInput(inspected.output, probeDirectory, "gif")
+                converter.probeMetadata(input)
+            } finally {
+                probeDirectory.deleteRecursively()
+            }
+        } ?: throw MediaTrimException("无法探测 GIF 元数据，请确认文件有效且 FFmpeg 可用")
+        if (metadata.isStillImage) throw MediaTrimException("这是静态图片，不是可裁剪的 GIF 动图")
+        val durationMs = metadata.durationSeconds
+            ?.takeIf { it.isFinite() && it > 0 }
+            ?.let { (it * 1_000).roundToLong() }
+            ?: throw MediaTrimException("无法读取 GIF 动画时长")
+        if (metadata.width <= 0 || metadata.height <= 0) {
+            throw MediaTrimException("无法读取 GIF 原生尺寸")
+        }
+        return MediaTrimSource(
+            output = inspected.output,
+            kind = MediaKind.GIF,
+            durationMs = durationMs,
+            width = metadata.width,
+            height = metadata.height,
+            fps = metadata.fps,
+            hasAudio = false,
+        )
+    }
+
+    private suspend fun inspectVideo(output: DownloadOutput): MediaTrimSource = withContext(Dispatchers.IO) {
+        val retriever = MediaMetadataRetriever()
+        return@withContext try {
+            retriever.setDataSource(context, Uri.parse(output.uri))
+            val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull()
+                ?: throw MediaTrimException("无法读取视频时长")
+            if (durationMs < MEDIA_TRIM_MIN_SEGMENT_MS) {
+                throw MediaTrimException("媒体时长过短，无法选择有效裁剪区间")
+            }
+            val encodedWidth = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
+                ?.toIntOrNull() ?: 0
+            val encodedHeight = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
+                ?.toIntOrNull() ?: 0
+            val rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
+                ?.toIntOrNull() ?: 0
+            val swapped = rotation % 180 != 0
+            val width = (if (swapped) encodedHeight else encodedWidth).coerceAtLeast(0)
+            val height = (if (swapped) encodedWidth else encodedHeight).coerceAtLeast(0)
+            val fps = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE)
+                ?.toDoubleOrNull()
+                ?.takeIf { it.isFinite() && it > 0 }
+            val hasAudio = runCatching {
+                val extractor = MediaExtractor()
+                try {
+                    extractor.setDataSource(context, Uri.parse(output.uri), null)
+                    (0 until extractor.trackCount).any { index ->
+                        extractor.getTrackFormat(index)
+                            .getString(MediaFormat.KEY_MIME)
+                            ?.startsWith("audio/", ignoreCase = true) == true
+                    }
+                } finally {
+                    extractor.release()
+                }
+            }.getOrDefault(true)
+            MediaTrimSource(
+                output = output,
+                kind = MediaKind.VIDEO,
+                durationMs = durationMs,
+                width = width,
+                height = height,
+                fps = fps,
+                hasAudio = hasAudio,
+            )
+        } catch (error: MediaTrimException) {
+            throw error
+        } catch (error: Exception) {
+            throw MediaTrimException("无法读取视频元数据：${error.message ?: "文件无效"}")
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
+    fun start(task: DownloadTask, output: DownloadOutput, startPositionMs: Long, endPositionMs: Long) {
+        start(
+            task,
+            output,
+            MediaTrimRequest(
+                segments = listOf(TrimSegment("legacy", startPositionMs, endPositionMs)),
+                exportKind = MediaTrimExportKind.EDIT,
+            ),
+        )
+    }
+
+    fun start(task: DownloadTask, output: DownloadOutput, request: MediaTrimRequest) {
+        if (!mutableState.value.running) {
+            mutableState.value = MediaTrimExportState(
+                phase = MediaTrimPhase.PREPARING,
+                status = "正在准备媒体…",
+            )
+        }
+        scope.launch {
+            exportMutex.withLock {
+                if (activeTrim?.job?.isActive == true) return@withLock
+                val job = scope.launch(start = CoroutineStart.LAZY) {
+                    val active = checkNotNull(activeTrim)
+                    try {
+                        validateTrimRequest(request)
+                        performTrim(active, task, output, request)
+                    } catch (cancelled: CancellationException) {
+                        if (active.cancelledByUser) {
+                            mutableState.value = MediaTrimExportState(
+                                phase = MediaTrimPhase.CANCELLED,
+                                status = "已取消导出",
+                            )
+                        } else {
+                            throw cancelled
+                        }
+                    } catch (error: Exception) {
+                        if (active.cancelledByUser ||
+                            (error is ConversionException && error.kind == ConversionException.Kind.CANCELLED)
+                        ) {
+                            mutableState.value = MediaTrimExportState(
+                                phase = MediaTrimPhase.CANCELLED,
+                                status = "已取消导出",
+                            )
+                        } else {
+                            mutableState.value = MediaTrimExportState(
+                                phase = MediaTrimPhase.ERROR,
+                                error = userMessage(error),
+                            )
+                        }
+                    } finally {
+                        if (activeTrim === active) activeTrim = null
+                    }
+                }
+                activeTrim = ActiveTrim(job)
+                job.start()
+                job.join()
+            }
+        }
+    }
+
+    fun cancel() {
+        scope.launch {
+            val active = activeTrim ?: return@launch
+            if (mutableState.value.phase == MediaTrimPhase.PUBLISHING) return@launch
+            active.cancelledByUser = true
+            active.conversionCancellation.cancel()
+            runCatching { active.transformer?.cancel() }
+            active.job.cancel()
+        }
+    }
+
+    fun clearResult() {
+        scope.launch {
+            if (activeTrim?.job?.isActive == true) return@launch
+            mutableState.value = MediaTrimExportState()
+        }
+    }
+
+    private suspend fun performTrim(
+        active: ActiveTrim,
+        task: DownloadTask,
+        output: DownloadOutput,
+        request: MediaTrimRequest,
+    ) {
+        mutableState.value = MediaTrimExportState(
+            phase = MediaTrimPhase.PREPARING,
+            status = "正在准备媒体…",
+        )
+        val inspected = inspectSource(task, output)
+        val source = inspected.output
+        val kind = inspected.kind
+        val sourceDurationMs = requireNotNull(inspected.durationMs)
+        validateTrimRequest(request, sourceDurationMs)
+        val workDirectory = File(context.cacheDir, "media-trim/${UUID.randomUUID()}")
+        var publishedUri: Uri? = null
+        var createdTaskId: String? = null
+        try {
+            val input = withContext(Dispatchers.IO) {
+                copyInput(source, workDirectory, if (kind == MediaKind.GIF) "gif" else null)
+            }
+            currentCoroutineContext().ensureActive()
+            val outputDirectory = File(workDirectory, "output").apply { mkdirs() }
+            val extension = if (kind == MediaKind.GIF) "gif" else "mp4"
+            val outputName = withContext(Dispatchers.IO) {
+                mediaTrimOutputFileName(
+                    originalName = source.name,
+                    extension = extension,
+                    exportKind = request.exportKind,
+                    existingNames = existingDownloadNames() + reservedExportNames,
+                )
+            }
+            val outputFile = when (kind) {
+                MediaKind.GIF -> exportGif(
+                    active = active,
+                    input = input,
+                    outputDirectory = outputDirectory,
+                    segments = request.segments,
+                    outputName = outputName,
+                )
+                MediaKind.VIDEO -> exportVideo(
+                    active = active,
+                    input = input,
+                    outputDirectory = outputDirectory,
+                    segments = request.segments,
+                    sourceDurationMs = sourceDurationMs,
+                    hasAudio = inspected.hasAudio,
+                    maximumFrameRate = inspected.fps?.roundToInt()?.coerceIn(1, 60) ?: 60,
+                    outputName = outputName,
+                )
+                else -> throw MediaTrimException("不支持的媒体类型")
+            }
+            currentCoroutineContext().ensureActive()
+            mutableState.value = mutableState.value.copy(
+                phase = MediaTrimPhase.PUBLISHING,
+                progress = 1f,
+                status = "正在保存到下载目录…",
+            )
+            val resultUri = publisher.publish(outputFile)
+                ?: throw MediaTrimException("无法保存到系统下载目录")
+            publishedUri = resultUri
+            currentCoroutineContext().ensureActive()
+            val publishedName = withContext(Dispatchers.IO) { publishedDisplayName(resultUri) }
+                ?: outputName
+            reservedExportNames += publishedName
+            val created = downloads.enqueue(
+                DownloadRequest(
+                    url = source.uri,
+                    title = "${task.request.title} · " +
+                        if (request.exportKind == MediaTrimExportKind.CLIP) "片段" else "剪辑",
+                    formatSelector = "media3-trim",
+                    formatLabel = if (kind == MediaKind.GIF) {
+                        "Media3 时间轴 · GIF 多段兼容导出"
+                    } else {
+                        "Media3 Composition 多段剪辑"
+                    },
+                    thumbnail = task.request.thumbnail,
+                    engine = if (kind == MediaKind.GIF) "FFmpeg (GIF compatibility)" else "AndroidX Media3 Transformer",
+                    mediaKind = kind,
+                    directUrl = resultUri.toString(),
+                    directExtension = outputFile.extension,
+                ),
+            )
+            createdTaskId = created.id
+            downloads.complete(
+                created.id,
+                listOf(DownloadOutput(publishedName, resultUri.toString())),
+            )
+            val exportLabel = if (request.exportKind == MediaTrimExportKind.CLIP) "片段" else "剪辑"
+            mutableState.value = MediaTrimExportState(
+                phase = MediaTrimPhase.COMPLETED,
+                progress = 1f,
+                status = if (kind == MediaKind.GIF) "GIF ${exportLabel}完成" else "视频${exportLabel}完成",
+                completedTaskId = created.id,
+                outputUri = resultUri.toString(),
+                outputName = publishedName,
+            )
+        } catch (error: Exception) {
+            createdTaskId?.let { runCatching { downloads.delete(it) } }
+            publishedUri?.let { runCatching { context.contentResolver.delete(it, null, null) } }
+            throw error
+        } finally {
+            withContext(NonCancellable + Dispatchers.IO) {
+                workDirectory.deleteRecursively()
+            }
+        }
+    }
+
+    private suspend fun exportVideo(
+        active: ActiveTrim,
+        input: File,
+        outputDirectory: File,
+        segments: List<TrimSegment>,
+        sourceDurationMs: Long,
+        hasAudio: Boolean,
+        maximumFrameRate: Int,
+        outputName: String,
+    ): File {
+        val output = File(outputDirectory, outputName)
+        mutableState.value = mutableState.value.copy(
+            phase = MediaTrimPhase.EXPORTING,
+            progress = 0f,
+            status = "Media3 正在导出视频…",
+        )
+        exportWithTransformer(
+            active = active,
+            composition = mediaTrimComposition(
+                uri = Uri.fromFile(input),
+                segments = segments,
+                sourceDurationMs = sourceDurationMs,
+                hasAudio = hasAudio,
+                maximumFrameRate = maximumFrameRate,
+            ),
+            output = output,
+        )
+        if (!output.isFile || output.length() <= 0) throw MediaTrimException("Media3 未生成有效输出")
+        return output
+    }
+
+    private suspend fun exportGif(
+        active: ActiveTrim,
+        input: File,
+        outputDirectory: File,
+        segments: List<TrimSegment>,
+        outputName: String,
+    ): File {
+        mutableState.value = mutableState.value.copy(
+            phase = MediaTrimPhase.EXPORTING,
+            progress = 0f,
+            status = "正在解码 GIF 动画帧…",
+        )
+        val frameDirectory = File(outputDirectory, "frames").apply { mkdirs() }
+        val extracted = GifFrameExporter.extract(
+            input = input,
+            outputDirectory = frameDirectory,
+            segments = segments,
+            fallbackFps = 15,
+            cancellation = active.conversionCancellation,
+        )
+        currentCoroutineContext().ensureActive()
+        mutableState.value = mutableState.value.copy(status = "GIF 兼容导出（FFmpeg）正在处理…")
+        val result = withContext(Dispatchers.IO) {
+            converter.makeGif(
+                inputs = extracted.frames.map { it.file },
+                outputDirectory = outputDirectory,
+                options = GifOptions(
+                    frameDurationsMillis = extracted.frames.map { it.durationMillis },
+                    outputFileName = outputName,
+                    fallbackFps = extracted.averageFps,
+                ),
+                cancellation = active.conversionCancellation,
+                onProgress = { publishConversionProgress(active, it) },
+            )
+        }
+        currentCoroutineContext().ensureActive()
+        if (!result.outputFile.isFile || result.outputFile.length() <= 0) {
+            throw MediaTrimException("GIF 兼容导出未生成有效输出")
+        }
+        return result.outputFile
+    }
+
+    private suspend fun exportWithTransformer(
+        active: ActiveTrim,
+        composition: Composition,
+        output: File,
+    ): ExportResult = coroutineScope {
+        val progressJob = launch(Dispatchers.Main.immediate) {
+            val holder = ProgressHolder()
+            while (isActive) {
+                if (active.cancelledByUser) break
+                val transformer = active.transformer
+                if (transformer == null) {
+                    delay(50)
+                    continue
+                }
+                when (transformer.getProgress(holder)) {
+                    Transformer.PROGRESS_STATE_AVAILABLE -> {
+                        val fraction = (holder.progress / 100f).coerceIn(0f, 1f)
+                        mutableState.value = mutableState.value.copy(
+                            phase = MediaTrimPhase.EXPORTING,
+                            progress = fraction,
+                            status = "Media3 正在导出 ${(fraction * 100).toInt()}%",
+                        )
+                    }
+                    Transformer.PROGRESS_STATE_UNAVAILABLE -> {
+                        mutableState.value = mutableState.value.copy(
+                            phase = MediaTrimPhase.EXPORTING,
+                            progress = null,
+                            status = "Media3 正在导出视频…",
+                        )
+                    }
+                }
+                delay(200)
+            }
+        }
+        try {
+            suspendCancellableCoroutine { continuation ->
+                val transformer = Transformer.Builder(context)
+                    .addListener(object : Transformer.Listener {
+                        override fun onCompleted(composition: Composition, result: ExportResult) {
+                            if (continuation.isActive) continuation.resume(result)
+                        }
+
+                        override fun onError(
+                            composition: Composition,
+                            result: ExportResult,
+                            exception: ExportException,
+                        ) {
+                            if (continuation.isActive) continuation.resumeWithException(exception)
+                        }
+                    })
+                    .build()
+                active.transformer = transformer
+                continuation.invokeOnCancellation {
+                    scope.launch {
+                        runCatching { transformer.cancel() }
+                        if (active.transformer === transformer) active.transformer = null
+                    }
+                }
+                try {
+                    transformer.start(composition, output.absolutePath)
+                } catch (error: Exception) {
+                    if (continuation.isActive) continuation.resumeWithException(error)
+                }
+            }
+        } finally {
+            progressJob.cancel()
+            active.transformer = null
+        }
+    }
+
+    private fun publishConversionProgress(
+        active: ActiveTrim,
+        progress: dev.volumen.converter.ConversionProgress,
+    ) {
+        // FFmpeg reports from its IO stdout reader. Marshal to the main looper and ignore
+        // callbacks from a finished or superseded export.
+        scope.launch {
+            if (activeTrim !== active || !active.job.isActive) return@launch
+            mutableState.update { current ->
+                if (current.phase != MediaTrimPhase.EXPORTING) {
+                    current
+                } else {
+                    val fraction = progress.fraction?.coerceIn(0f, 1f)
+                    current.copy(
+                        progress = fraction,
+                        status = if (fraction != null) {
+                            "GIF 兼容导出（FFmpeg）${(fraction * 100).toInt()}%"
+                        } else {
+                            "GIF 兼容导出（FFmpeg）正在处理…"
+                        },
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun copyInput(output: DownloadOutput, directory: File, forcedExtension: String?): File {
+        if (!directory.exists() && !directory.mkdirs()) throw MediaTrimException("无法创建裁剪临时目录")
+        val extension = forcedExtension ?: output.name.substringAfterLast('.', "")
+            .lowercase()
+            .takeIf { it.matches(Regex("[a-z0-9]{1,8}")) }
+            ?: "mp4"
+        val destination = File(directory, "source.$extension")
+        val uri = Uri.parse(output.uri)
+        try {
+            when (uri.scheme) {
+                "file" -> {
+                    val source = File(requireNotNull(uri.path))
+                    if (!source.isFile) throw MediaTrimException("源文件不存在")
+                    source.inputStream().use { input -> copyCancellable(input, destination) }
+                }
+                "content" -> context.contentResolver.openInputStream(uri)?.use { input ->
+                    copyCancellable(input, destination)
+                } ?: throw MediaTrimException("无法读取源文件")
+                else -> throw MediaTrimException("不支持的源文件地址")
+            }
+        } catch (error: MediaTrimException) {
+            throw error
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            throw MediaTrimException("无法读取源文件：${error.message ?: "未知错误"}")
+        }
+        return destination
+    }
+
+    private suspend fun copyCancellable(input: java.io.InputStream, destination: File) {
+        destination.outputStream().use { output ->
+            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val read = input.read(buffer)
+                if (read < 0) break
+                output.write(buffer, 0, read)
+            }
+        }
+    }
+
+    private fun validateTrimRequest(request: MediaTrimRequest, sourceDurationMs: Long? = null) {
+        if (request.segments.isEmpty()) throw MediaTrimException("请至少保留一个选段")
+        if (sourceDurationMs != null && request.segments.any { it.sourceEndMs > sourceDurationMs }) {
+            throw MediaTrimException("选段超出了源媒体时长，请重新裁切")
+        }
+    }
+
+    /**
+     * Scoped Storage does not guarantee that every Downloads row is visible to an app. This query
+     * is therefore best-effort; the publisher still performs its own duplicate protection.
+     */
+    private fun existingDownloadNames(): Set<String> {
+        val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            MediaStore.Downloads.EXTERNAL_CONTENT_URI
+        } else {
+            MediaStore.Files.getContentUri("external")
+        }
+        return runCatching {
+            context.contentResolver.query(
+                collection,
+                arrayOf(MediaStore.MediaColumns.DISPLAY_NAME),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                buildSet {
+                    val nameColumn = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
+                    while (cursor.moveToNext()) {
+                        cursor.getString(nameColumn)?.let(::add)
+                    }
+                }
+            } ?: emptySet()
+        }.getOrDefault(emptySet())
+    }
+
+    private fun publishedDisplayName(uri: Uri): String? = runCatching {
+        context.contentResolver.query(
+            uri,
+            arrayOf(MediaStore.MediaColumns.DISPLAY_NAME),
+            null,
+            null,
+            null,
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                cursor.getString(cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME))
+            } else {
+                null
+            }
+        }
+    }.getOrNull()
+
+    private fun userMessage(error: Exception): String = when (error) {
+        is MediaTrimException -> error.message ?: "裁剪失败"
+        is ConversionException -> {
+            error.diagnostics?.let { Log.w("MediaTrim", it) }
+            when (error.kind) {
+                ConversionException.Kind.FFMPEG_UNAVAILABLE -> "FFmpeg 不可用，无法导出 GIF"
+                ConversionException.Kind.CODEC_UNAVAILABLE -> "当前设备无法编码裁剪后的 GIF"
+                ConversionException.Kind.UNSUPPORTED_MEDIA -> "暂不支持裁剪这种媒体"
+                ConversionException.Kind.TIMED_OUT -> "GIF 导出超时，请尝试更短的时长"
+                ConversionException.Kind.PERMISSION_DENIED -> "没有读取或保存媒体的权限"
+                ConversionException.Kind.INVALID_INPUT -> "GIF 源文件无效或无法读取"
+                else -> error.message ?: "GIF 兼容导出失败"
+            }
+        }
+        is ExportException -> when (error.errorCode) {
+            ExportException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
+            ExportException.ERROR_CODE_DECODER_INIT_FAILED -> "当前设备不支持解码此视频"
+            ExportException.ERROR_CODE_ENCODING_FORMAT_UNSUPPORTED,
+            ExportException.ERROR_CODE_ENCODER_INIT_FAILED -> "当前设备没有可用的视频编码器"
+            ExportException.ERROR_CODE_IO_FILE_NOT_FOUND -> "源文件不存在"
+            ExportException.ERROR_CODE_IO_NO_PERMISSION -> "没有读取或保存媒体的权限"
+            ExportException.ERROR_CODE_MUXING_TIMEOUT -> "导出超时，请尝试更短的时长"
+            else -> error.message ?: "Media3 导出失败"
+        }
+        is SecurityException -> "没有读取或保存媒体的权限"
+        else -> error.message ?: "裁剪失败，请稍后重试"
+    }
+
+    private data class ActiveTrim(
+        val job: Job,
+        var transformer: Transformer? = null,
+        var cancelledByUser: Boolean = false,
+        val conversionCancellation: ConversionCancellation = ConversionCancellation(),
+    )
+}
+
+internal class MediaTrimException(message: String) : Exception(message)
+
+/**
+ * The single Media3 edit graph used by CompositionPlayer and Transformer. CompositionPlayer
+ * requires an explicit original duration for every item; Transformer also accepts it for files.
+ * A speed cap avoids pathologically high output frame rates when speeding footage up.
+ */
+internal fun mediaTrimComposition(uri: Uri, startPositionMs: Long, endPositionMs: Long): Composition {
+    return mediaTrimComposition(
+        uri = uri,
+        segments = listOf(TrimSegment("legacy", startPositionMs, endPositionMs)),
+        sourceDurationMs = endPositionMs,
+    )
+}
+
+internal fun mediaTrimComposition(
+    uri: Uri,
+    segments: List<TrimSegment>,
+    sourceDurationMs: Long,
+    hasAudio: Boolean = true,
+    maximumFrameRate: Int = 60,
+): Composition {
+    require(segments.isNotEmpty()) { "A Composition needs at least one trim segment" }
+    require(sourceDurationMs > 0L) { "A Composition needs a source duration" }
+    require(segments.all { it.sourceEndMs <= sourceDurationMs }) {
+        "Trim segments must fit inside the source duration"
+    }
+    val editedMediaItems = segments.map { segment ->
+        val clipping = MediaItem.ClippingConfiguration.Builder()
+            .setStartPositionMs(segment.sourceStartMs)
+            .setEndPositionMs(segment.sourceEndMs)
+            .build()
+        val mediaItem = MediaItem.Builder()
+            .setUri(uri)
+            .setClippingConfiguration(clipping)
+            .build()
+        val builder = EditedMediaItem.Builder(mediaItem)
+            .setDurationUs(sourceDurationMs * 1_000L)
+        if (segment.speed != 1f) {
+            val speedProvider = object : SpeedProvider {
+                override fun getSpeed(timeUs: Long): Float = segment.speed
+
+                override fun getNextSpeedChangeTimeUs(timeUs: Long): Long = C.TIME_UNSET
+            }
+            builder.setSpeed(
+                SpeedParameters(speedProvider, /* shouldMaintainPitch= */ true),
+            )
+            if (maximumFrameRate > 0) builder.setFrameRate(maximumFrameRate)
+        }
+        builder.build()
+    }
+    val trackTypes = if (hasAudio) {
+        setOf(C.TRACK_TYPE_AUDIO, C.TRACK_TYPE_VIDEO)
+    } else {
+        setOf(C.TRACK_TYPE_VIDEO)
+    }
+    val sequence = EditedMediaItemSequence.Builder(trackTypes)
+        .addItems(editedMediaItems)
+        .build()
+    return Composition.Builder(sequence).build()
+}

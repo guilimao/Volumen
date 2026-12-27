@@ -12,6 +12,7 @@ import dev.volumen.converter.GifOptions
 import dev.volumen.converter.ImageCompressOptions
 import dev.volumen.converter.ImageFormat
 import dev.volumen.converter.ImageTranscodeOptions
+import dev.volumen.converter.MediaMetadata
 import dev.volumen.converter.MediaConverter
 import dev.volumen.converter.VideoCompressOptions
 import dev.volumen.converter.VideoFormat
@@ -123,12 +124,7 @@ class MediaConversionRepository @Inject constructor(
                 ConversionAction.MAKE_GIF -> converter.makeGif(
                     input,
                     outputDir,
-                    GifOptions(
-                        fps = 12,
-                        maxWidth = config.gifWidth,
-                        maxHeight = config.gifWidth,
-                        durationSeconds = config.gifSeconds,
-                    ),
+                    config.toGifOptions(),
                     token,
                     onProgress = ::publishProgress,
                 )
@@ -198,6 +194,20 @@ class MediaConversionRepository @Inject constructor(
         cancellation?.cancel()
     }
 
+    /** Optional UI probe; conversion itself also probes when native GIF settings need metadata. */
+    suspend fun probeGifMetadata(output: DownloadOutput): MediaMetadata? = withContext(Dispatchers.IO) {
+        val workDir = File(context.cacheDir, "conversion-probe/${UUID.randomUUID()}").apply { mkdirs() }
+        try {
+            converter.probeMetadata(copyInput(output, workDir))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            null
+        } finally {
+            workDir.deleteRecursively()
+        }
+    }
+
     fun start(task: dev.volumen.model.DownloadTask, output: DownloadOutput, action: ConversionAction, config: ConversionConfig) {
         if (mutableState.value.running) return
         scope.launch {
@@ -247,4 +257,12 @@ class MediaConversionRepository @Inject constructor(
 
     private fun parseAudioFormat(value: String): AudioFormat =
         AudioFormat.entries.firstOrNull { it.extension.equals(value, true) } ?: AudioFormat.M4A
+
+    private fun ConversionConfig.toGifOptions(): GifOptions = GifOptions(
+        fps = gifFps.takeUnless { gifNativeFrameRate },
+        maxWidth = gifWidth.takeUnless { gifNativeResolution },
+        maxHeight = gifWidth.takeUnless { gifNativeResolution },
+        durationSeconds = gifSeconds,
+        fallbackFps = gifFps,
+    )
 }

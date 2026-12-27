@@ -70,16 +70,49 @@ data class AudioTranscodeOptions(
     val outputFileName: String? = null,
 )
 
+/**
+ * Native size/fps are the defaults. Supplying fps or both max dimensions opts into fixed values;
+ * [fallbackFps] is used when native fps is requested but unavailable (including still images).
+ */
 data class GifOptions(
-    val fps: Int = 15,
-    val maxWidth: Int = 480,
-    val maxHeight: Int = 480,
+    val fps: Int? = null,
+    val maxWidth: Int? = null,
+    val maxHeight: Int? = null,
     val colors: Int = 256,
     val frameDurationMillis: Long = 200,
+    val frameDurationsMillis: List<Long>? = null,
     val startSeconds: Double? = null,
     val durationSeconds: Double? = null,
     val outputFileName: String? = null,
-)
+    val useNativeFrameRate: Boolean = fps == null,
+    val useNativeResolution: Boolean = maxWidth == null && maxHeight == null,
+    val fallbackFps: Int = DEFAULT_GIF_FPS,
+) {
+    companion object {
+        const val DEFAULT_GIF_FPS = 15
+        const val DEFAULT_GIF_MAX_SIZE = 480
+    }
+}
+
+/** Display-oriented metadata read from the first video stream of a source file. */
+data class MediaMetadata(
+    val width: Int,
+    val height: Int,
+    val fps: Double? = null,
+    val durationSeconds: Double? = null,
+    val isStillImage: Boolean = false,
+) {
+    init {
+        require(width > 0 && height > 0) { "Media dimensions must be positive" }
+        require(fps == null || fps.isFinite() && fps > 0) { "Media fps must be positive" }
+        require(durationSeconds == null || durationSeconds.isFinite() && durationSeconds >= 0) {
+            "Media duration must be non-negative"
+        }
+    }
+
+    val resolutionLabel: String
+        get() = "${width}×${height}"
+}
 
 /**
  * Audio level/fade settings. When the input also contains video, AdjustAudio maps only the first

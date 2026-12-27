@@ -1,10 +1,13 @@
 package dev.volumen.android.ui.library
 
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -16,6 +19,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Compress
+import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Gif
 import androidx.compose.material.icons.filled.Share
@@ -31,12 +35,14 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -44,12 +50,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import dev.volumen.android.ui.common.formatBytes
 import dev.volumen.android.ui.common.openDownload
 import dev.volumen.android.ui.common.shareDownload
+import dev.volumen.converter.MediaMetadata
 import dev.volumen.model.DownloadOutput
 import dev.volumen.model.DownloadTask
 import dev.volumen.model.MediaKind
@@ -61,102 +69,184 @@ fun MediaDetailsSheet(
     output: DownloadOutput,
     onDismiss: () -> Unit,
     onConvert: (ConversionAction, DownloadOutput) -> Unit,
+    onTrim: (DownloadOutput) -> Unit = {},
 ) {
     val context = LocalContext.current
-    val media by produceState<LibraryMediaInfo?>(
-        initialValue = null,
-        key1 = task.id,
-        key2 = output.name,
-        key3 = output.uri,
+    MediaDetailsSheet(
+        task = task,
+        output = output,
+        onDismiss = onDismiss,
+        onConvert = onConvert,
+        onTrim = onTrim,
+        mediaLoader = { selectedTask, selectedOutput ->
+            LibraryMediaResolver.inspect(context, selectedTask, selectedOutput)
+        },
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun MediaDetailsSheet(
+    task: DownloadTask,
+    output: DownloadOutput,
+    onDismiss: () -> Unit,
+    onConvert: (ConversionAction, DownloadOutput) -> Unit,
+    mediaLoader: suspend (DownloadTask, DownloadOutput) -> LibraryMediaInfo?,
+    onTrim: (DownloadOutput) -> Unit = {},
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        sheetGesturesEnabled = false,
+        dragHandle = null,
     ) {
-        value = LibraryMediaResolver.inspect(context, task, output)
+        // Metadata and image loading must not change the sheet's measured height. A short
+        // loading frame otherwise becomes the anchor for the whole open animation, leaving
+        // the sheet partially expanded even after its content grows.
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .fillMaxHeight(0.9f)
+                .testTag(MEDIA_DETAILS_SHEET_TAG),
+        ) {
+            // A new media identity also gets a fresh media state and scroll position. In
+            // particular, do not show the previous item's resolved output while the new
+            // inspection is running.
+            key(task.id, output.name, output.uri) {
+                var media by remember { mutableStateOf<LibraryMediaInfo?>(null) }
+                val scrollState = rememberScrollState()
+                LaunchedEffect(task.id, output.name, output.uri) {
+                    media = mediaLoader(task, output)
+                }
+                MediaDetailsSheetContent(
+                    task = task,
+                    output = output,
+                    media = media,
+                    scrollState = scrollState,
+                    onConvert = onConvert,
+                    onTrim = onTrim,
+                )
+            }
+        }
     }
+}
+
+@Composable
+private fun MediaDetailsSheetContent(
+    task: DownloadTask,
+    output: DownloadOutput,
+    media: LibraryMediaInfo?,
+    scrollState: ScrollState,
+    onConvert: (ConversionAction, DownloadOutput) -> Unit,
+    onTrim: (DownloadOutput) -> Unit,
+) {
+    val context = LocalContext.current
     val resolvedOutput = media?.output ?: output
     val kind = media?.kind ?: LibraryMediaResolver.mediaKind(context, task, resolvedOutput)
     val previewTask = task.copy(outputName = resolvedOutput.name, outputUri = resolvedOutput.uri)
     val previewModel = if (kind == MediaKind.IMAGE || kind == MediaKind.GIF) resolvedOutput.uri else task.request.thumbnail
-    ModalBottomSheet(onDismissRequest = onDismiss) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .padding(20.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
-            Text(output.name, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            Text(
-                listOfNotNull(kind.label, task.progress.totalBytes?.let(::formatBytes)).joinToString(" · "),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            when {
-                media == null -> {
-                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag(MEDIA_DETAILS_SCROLL_TAG)
+            .verticalScroll(scrollState)
+            .padding(20.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Text(output.name, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        Text(
+            listOfNotNull(kind.label, task.progress.totalBytes?.let(::formatBytes)).joinToString(" · "),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        when {
+            media == null -> {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+            media?.exists == false -> {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.errorContainer,
+                    ),
+                ) {
+                    Text(
+                        "文件不存在",
+                        modifier = Modifier.padding(14.dp),
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                    )
                 }
-                media?.exists == false -> {
+            }
+            else -> {
+                if (previewModel != null) {
+                    AsyncImage(
+                        model = previewModel,
+                        contentDescription = null,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 240.dp)
+                            .clip(RoundedCornerShape(14.dp)),
+                        contentScale = ContentScale.Fit,
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier.fillMaxWidth().heightIn(max = 240.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            Icons.Outlined.VideoLibrary,
+                            contentDescription = null,
+                            modifier = Modifier.size(56.dp),
+                        )
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    TextButton(onClick = { openDownload(context, previewTask) }) {
+                        Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Text("打开")
+                    }
+                    TextButton(onClick = { shareDownload(context, previewTask) }) {
+                        Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Text("分享")
+                    }
+                }
+                if (kind == MediaKind.VIDEO || kind == MediaKind.GIF) {
                     Card(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("media-trim-action")
+                            .clickable { onTrim(resolvedOutput) },
                         colors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.errorContainer,
+                            containerColor = MaterialTheme.colorScheme.secondaryContainer,
                         ),
                     ) {
-                        Text(
-                            "文件不存在",
+                        Row(
                             modifier = Modifier.padding(14.dp),
-                            color = MaterialTheme.colorScheme.onErrorContainer,
-                        )
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(Icons.Default.ContentCut, contentDescription = null)
+                            Text("裁剪", style = MaterialTheme.typography.titleSmall)
+                        }
                     }
                 }
-                else -> {
-                    if (previewModel != null) {
-                        AsyncImage(
-                            model = previewModel,
-                            contentDescription = null,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(max = 240.dp)
-                                .clip(RoundedCornerShape(14.dp)),
-                            contentScale = ContentScale.Fit,
-                        )
-                    } else {
-                        Box(
-                            modifier = Modifier.fillMaxWidth().heightIn(max = 240.dp),
-                            contentAlignment = Alignment.Center,
+                actionsFor(kind).forEach { action ->
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onConvert(action, resolvedOutput) },
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                        ),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(14.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Icon(
-                                Icons.Outlined.VideoLibrary,
-                                contentDescription = null,
-                                modifier = Modifier.size(56.dp),
-                            )
-                        }
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        TextButton(onClick = { openDownload(context, previewTask) }) {
-                            Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Text("打开")
-                        }
-                        TextButton(onClick = { shareDownload(context, previewTask) }) {
-                            Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Text("分享")
-                        }
-                    }
-                    actionsFor(kind).forEach { action ->
-                        Card(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { onConvert(action, resolvedOutput) },
-                            colors = CardDefaults.cardColors(
-                                containerColor = MaterialTheme.colorScheme.surfaceVariant,
-                            ),
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(14.dp),
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Icon(action.icon(), contentDescription = null)
-                                Text(action.label, style = MaterialTheme.typography.titleSmall)
-                            }
+                            Icon(action.icon(), contentDescription = null)
+                            Text(action.label, style = MaterialTheme.typography.titleSmall)
                         }
                     }
                 }
@@ -165,17 +255,20 @@ fun MediaDetailsSheet(
     }
 }
 
+internal const val MEDIA_DETAILS_SHEET_TAG = "media_details_sheet"
+internal const val MEDIA_DETAILS_SCROLL_TAG = "media_details_scroll"
+
 @Composable
 fun ConversionConfigDialog(
     action: ConversionAction,
     kind: MediaKind,
     onDismiss: () -> Unit,
     onStart: (ConversionConfig) -> Unit,
+    sourceMetadata: MediaMetadata? = null,
 ) {
     var format by remember(action, kind) { mutableStateOf(defaultFormat(action, kind)) }
     var quality by remember(action, kind) { mutableStateOf(80) }
-    var gifSeconds by remember(action, kind) { mutableStateOf(3.0) }
-    var gifWidth by remember(action, kind) { mutableStateOf(480) }
+    var gifConfig by remember(action, kind) { mutableStateOf(GifConversionConfig()) }
     var volume by remember(action, kind) { mutableStateOf(1f) }
     var fade by remember(action, kind) { mutableStateOf(0) }
 
@@ -212,26 +305,11 @@ fun ConversionConfigDialog(
                     }
                 }
                 if (action == ConversionAction.MAKE_GIF) {
-                    Text("时长", style = MaterialTheme.typography.labelLarge)
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        items(listOf(2.0, 4.0, 6.0)) { value ->
-                            FilterChip(
-                                selected = gifSeconds == value,
-                                onClick = { gifSeconds = value },
-                                label = { Text("${value.toInt()} 秒") },
-                            )
-                        }
-                    }
-                    Text("尺寸", style = MaterialTheme.typography.labelLarge)
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        items(listOf(360, 480, 720)) { value ->
-                            FilterChip(
-                                selected = gifWidth == value,
-                                onClick = { gifWidth = value },
-                                label = { Text("${value}p") },
-                            )
-                        }
-                    }
+                    GifConversionConfigSection(
+                        config = gifConfig,
+                        onConfigChange = { gifConfig = it },
+                        sourceMetadata = sourceMetadata,
+                    )
                 }
                 if (action == ConversionAction.ADJUST_AUDIO) {
                     Text("音量", style = MaterialTheme.typography.labelLarge)
@@ -260,13 +338,13 @@ fun ConversionConfigDialog(
         confirmButton = {
             TextButton(onClick = {
                 onStart(
-                    ConversionConfig(
-                        format = format,
-                        qualityPreset = quality,
-                        gifSeconds = gifSeconds,
-                        gifWidth = gifWidth,
-                        audioVolume = volume,
-                        fadeSeconds = fade,
+                    gifConfig.applyTo(
+                        ConversionConfig(
+                            format = format,
+                            qualityPreset = quality,
+                            audioVolume = volume,
+                            fadeSeconds = fade,
+                        ),
                     ),
                 )
             }) { Text("开始") }
