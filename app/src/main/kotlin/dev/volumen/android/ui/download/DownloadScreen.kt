@@ -5,6 +5,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -14,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyColumn
@@ -41,10 +43,10 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.PrimaryScrollableTabRow
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -61,6 +63,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -72,6 +75,7 @@ import dev.volumen.android.SharedUrlRequest
 import dev.volumen.android.ui.common.formatBytes
 import dev.volumen.android.ui.common.formatDate
 import dev.volumen.android.ui.common.formatEta
+import dev.volumen.android.ui.common.listHorizontalPadding
 import dev.volumen.model.DownloadStatus
 import dev.volumen.model.DownloadTask
 import dev.volumen.model.FormatCategory
@@ -102,6 +106,7 @@ fun DownloadScreen(
     val enqueuing by viewModel.enqueuing.collectAsStateWithLifecycle()
     val error by viewModel.error.collectAsStateWithLifecycle()
     val clipboard = LocalClipboardManager.current
+    val horizontalPadding = listHorizontalPadding()
 
     LaunchedEffect(sharedUrl) {
         val request = sharedUrl ?: return@LaunchedEffect
@@ -110,7 +115,7 @@ fun DownloadScreen(
     }
 
     LazyColumn(
-        contentPadding = PaddingValues(16.dp),
+        contentPadding = PaddingValues(horizontal = horizontalPadding, vertical = 16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         item {
@@ -262,44 +267,68 @@ private fun MediaPreviewCard(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                Box(
-                    modifier = Modifier
-                        .size(width = 132.dp, height = 84.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .let { it },
-                    contentAlignment = Alignment.Center,
+            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                val previewWidth = if (maxWidth < 300.dp) 96.dp else 132.dp
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
-                    if (previewModel != null) {
-                        AsyncImage(
-                            model = previewModel,
-                            contentDescription = null,
-                            modifier = Modifier.fillMaxWidth().aspectRatio(16f / 9f),
-                            contentScale = if (imageMode) ContentScale.Fit else ContentScale.Crop,
-                        )
-                    } else {
-                        Surface(color = MaterialTheme.colorScheme.surfaceVariant) {
-                            Icon(
-                                if (imageMode) Icons.Outlined.Image else Icons.Outlined.VideoLibrary,
+                    Box(
+                        modifier = Modifier
+                            .width(previewWidth)
+                            .aspectRatio(16f / 9f)
+                            .clip(RoundedCornerShape(12.dp)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (previewModel != null) {
+                            AsyncImage(
+                                model = previewModel,
                                 contentDescription = null,
-                                modifier = Modifier.padding(24.dp),
+                                modifier = Modifier.fillMaxSize(),
+                                contentScale = if (imageMode) ContentScale.Fit else ContentScale.Crop,
                             )
+                        } else {
+                            Surface(
+                                modifier = Modifier.fillMaxSize(),
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                            ) {
+                                Box(
+                                    modifier = Modifier.fillMaxSize(),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        if (imageMode) Icons.Outlined.Image else Icons.Outlined.VideoLibrary,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(28.dp),
+                                    )
+                                }
+                            }
                         }
                     }
-                }
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(info.title, style = MaterialTheme.typography.titleMedium, maxLines = 3, overflow = TextOverflow.Ellipsis)
-                    Text(
-                        listOfNotNull(
-                            info.engine,
-                            info.extractor,
-                            info.uploader,
-                            info.durationSeconds?.let(::formatDuration),
-                            if (imageMode) mediaKindLabel(info) else null,
-                        ).joinToString(" · "),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            info.title,
+                            style = MaterialTheme.typography.titleMedium,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            listOfNotNull(
+                                info.engine,
+                                info.extractor,
+                                info.uploader,
+                                info.durationSeconds?.let(::formatDuration),
+                                if (imageMode) mediaKindLabel(info) else null,
+                            ).joinToString(" · "),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
             FormatSelectionSection(
@@ -367,6 +396,8 @@ internal fun FormatSelectionSection(
     val pagerState = rememberPagerState(initialPage = initialPage, pageCount = { categories.size })
     val currentCategory by rememberUpdatedState(selectedCategory)
     val coroutineScope = rememberCoroutineScope()
+    val configuration = LocalConfiguration.current
+    val maxPagerHeight = (configuration.screenHeightDp.dp * 0.45f).coerceIn(120.dp, 420.dp)
 
     LaunchedEffect(pagerState, categories, currentCategory) {
         val targetPage = categories.indexOf(currentCategory).coerceAtLeast(0)
@@ -389,19 +420,27 @@ internal fun FormatSelectionSection(
             group = activeCategory?.let(groupsByCategory::get),
             audioGroup = groupsByCategory[FormatCategory.AUDIO],
             customExpanded = customExpanded,
+            maxHeight = maxPagerHeight,
         ),
         label = "format-pager-height",
     )
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        TabRow(selectedTabIndex = pagerState.currentPage) {
+        PrimaryScrollableTabRow(
+            selectedTabIndex = pagerState.currentPage,
+            edgePadding = 0.dp,
+        ) {
             categories.forEachIndexed { index, category ->
                 val group = groupsByCategory[category]
                 Tab(
                     selected = pagerState.currentPage == index,
                     onClick = { coroutineScope.launch { pagerState.animateScrollToPage(index) } },
                     text = {
-                        Text("${category.label} (${group?.choices.orEmpty().size + group?.customChoices.orEmpty().size})")
+                        Text(
+                            "${category.label} (${group?.choices.orEmpty().size + group?.customChoices.orEmpty().size})",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     },
                 )
             }
@@ -484,8 +523,9 @@ private fun formatPagerHeight(
     group: FormatGroup?,
     audioGroup: FormatGroup?,
     customExpanded: Boolean,
+    maxHeight: Dp,
 ): Dp {
-    val rowHeight = 72.dp
+    val rowHeight = 80.dp
     val spacing = 8.dp
     val choices = group?.choices.orEmpty()
     val customChoices = group?.customChoices.orEmpty()
@@ -531,7 +571,7 @@ private fun formatPagerHeight(
         }
         null -> 120.dp
     }
-    return (contentHeight + 16.dp).coerceIn(120.dp, 420.dp)
+    return (contentHeight + 16.dp).coerceIn(120.dp, maxHeight)
 }
 
 private fun LazyListScope.formatGroupItems(
@@ -611,7 +651,7 @@ private fun ImageChoiceRow(
                 Text(
                     choice.title,
                     style = MaterialTheme.typography.bodyMedium,
-                    maxLines = 2,
+                    maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 if (choice.subtitle.isNotBlank()) {
@@ -619,7 +659,7 @@ private fun ImageChoiceRow(
                         choice.subtitle,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 2,
+                        maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
@@ -651,13 +691,18 @@ private fun FormatChoiceRow(
         ) {
             RadioButton(selected = selected, onClick = null)
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(choice.title, style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    choice.title,
+                    style = MaterialTheme.typography.bodyMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
                 if (choice.subtitle.isNotBlank()) {
                     Text(
                         choice.subtitle,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 2,
+                        maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }

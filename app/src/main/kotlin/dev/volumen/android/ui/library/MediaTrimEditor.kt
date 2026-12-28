@@ -23,13 +23,20 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.waterfall
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -43,6 +50,7 @@ import androidx.compose.material.icons.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -51,7 +59,6 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -61,7 +68,6 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -96,6 +102,7 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import androidx.media3.transformer.CompositionPlayer
 import coil.compose.AsyncImage
 import dev.volumen.model.DownloadOutput
 import dev.volumen.model.DownloadTask
@@ -122,7 +129,6 @@ import pl.droidsonroids.gif.GifDrawable
 private const val MAX_GIF_PREVIEW_BYTES = 256L * 1024 * 1024
 
 /** Full-screen non-linear media editor. The caller owns the selected task/output pair. */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MediaTrimEditorDialog(
     task: DownloadTask,
@@ -155,7 +161,10 @@ fun MediaTrimEditorDialog(
     if (state.project != null && state.source?.kind == MediaKind.VIDEO) {
         Dialog(
             onDismissRequest = closeEditor,
-            properties = DialogProperties(usePlatformDefaultWidth = false),
+            properties = DialogProperties(
+                usePlatformDefaultWidth = false,
+                decorFitsSystemWindows = false,
+            ),
         ) {
             Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                 NleEditorScreen(
@@ -172,223 +181,160 @@ fun MediaTrimEditorDialog(
 
     Dialog(
         onDismissRequest = closeEditor,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+        ),
     ) {
+        EditorSystemBars(darkBackground = false)
         Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
             Scaffold(
-                topBar = {
-                    TopAppBar(
-                        title = { Text(if (state.source?.kind == MediaKind.GIF) "剪辑动图" else "多段剪辑") },
-                        navigationIcon = {
-                            IconButton(onClick = closeEditor) {
-                                Icon(Icons.Default.Close, contentDescription = "关闭剪辑器")
-                            }
-                        },
-                    )
-                },
-                bottomBar = {
-                    TrimExportControls(
-                        state = state,
-                        export = export,
-                        onExport = viewModel::export,
-                        onRetry = viewModel::retryExport,
-                        onCancel = viewModel::cancelExport,
-                        onOpen = { openTrimResult(context, export.outputUri, state.source?.kind) },
-                        onDone = {
-                            viewModel.close()
-                            onDismiss()
-                        },
-                    )
-                },
+                contentWindowInsets = WindowInsets.systemBars
+                    .union(WindowInsets.displayCutout)
+                    .union(WindowInsets.waterfall),
             ) { innerPadding ->
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(innerPadding)
-                        .verticalScroll(rememberScrollState())
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                BoxWithConstraints(
+                    modifier = Modifier.fillMaxSize().padding(innerPadding),
                 ) {
+                    val landscape = maxWidth > maxHeight
                     when {
-                        state.loading -> {
-                            Box(
-                                modifier = Modifier.fillMaxWidth().height(220.dp),
-                                contentAlignment = Alignment.Center,
+                        state.loading -> Box(
+                            modifier = Modifier.fillMaxSize(),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
-                                Column(
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                                ) {
-                                    CircularProgressIndicator()
-                                    Text("正在读取媒体…")
-                                }
+                                CircularProgressIndicator()
+                                Text("正在读取媒体…")
+                                TextButton(onClick = closeEditor) { Text("关闭") }
                             }
                         }
-                        state.error != null -> {
-                            TrimMessageCard(
-                                title = "无法打开媒体",
-                                message = state.error.orEmpty(),
-                                error = true,
-                            )
-                            Button(onClick = { viewModel.load(task, output) }) {
-                                Text("重新加载")
+                        state.error != null -> Box(
+                            modifier = Modifier.fillMaxSize().padding(16.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                TrimMessageCard(
+                                    title = "无法打开媒体",
+                                    message = state.error.orEmpty(),
+                                    error = true,
+                                )
+                                Button(onClick = { viewModel.load(task, output) }) {
+                                    Text("重新加载")
+                                }
+                                TextButton(onClick = closeEditor) { Text("关闭") }
                             }
                         }
                         else -> {
-                            TrimPreview(state = state, player = viewModel.previewPlayer) {
-                                MediaCanvasDrawingLayer(
-                                    state = state,
-                                    enabled = state.ready && !export.running,
-                                    onAddItem = viewModel::addCanvasItem,
-                                    onSelectItem = viewModel::selectCanvasItem,
-                                    onDeleteItem = viewModel::deleteCanvasItem,
-                                    onBeginEdit = viewModel::beginCanvasEdit,
-                                    onUpdateDraft = viewModel::updateCanvasItemDraft,
-                                    onEndEdit = viewModel::endCanvasEdit,
-                                    onAddTextAt = { point ->
-                                        viewModel.pausePreview()
-                                        textTarget = CanvasTextTarget(
-                                            existingItem = null,
-                                            position = point,
-                                            startMs = state.playheadTimelineMs,
-                                        )
-                                    },
-                                )
-                            }
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        "${formatTrimTime(state.playheadTimelineMs)} / " +
-                                            formatTrimTime(state.timelineDurationMs),
-                                        style = MaterialTheme.typography.titleSmall,
-                                    )
-                                    Text(
-                                        "${state.segments.size} 个选段 · 输出时长已计入变速",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                                TextButton(
-                                    onClick = viewModel::previewFromStart,
-                                    enabled = state.ready && !export.running,
+                            val enabled = state.ready && !export.running
+                            if (landscape) {
+                                Row(
+                                    modifier = Modifier.fillMaxSize().padding(8.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
-                                    Text("从头预览")
-                                }
-                                TextButton(
-                                    onClick = viewModel::togglePreview,
-                                    enabled = state.ready && !export.running,
-                                ) {
-                                    Icon(
-                                        if (state.playing) Icons.Default.Pause else Icons.Default.PlayArrow,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(20.dp),
+                                    TrimPreviewPane(
+                                        state = state,
+                                        player = viewModel.previewPlayer,
+                                        enabled = enabled,
+                                        viewModel = viewModel,
+                                        onRequestTextTarget = { textTarget = it },
+                                        modifier = Modifier.weight(0.42f).fillMaxHeight(),
                                     )
-                                    Text(if (state.playing) "暂停" else "预览")
+                                    Column(
+                                        modifier = Modifier.weight(0.58f).fillMaxHeight(),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        TrimCompactPlaybackBar(
+                                            state = state,
+                                            enabled = enabled,
+                                            viewModel = viewModel,
+                                        )
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .weight(1f)
+                                                .verticalScroll(rememberScrollState()),
+                                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                                        ) {
+                                            TrimInspectorPane(
+                                                state = state,
+                                                enabled = enabled,
+                                                viewModel = viewModel,
+                                                onSpeed = { speedTargetId = it.id },
+                                                onRequestTextTarget = { textTarget = it },
+                                            )
+                                        }
+                                        TrimExportControls(
+                                            state = state,
+                                            export = export,
+                                            onClose = closeEditor,
+                                            onExport = viewModel::export,
+                                            onRetry = viewModel::retryExport,
+                                            onCancel = viewModel::cancelExport,
+                                            onOpen = { openTrimResult(context, export.outputUri, state.source?.kind) },
+                                            onDone = {
+                                                viewModel.close()
+                                                onDismiss()
+                                            },
+                                        )
+                                    }
+                                }
+                            } else {
+                                val previewHeight = if (maxHeight >= 1000.dp) 360.dp else 260.dp
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .weight(1f)
+                                            .verticalScroll(rememberScrollState()),
+                                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                                    ) {
+                                        TrimPreviewPane(
+                                            state = state,
+                                            player = viewModel.previewPlayer,
+                                            enabled = enabled,
+                                            viewModel = viewModel,
+                                            onRequestTextTarget = { textTarget = it },
+                                            modifier = Modifier.fillMaxWidth().height(previewHeight),
+                                        )
+                                        TrimPlaybackControls(
+                                            state = state,
+                                            enabled = enabled,
+                                            viewModel = viewModel,
+                                        )
+                                        TrimInspectorPane(
+                                            state = state,
+                                            enabled = enabled,
+                                            viewModel = viewModel,
+                                            onSpeed = { speedTargetId = it.id },
+                                            onRequestTextTarget = { textTarget = it },
+                                        )
+                                    }
+                                    TrimExportControls(
+                                        state = state,
+                                        export = export,
+                                        onClose = closeEditor,
+                                        onExport = viewModel::export,
+                                        onRetry = viewModel::retryExport,
+                                        onCancel = viewModel::cancelExport,
+                                        onOpen = { openTrimResult(context, export.outputUri, state.source?.kind) },
+                                        onDone = {
+                                            viewModel.close()
+                                            onDismiss()
+                                        },
+                                    )
                                 }
                             }
-                            PreviewPositionSlider(
-                                positionMs = state.playheadTimelineMs,
-                                durationMs = state.timelineDurationMs,
-                                enabled = state.ready && !export.running,
-                                onValueChange = viewModel::onPreviewPositionChange,
-                                onScrubbingChanged = viewModel::onScrubbingChanged,
-                            )
-                            MediaCanvasToolBar(
-                                state = state,
-                                enabled = state.ready && !export.running,
-                                onToolChange = viewModel::setCanvasTool,
-                                onColorChange = viewModel::setCanvasColor,
-                                onStrokeWidthChange = viewModel::setCanvasStrokeWidth,
-                                onUndo = viewModel::undoCanvas,
-                                onRedo = viewModel::redoCanvas,
-                            )
-                            state.previewError?.let { message ->
-                                TrimMessageCard(
-                                    title = "预览不可用",
-                                    message = "$message；仍可编辑并导出。",
-                                    error = true,
-                                )
-                            }
-                            state.notice?.let { message ->
-                                TrimMessageCard(title = "剪辑提示", message = message, error = false)
-                            }
-                            TrimTimeline(
-                                state = state,
-                                enabled = state.ready && !export.running,
-                                onSelect = viewModel::selectSegment,
-                                onFocus = {
-                                    viewModel.selectSegment(it)
-                                    viewModel.seekToSelectionStart()
-                                },
-                                onMove = viewModel::moveSegment,
-                                onAdd = viewModel::addSegment,
-                                onSplit = viewModel::splitAtPlayhead,
-                                onDelete = viewModel::deleteSegment,
-                                onMoveBy = viewModel::moveSegmentBy,
-                                onSpeed = { speedTargetId = it.id },
-                                onExport = viewModel::exportSegment,
-                            )
-                            state.selectedSegment?.let { segment ->
-                                TrimSegmentEditor(
-                                    state = state,
-                                    segment = segment,
-                                    enabled = state.ready && !export.running,
-                                    onStartChange = viewModel::onSelectedStartChange,
-                                    onEndChange = viewModel::onSelectedEndChange,
-                                    onSeekStart = viewModel::seekToSelectionStart,
-                                    onSplit = viewModel::splitAtPlayhead,
-                                    onDelete = { viewModel.deleteSegment(segment.id) },
-                                    onMoveBy = { viewModel.moveSegmentBy(segment.id, it) },
-                                    onSpeed = { speedTargetId = segment.id },
-                                    onExport = { viewModel.exportSegment(segment.id) },
-                                )
-                            }
-                            state.selectedCanvasItem?.let { item ->
-                                MediaCanvasItemEditor(
-                                    state = state,
-                                    enabled = state.ready && !export.running,
-                                    onBeginEdit = viewModel::beginCanvasEdit,
-                                    onUpdateDraft = viewModel::updateCanvasItemDraft,
-                                    onEndEdit = viewModel::endCanvasEdit,
-                                    onDelete = viewModel::deleteCanvasItem,
-                                    onEditText = { item ->
-                                        viewModel.pausePreview()
-                                        textTarget = CanvasTextTarget(
-                                            existingItem = item,
-                                            position = null,
-                                            startMs = item.startMs,
-                                        )
-                                    },
-                                )
-                            }
-                            TrimMessageCard(
-                                title = if (state.source?.kind == MediaKind.GIF) {
-                                    "GIF 多段兼容导出"
-                                } else {
-                                    "Media3 原分辨率画布导出"
-                                },
-                                message = if (state.source?.kind == MediaKind.GIF) {
-                                    "预览与导出都按选段顺序、源区间和变速映射动画帧；" +
-                                        "导出使用 GifDrawable 解码与 FFmpeg 编码。"
-                                } else {
-                                    "预览和导出共用时间轴与 MediaCanvasRenderer；MP4 导出通过 " +
-                                        "Media3 CanvasOverlay 逐帧烧录画布元素。"
-                                },
-                                error = false,
-                            )
-                            Text(
-                                listOfNotNull(
-                                    state.width.takeIf { it > 0 }?.let { "${it}×${state.height}" },
-                                    state.fps?.let { "%.2f fps".format(Locale.US, it) },
-                                    state.source?.kind?.let(::trimOutputFormat),
-                                ).joinToString(" · "),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
                         }
                     }
                 }
@@ -427,15 +373,258 @@ fun MediaTrimEditorDialog(
 }
 
 @Composable
+private fun TrimPreviewPane(
+    state: MediaTrimEditorState,
+    player: CompositionPlayer?,
+    enabled: Boolean,
+    viewModel: MediaTrimViewModel,
+    onRequestTextTarget: (CanvasTextTarget) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    TrimPreview(state = state, player = player, modifier = modifier) {
+        MediaCanvasDrawingLayer(
+            state = state,
+            enabled = enabled,
+            onAddItem = viewModel::addCanvasItem,
+            onSelectItem = viewModel::selectCanvasItem,
+            onDeleteItem = viewModel::deleteCanvasItem,
+            onBeginEdit = viewModel::beginCanvasEdit,
+            onUpdateDraft = viewModel::updateCanvasItemDraft,
+            onEndEdit = viewModel::endCanvasEdit,
+            onAddTextAt = { point ->
+                viewModel.pausePreview()
+                onRequestTextTarget(
+                    CanvasTextTarget(
+                        existingItem = null,
+                        position = point,
+                        startMs = state.playheadTimelineMs,
+                    ),
+                )
+            },
+        )
+    }
+}
+
+@Composable
+private fun TrimPlaybackControls(
+    state: MediaTrimEditorState,
+    enabled: Boolean,
+    viewModel: MediaTrimViewModel,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    "${formatTrimTime(state.playheadTimelineMs)} / " +
+                        formatTrimTime(state.timelineDurationMs),
+                    style = MaterialTheme.typography.titleSmall,
+                )
+                Text(
+                    "${state.segments.size} 个选段 · 输出时长已计入变速",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            TextButton(
+                onClick = viewModel::previewFromStart,
+                enabled = enabled,
+            ) {
+                Text("从头预览")
+            }
+            TextButton(
+                onClick = viewModel::togglePreview,
+                enabled = enabled,
+            ) {
+                Icon(
+                    if (state.playing) Icons.Default.Pause else Icons.Default.PlayArrow,
+                    contentDescription = null,
+                    modifier = Modifier.size(20.dp),
+                )
+                Text(if (state.playing) "暂停" else "预览")
+            }
+        }
+        PreviewPositionSlider(
+            positionMs = state.playheadTimelineMs,
+            durationMs = state.timelineDurationMs,
+            enabled = enabled,
+            onValueChange = viewModel::onPreviewPositionChange,
+            onScrubbingChanged = viewModel::onScrubbingChanged,
+        )
+    }
+}
+
+@Composable
+private fun TrimCompactPlaybackBar(
+    state: MediaTrimEditorState,
+    enabled: Boolean,
+    viewModel: MediaTrimViewModel,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Text(
+            "${formatTrimTime(state.playheadTimelineMs)} / ${formatTrimTime(state.timelineDurationMs)}",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            modifier = Modifier.widthIn(max = 140.dp),
+        )
+        IconButton(
+            onClick = viewModel::previewFromStart,
+            enabled = enabled,
+        ) {
+            Icon(
+                Icons.Default.Replay,
+                contentDescription = "从头预览",
+                modifier = Modifier.size(20.dp),
+            )
+        }
+        IconButton(
+            onClick = viewModel::togglePreview,
+            enabled = enabled,
+        ) {
+            Icon(
+                if (state.playing) Icons.Default.Pause else Icons.Default.PlayArrow,
+                contentDescription = if (state.playing) "暂停" else "预览",
+                modifier = Modifier.size(22.dp),
+            )
+        }
+        Slider(
+            value = state.playheadTimelineMs.toFloat(),
+            onValueChange = {
+                viewModel.onScrubbingChanged(true)
+                viewModel.onPreviewPositionChange(it)
+            },
+            onValueChangeFinished = { viewModel.onScrubbingChanged(false) },
+            valueRange = 0f..state.timelineDurationMs.coerceAtLeast(1L).toFloat(),
+            enabled = enabled,
+            modifier = Modifier.weight(1f),
+        )
+    }
+}
+
+@Composable
+private fun TrimInspectorPane(
+    state: MediaTrimEditorState,
+    enabled: Boolean,
+    viewModel: MediaTrimViewModel,
+    onSpeed: (TrimSegment) -> Unit,
+    onRequestTextTarget: (CanvasTextTarget) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        MediaCanvasToolBar(
+            state = state,
+            enabled = enabled,
+            onToolChange = viewModel::setCanvasTool,
+            onColorChange = viewModel::setCanvasColor,
+            onStrokeWidthChange = viewModel::setCanvasStrokeWidth,
+            onUndo = viewModel::undoCanvas,
+            onRedo = viewModel::redoCanvas,
+        )
+        state.previewError?.let { message ->
+            TrimMessageCard(
+                title = "预览不可用",
+                message = "$message；仍可编辑并导出。",
+                error = true,
+            )
+        }
+        state.notice?.let { message ->
+            TrimMessageCard(title = "剪辑提示", message = message, error = false)
+        }
+        TrimTimeline(
+            state = state,
+            enabled = enabled,
+            onSelect = viewModel::selectSegment,
+            onFocus = {
+                viewModel.selectSegment(it)
+                viewModel.seekToSelectionStart()
+            },
+            onMove = viewModel::moveSegment,
+            onAdd = viewModel::addSegment,
+            onSplit = viewModel::splitAtPlayhead,
+            onDelete = viewModel::deleteSegment,
+            onMoveBy = viewModel::moveSegmentBy,
+            onSpeed = onSpeed,
+            onExport = viewModel::exportSegment,
+        )
+        state.selectedSegment?.let { segment ->
+            TrimSegmentEditor(
+                state = state,
+                segment = segment,
+                enabled = enabled,
+                onStartChange = viewModel::onSelectedStartChange,
+                onEndChange = viewModel::onSelectedEndChange,
+                onSeekStart = viewModel::seekToSelectionStart,
+                onSplit = viewModel::splitAtPlayhead,
+                onDelete = { viewModel.deleteSegment(segment.id) },
+                onMoveBy = { viewModel.moveSegmentBy(segment.id, it) },
+                onSpeed = { onSpeed(segment) },
+                onExport = { viewModel.exportSegment(segment.id) },
+            )
+        }
+        state.selectedCanvasItem?.let { item ->
+            MediaCanvasItemEditor(
+                state = state,
+                enabled = enabled,
+                onBeginEdit = viewModel::beginCanvasEdit,
+                onUpdateDraft = viewModel::updateCanvasItemDraft,
+                onEndEdit = viewModel::endCanvasEdit,
+                onDelete = viewModel::deleteCanvasItem,
+                onEditText = { item ->
+                    viewModel.pausePreview()
+                    onRequestTextTarget(
+                        CanvasTextTarget(
+                            existingItem = item,
+                            position = null,
+                            startMs = item.startMs,
+                        ),
+                    )
+                },
+            )
+        }
+        TrimMessageCard(
+            title = if (state.source?.kind == MediaKind.GIF) {
+                "GIF 多段兼容导出"
+            } else {
+                "Media3 原分辨率画布导出"
+            },
+            message = if (state.source?.kind == MediaKind.GIF) {
+                "预览与导出都按选段顺序、源区间和变速映射动画帧；" +
+                    "导出使用 GifDrawable 解码与 FFmpeg 编码。"
+            } else {
+                "预览和导出共用时间轴与 MediaCanvasRenderer；MP4 导出通过 " +
+                    "Media3 CanvasOverlay 逐帧烧录画布元素。"
+            },
+            error = false,
+        )
+        Text(
+            listOfNotNull(
+                state.width.takeIf { it > 0 }?.let { "${it}×${state.height}" },
+                state.fps?.let { "%.2f fps".format(Locale.US, it) },
+                state.source?.kind?.let(::trimOutputFormat),
+            ).joinToString(" · "),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+@Composable
 private fun TrimPreview(
     state: MediaTrimEditorState,
-    player: androidx.media3.transformer.CompositionPlayer?,
+    player: CompositionPlayer?,
+    modifier: Modifier = Modifier.fillMaxWidth().height(260.dp),
     canvasOverlay: @Composable () -> Unit,
 ) {
     BoxWithConstraints(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(260.dp),
+        modifier = modifier,
         contentAlignment = Alignment.Center,
     ) {
         val sourceRatio = if (state.width > 0 && state.height > 0) {
@@ -615,9 +804,10 @@ private fun GifTrimPreview(state: MediaTrimEditorState) {
         }
     }
 
-    DisposableEffect(previewBitmap) {
-        onDispose { previewBitmap?.recycle() }
-    }
+    // Do not recycle preview frames while they can still be on screen: Compose may draw the
+    // previous ImageBitmap for one more frame after a new frame arrives (or while a dialog is
+    // being torn down during rotation), and recycling it there crashes with
+    // "Canvas: trying to use a recycled bitmap". Let the GC reclaim superseded frames instead.
     when {
         previewBitmap != null -> Image(
             bitmap = requireNotNull(previewBitmap).asImageBitmap(),
@@ -1151,67 +1341,108 @@ private fun TrimTimeSlider(
 private fun TrimExportControls(
     state: MediaTrimEditorState,
     export: MediaTrimExportState,
+    onClose: () -> Unit,
     onExport: () -> Unit,
     onRetry: () -> Unit,
     onCancel: () -> Unit,
     onOpen: () -> Unit,
     onDone: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
-    Surface(tonalElevation = 3.dp) {
-        Column(
-            modifier = Modifier.fillMaxWidth().padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        tonalElevation = 2.dp,
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
+            IconButton(
+                onClick = onClose,
+                modifier = Modifier.size(40.dp),
+            ) {
+                Icon(
+                    Icons.Default.Close,
+                    contentDescription = "关闭剪辑器",
+                    modifier = Modifier.size(20.dp),
+                )
+            }
             when {
                 export.running -> {
-                    Text(export.status, style = MaterialTheme.typography.bodyMedium)
-                    val progress = export.progress
-                    if (progress != null) {
-                        LinearProgressIndicator(
-                            progress = { progress },
-                            modifier = Modifier.fillMaxWidth(),
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            export.status,
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
-                    } else {
-                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        val progress = export.progress
+                        if (progress != null) {
+                            LinearProgressIndicator(
+                                progress = { progress.coerceIn(0f, 1f) },
+                                modifier = Modifier.fillMaxWidth().height(4.dp),
+                            )
+                        } else {
+                            LinearProgressIndicator(
+                                modifier = Modifier.fillMaxWidth().height(4.dp),
+                            )
+                        }
                     }
-                    TextButton(
-                        onClick = onCancel,
-                    ) {
-                        Text("取消导出")
-                    }
+                    TextButton(onClick = onCancel) { Text("取消导出") }
                 }
                 export.phase == MediaTrimPhase.COMPLETED -> {
-                    Text(export.outputName ?: export.status, style = MaterialTheme.typography.titleSmall)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = onOpen) { Text("打开结果") }
-                        TextButton(onClick = onDone) { Text("完成") }
+                    Text(
+                        export.outputName ?: export.status,
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Button(
+                        onClick = onOpen,
+                        enabled = export.outputUri != null,
+                    ) {
+                        Text("打开结果")
                     }
+                    TextButton(onClick = onDone) { Text("完成") }
                 }
                 export.error != null -> {
                     Text(
                         export.error,
                         color = MaterialTheme.colorScheme.error,
-                        style = MaterialTheme.typography.bodyMedium,
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = onRetry, enabled = state.ready) { Text("重试导出") }
-                        TextButton(onClick = onDone) { Text("关闭") }
-                    }
+                    Button(onClick = onRetry, enabled = state.ready) { Text("重试导出") }
+                    TextButton(onClick = onDone) { Text("关闭") }
                 }
                 export.phase == MediaTrimPhase.CANCELLED -> {
-                    Text(export.status, style = MaterialTheme.typography.bodyMedium)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = onRetry, enabled = state.ready) { Text("重新导出") }
-                        TextButton(onClick = onDone) { Text("关闭") }
-                    }
+                    Text(
+                        export.status,
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Button(onClick = onRetry, enabled = state.ready) { Text("重新导出") }
+                    TextButton(onClick = onDone) { Text("关闭") }
                 }
                 else -> {
                     Button(
                         onClick = onExport,
                         enabled = state.ready && !state.loading,
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.weight(1f),
                     ) {
-                        Text(if (state.segments.size > 1) "导出拼接结果" else "导出剪辑结果")
+                        Text(
+                            if (state.segments.size > 1) "导出拼接结果" else "导出剪辑结果",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                 }
             }

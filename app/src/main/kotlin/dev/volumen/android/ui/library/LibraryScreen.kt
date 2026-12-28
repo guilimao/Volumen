@@ -12,9 +12,14 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -27,6 +32,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.VideoLibrary
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
@@ -34,6 +40,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -60,14 +67,86 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import dev.volumen.android.ui.common.formatBytes
 import dev.volumen.android.ui.common.formatDate
+import dev.volumen.android.ui.common.listHorizontalPadding
 import dev.volumen.android.ui.common.openDownload
 import dev.volumen.android.ui.common.shareDownload
 import dev.volumen.converter.MediaMetadata
 import dev.volumen.model.DownloadOutput
+import dev.volumen.model.MediaKind
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun LibraryOutputRow(
+    output: DownloadOutput,
+    onSelect: () -> Unit,
+    onOpen: () -> Unit,
+    onShare: () -> Unit,
+) {
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+        val stacked = maxWidth < 240.dp
+        if (stacked) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    output.name,
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.fillMaxWidth().clickable(onClick = onSelect),
+                )
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = onOpen) {
+                        Icon(
+                            Icons.Default.FolderOpen,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text("打开")
+                    }
+                    TextButton(onClick = onShare) {
+                        Icon(
+                            Icons.Default.Share,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text("分享")
+                    }
+                }
+            }
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    output.name,
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f).clickable(onClick = onSelect),
+                )
+                IconButton(onClick = onOpen) {
+                    Icon(
+                        Icons.Default.FolderOpen,
+                        contentDescription = "打开 ${output.name}",
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+                IconButton(onClick = onShare) {
+                    Icon(
+                        Icons.Default.Share,
+                        contentDescription = "分享 ${output.name}",
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun LibraryScreen(viewModel: LibraryViewModel = hiltViewModel(), initialTaskId: String? = null) {
     val completed by viewModel.completed.collectAsStateWithLifecycle()
@@ -75,6 +154,7 @@ fun LibraryScreen(viewModel: LibraryViewModel = hiltViewModel(), initialTaskId: 
     val scanState by viewModel.scanState.collectAsStateWithLifecycle()
     val permissionRevision by MediaLibraryPermissions.revision.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val horizontalPadding = listHorizontalPadding()
     val activity = context.findActivity()
     val canScan = MediaLibraryPermissions.canScan(context)
     val missingPermissions = MediaLibraryPermissions.missing(context)
@@ -209,7 +289,7 @@ fun LibraryScreen(viewModel: LibraryViewModel = hiltViewModel(), initialTaskId: 
 
     LazyColumn(
         state = listState,
-        contentPadding = PaddingValues(16.dp),
+        contentPadding = PaddingValues(horizontal = horizontalPadding, vertical = 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         conversionState.error?.let { message ->
@@ -315,69 +395,119 @@ fun LibraryScreen(viewModel: LibraryViewModel = hiltViewModel(), initialTaskId: 
                     },
                     border = if (highlight?.first == task.id) BorderStroke(2.dp, MaterialTheme.colorScheme.primary) else null,
                 ) {
-                    Row(
-                        modifier = Modifier.padding(12.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        AsyncImage(
-                            model = task.request.thumbnail,
-                            contentDescription = null,
-                            modifier = Modifier.size(76.dp).clip(RoundedCornerShape(10.dp)),
-                            contentScale = ContentScale.Crop,
-                        )
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(task.request.title, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            Text(
-                                listOfNotNull(task.outputName, task.progress.totalBytes?.let(::formatBytes), formatDate(task.completedAtEpochMs ?: task.createdAtEpochMs))
-                                    .joinToString(" · "),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            Row {
-                                TextButton(onClick = { openDownload(context, task) }) {
-                                    Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Text("打开")
-                                }
-                                TextButton(onClick = { shareDownload(context, task) }) {
-                                    Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Text("分享")
+                    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                        val thumbnailSize = if (maxWidth < 340.dp) 56.dp else 76.dp
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            val thumbnail = task.request.thumbnail
+                            if (thumbnail != null) {
+                                AsyncImage(
+                                    model = thumbnail,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(thumbnailSize).clip(RoundedCornerShape(10.dp)),
+                                    contentScale = ContentScale.Crop,
+                                )
+                            } else {
+                                Surface(
+                                    modifier = Modifier.size(thumbnailSize),
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                ) {
+                                    Box(
+                                        modifier = Modifier.fillMaxSize(),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            if (
+                                                task.request.mediaKind == MediaKind.IMAGE ||
+                                                task.request.mediaKind == MediaKind.GIF ||
+                                                task.request.mediaKind == MediaKind.GALLERY
+                                            ) {
+                                                Icons.Outlined.Image
+                                            } else {
+                                                Icons.Outlined.VideoLibrary
+                                            },
+                                            contentDescription = null,
+                                            modifier = Modifier.size(28.dp),
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
                                 }
                             }
-                            if (task.outputs.size > 1) {
-                                Text("共 ${task.outputs.size} 个文件", style = MaterialTheme.typography.labelMedium)
-                                task.outputs.forEach { output ->
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        Text(
-                                            output.name,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f).clickable {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    task.request.title,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    listOfNotNull(
+                                        task.outputName?.takeIf { it != task.request.title },
+                                        task.progress.totalBytes?.let(::formatBytes),
+                                        formatDate(task.completedAtEpochMs ?: task.createdAtEpochMs),
+                                    ).joinToString(" · "),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                FlowRow(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    TextButton(onClick = { openDownload(context, task) }) {
+                                        Icon(
+                                            Icons.Default.FolderOpen,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Text("打开")
+                                    }
+                                    TextButton(onClick = { shareDownload(context, task) }) {
+                                        Icon(
+                                            Icons.Default.Share,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Text("分享")
+                                    }
+                                }
+                                if (task.outputs.size > 1) {
+                                    Text(
+                                        "共 ${task.outputs.size} 个文件",
+                                        style = MaterialTheme.typography.labelMedium,
+                                    )
+                                    task.outputs.forEach { output ->
+                                        LibraryOutputRow(
+                                            output = output,
+                                            onSelect = {
                                                 selectedTaskId = task.id
                                                 selectedOutputName = output.name
                                                 selectedOutputUri = output.uri
                                             },
+                                            onOpen = {
+                                                openDownload(
+                                                    context,
+                                                    task.copy(outputName = output.name, outputUri = output.uri),
+                                                )
+                                            },
+                                            onShare = {
+                                                shareDownload(
+                                                    context,
+                                                    task.copy(outputName = output.name, outputUri = output.uri),
+                                                )
+                                            },
                                         )
-                                        IconButton(onClick = {
-                                            openDownload(context, task.copy(outputName = output.name, outputUri = output.uri))
-                                        }) {
-                                            Icon(Icons.Default.FolderOpen, contentDescription = "打开 ${output.name}", modifier = Modifier.size(16.dp))
-                                        }
-                                        IconButton(onClick = {
-                                            shareDownload(context, task.copy(outputName = output.name, outputUri = output.uri))
-                                        }) {
-                                            Icon(Icons.Default.Share, contentDescription = "分享 ${output.name}", modifier = Modifier.size(16.dp))
-                                        }
                                     }
                                 }
                             }
-                        }
-                        IconButton(onClick = { deleteTargetId = task.id }) {
-                            Icon(Icons.Default.Delete, contentDescription = "删除记录")
+                            IconButton(onClick = { deleteTargetId = task.id }) {
+                                Icon(Icons.Default.Delete, contentDescription = "删除记录")
+                            }
                         }
                     }
                 }

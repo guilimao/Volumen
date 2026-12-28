@@ -15,9 +15,11 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -66,6 +68,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -103,7 +106,75 @@ internal fun MediaCanvasToolBar(
     onStrokeWidthChange: (Float) -> Unit,
     onUndo: () -> Unit,
     onRedo: () -> Unit,
+    compact: Boolean = false,
 ) {
+    if (compact) {
+        Row(
+            modifier = Modifier.fillMaxWidth().testTag("nle-canvas-toolbar"),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(
+                modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                CanvasToolChip(MediaCanvasTool.SELECT, "选择", Icons.Default.TouchApp, state.canvasTool, enabled, onToolChange)
+                CanvasToolChip(MediaCanvasTool.PEN, "画笔", Icons.Default.Create, state.canvasTool, enabled, onToolChange)
+                CanvasToolChip(MediaCanvasTool.TEXT, "文字", Icons.Default.TextFields, state.canvasTool, enabled, onToolChange)
+                CanvasToolChip(MediaCanvasTool.RECTANGLE, "矩形", Icons.Default.CropSquare, state.canvasTool, enabled, onToolChange)
+                CanvasToolChip(MediaCanvasTool.ELLIPSE, "椭圆", Icons.Default.PanoramaFishEye, state.canvasTool, enabled, onToolChange)
+                CanvasToolChip(MediaCanvasTool.ERASER, "擦除", Icons.AutoMirrored.Filled.Backspace, state.canvasTool, enabled, onToolChange)
+                Box(
+                    modifier = Modifier
+                        .width(1.dp)
+                        .height(24.dp)
+                        .background(MaterialTheme.colorScheme.outlineVariant),
+                )
+                canvasPalette.forEach { color ->
+                    val selected = state.canvasColor == color.toArgb()
+                    Box(
+                        modifier = Modifier
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .background(color)
+                            .border(
+                                width = if (selected) 3.dp else 1.dp,
+                                color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
+                                shape = CircleShape,
+                            )
+                            .clickable(enabled = enabled) { onColorChange(color.toArgb()) },
+                    )
+                }
+                if (state.canvasTool in setOf(MediaCanvasTool.PEN, MediaCanvasTool.RECTANGLE, MediaCanvasTool.ELLIPSE)) {
+                    Box(
+                        modifier = Modifier
+                            .width(1.dp)
+                            .height(24.dp)
+                            .background(MaterialTheme.colorScheme.outlineVariant),
+                    )
+                    Text("粗细", style = MaterialTheme.typography.labelMedium)
+                    Slider(
+                        value = state.canvasStrokeWidth,
+                        onValueChange = onStrokeWidthChange,
+                        valueRange = 0.001f..0.1f,
+                        enabled = enabled,
+                        modifier = Modifier.width(110.dp),
+                    )
+                    Text(
+                        "${(state.canvasStrokeWidth * 100).roundToInt()}%",
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                }
+            }
+            IconButton(onClick = onUndo, enabled = enabled && state.canUndoCanvas) {
+                Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = "撤销画布编辑")
+            }
+            IconButton(onClick = onRedo, enabled = enabled && state.canRedoCanvas) {
+                Icon(Icons.AutoMirrored.Filled.Redo, contentDescription = "重做画布编辑")
+            }
+        }
+        return
+    }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
@@ -465,9 +536,88 @@ internal fun MediaCanvasItemEditor(
     onEndEdit: () -> Unit,
     onDelete: (String) -> Unit,
     onEditText: (MediaCanvasItem) -> Unit,
+    compact: Boolean = false,
 ) {
     val item = state.selectedCanvasItem ?: return
     val timelineEndMs = maxOf(state.timelineDurationMs, item.endMs, item.startMs + 1L)
+    if (compact) {
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "画布 · ${canvasTypeLabel(item.type)}",
+                        style = MaterialTheme.typography.titleSmall,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (item.type == MediaCanvasType.TEXT) {
+                        TextButton(onClick = { onEditText(item) }, enabled = enabled) {
+                            Text("编辑文字")
+                        }
+                    }
+                    IconButton(onClick = { onDelete(item.id) }, enabled = enabled) {
+                        Icon(
+                            Icons.Default.Delete,
+                            contentDescription = "删除画布元素",
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "起点 ${formatTrimTime(item.startMs)}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Slider(
+                            value = item.startMs.toFloat(),
+                            onValueChange = { position ->
+                                onBeginEdit()
+                                onUpdateDraft(
+                                    item.copy(startMs = position.toLong().coerceAtMost(item.endMs - 1L)),
+                                )
+                            },
+                            onValueChangeFinished = onEndEdit,
+                            valueRange = 0f..(item.endMs - 1L).coerceAtLeast(1L).toFloat(),
+                            enabled = enabled,
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "终点 ${formatTrimTime(item.endMs)}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Slider(
+                            value = item.endMs.toFloat(),
+                            onValueChange = { position ->
+                                onBeginEdit()
+                                onUpdateDraft(
+                                    item.copy(endMs = position.toLong().coerceAtLeast(item.startMs + 1L)),
+                                )
+                            },
+                            onValueChangeFinished = onEndEdit,
+                            valueRange = (item.startMs + 1L).toFloat()..timelineEndMs.coerceAtLeast(1L).toFloat(),
+                            enabled = enabled,
+                        )
+                    }
+                }
+            }
+        }
+        return
+    }
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(
             modifier = Modifier.fillMaxWidth().padding(14.dp),

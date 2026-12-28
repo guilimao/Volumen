@@ -57,6 +57,7 @@ import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -69,6 +70,10 @@ import kotlin.math.roundToLong
 private const val NLE_TIMELINE_HEADER_WIDTH_DP = 96
 private const val NLE_TIMELINE_RULER_HEIGHT_DP = 28
 private const val NLE_TIMELINE_TRACK_HEIGHT_DP = 56
+private const val NLE_TIMELINE_COMPACT_RULER_HEIGHT_DP = 24
+private const val NLE_TIMELINE_COMPACT_TRACK_HEIGHT_DP = 48
+private const val NLE_TIMELINE_COMPACT_CLIP_HEIGHT_DP = 40
+private const val NLE_TIMELINE_COMPACT_CANVAS_ITEM_HEIGHT_DP = 36
 private const val NLE_CANVAS_ROW_KEY = "__nle_canvas_layer__"
 
 private val NleVideoClipColor = Color(0xFF65452F)
@@ -94,9 +99,10 @@ private data class NleTimelineRow(
 )
 
 /**
- * Portrait-friendly multi-track timeline. Track headers stay pinned while all ruler, clip and
- * playhead content shares one horizontal scroll. Clip edits are previewed locally and committed
- * only when the drag ends, so a rejected overlap naturally snaps back to the ViewModel value.
+ * Multi-track timeline. Track headers stay pinned while all ruler, clip and playhead content
+ * shares one horizontal scroll. Clip edits are previewed locally and committed only when the
+ * drag ends, so a rejected overlap naturally snaps back to the ViewModel value. [compact] trims
+ * the title row and row heights so the timeline keeps a usable height in landscape.
  */
 @Composable
 internal fun NleTimeline(
@@ -114,6 +120,7 @@ internal fun NleTimeline(
     onToggleTrackMuted: (String) -> Unit,
     onToggleTrackHidden: (String) -> Unit,
     onScrubbingChanged: (Boolean) -> Unit = {},
+    compact: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val project = state.project
@@ -143,8 +150,26 @@ internal fun NleTimeline(
     val density = LocalDensity.current
     val contentDurationMs = maxOf(state.timelineDurationMs, 10_000L)
     val contentWidth = (contentDurationMs * pixelsPerMs).coerceAtLeast(1f).dp
-    val rulerHeight = NLE_TIMELINE_RULER_HEIGHT_DP.dp
-    val trackHeight = NLE_TIMELINE_TRACK_HEIGHT_DP.dp
+    val rulerHeight = (if (compact) {
+        NLE_TIMELINE_COMPACT_RULER_HEIGHT_DP
+    } else {
+        NLE_TIMELINE_RULER_HEIGHT_DP
+    }).dp
+    val trackHeight = (if (compact) {
+        NLE_TIMELINE_COMPACT_TRACK_HEIGHT_DP
+    } else {
+        NLE_TIMELINE_TRACK_HEIGHT_DP
+    }).dp
+    val clipHeight = (if (compact) {
+        NLE_TIMELINE_COMPACT_CLIP_HEIGHT_DP
+    } else {
+        NLE_TIMELINE_TRACK_HEIGHT_DP - 10
+    }).dp
+    val canvasItemHeight = (if (compact) {
+        NLE_TIMELINE_COMPACT_CANVAS_ITEM_HEIGHT_DP
+    } else {
+        42
+    }).dp
     val contentHeight = rulerHeight + trackHeight * rows.size
     var draft by remember { mutableStateOf<NleClipDraft?>(null) }
     var scrubbedPlayheadMs by remember { mutableStateOf<Long?>(null) }
@@ -220,17 +245,19 @@ internal fun NleTimeline(
             .padding(horizontal = 6.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(start = 6.dp, end = 6.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text("时间轴", style = MaterialTheme.typography.titleSmall)
-            Text(
-                "${project.clips.size} 片段 · ${formatTrimTime(project.durationMs)}",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+        if (!compact) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(start = 6.dp, end = 6.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("时间轴", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    "${project.clips.size} 片段 · ${formatTrimTime(project.durationMs)}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
 
         Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
@@ -302,6 +329,7 @@ internal fun NleTimeline(
                                     emphasized = state.editorMode == NleEditorMode.CANVAS,
                                     pixelsPerMs = pixelsPerMs,
                                     onSelectItem = onSelectCanvasItem,
+                                    itemHeight = canvasItemHeight,
                                     modifier = Modifier.height(trackHeight),
                                 )
                             } else {
@@ -319,6 +347,7 @@ internal fun NleTimeline(
                                     pixelsPerMs = pixelsPerMs,
                                     contentDurationMs = contentDurationMs,
                                     snapCandidates = currentSnapCandidates,
+                                    clipHeight = clipHeight,
                                     onSelect = { clip ->
                                         onSelectTrack(clip.trackId)
                                         onSelectClip(clip.id)
@@ -407,7 +436,7 @@ internal fun NleTimeline(
 @Composable
 private fun NleRuler(durationMs: Long, pixelsPerMs: Float) {
     val density = LocalDensity.current
-    val minimumLabelSpacingPx = with(density) { 76.dp.toPx() }
+    val minimumLabelSpacingPx = with(density) { 76.dp.toPx() } * density.fontScale
     val tickIntervalMs = listOf(
         100L, 200L, 500L, 1_000L, 2_000L, 5_000L,
         10_000L, 15_000L, 30_000L, 60_000L, 300_000L,
@@ -421,6 +450,9 @@ private fun NleRuler(durationMs: Long, pixelsPerMs: Float) {
         }
     }
     Canvas(modifier = Modifier.fillMaxSize()) {
+        val labelBaseline = labelPaint.textSize
+        val majorTickStart = labelPaint.textSize + 2f
+        val minorTickStart = labelPaint.textSize + 6f
         val tickCount = (durationMs / tickIntervalMs).toInt().coerceAtLeast(1)
         val majorEvery = if (tickIntervalMs < 1_000L) 5 else 1
         for (index in 0..tickCount) {
@@ -430,7 +462,7 @@ private fun NleRuler(durationMs: Long, pixelsPerMs: Float) {
             val major = index % majorEvery == 0
             drawLine(
                 color = Color(lineColor),
-                start = Offset(x, if (major) 15f else 21f),
+                start = Offset(x, if (major) majorTickStart else minorTickStart),
                 end = Offset(x, size.height),
                 strokeWidth = 1f,
             )
@@ -438,7 +470,7 @@ private fun NleRuler(durationMs: Long, pixelsPerMs: Float) {
                 drawContext.canvas.nativeCanvas.drawText(
                     formatNleRulerTime(timeMs),
                     x + 4f,
-                    12f,
+                    labelBaseline,
                     labelPaint,
                 )
             }
@@ -584,6 +616,7 @@ private fun NleClipTrackRow(
     pixelsPerMs: Float,
     contentDurationMs: Long,
     snapCandidates: List<Long>,
+    clipHeight: Dp,
     onSelect: (NleClip) -> Unit,
     onDragStart: (String, NleClipDragMode) -> Unit,
     onDragPreview: (NleClipDraft) -> Unit,
@@ -632,6 +665,7 @@ private fun NleClipTrackRow(
                     pixelsPerMs = pixelsPerMs,
                     contentDurationMs = contentDurationMs,
                     snapCandidates = snapCandidates,
+                    clipHeight = clipHeight,
                     onSelect = { onSelect(clip) },
                     onDragStart = { mode -> onDragStart(clip.id, mode) },
                     onDragPreview = onDragPreview,
@@ -658,6 +692,7 @@ private fun BoxScope.NleClipBlock(
     pixelsPerMs: Float,
     contentDurationMs: Long,
     snapCandidates: List<Long>,
+    clipHeight: Dp,
     onSelect: () -> Unit,
     onDragStart: (NleClipDragMode) -> Unit,
     onDragPreview: (NleClipDraft) -> Unit,
@@ -665,6 +700,7 @@ private fun BoxScope.NleClipBlock(
     onDragCancel: () -> Unit,
 ) {
     val density = LocalDensity.current
+    val detailLineHeight = (32f * density.fontScale + 8f).dp
     val currentOnSelect by rememberUpdatedState(onSelect)
     val currentOnDragStart by rememberUpdatedState(onDragStart)
     val currentOnDragPreview by rememberUpdatedState(onDragPreview)
@@ -737,7 +773,7 @@ private fun BoxScope.NleClipBlock(
             .align(Alignment.CenterStart)
             .offset(x = (displayStartMs * pixelsPerMs).dp)
             .width(blockWidth)
-            .height(46.dp)
+            .height(clipHeight)
             .alpha(if (dimmed) 0.52f else 1f)
             .clip(RoundedCornerShape(8.dp))
             .background(if (selected) MaterialTheme.colorScheme.primary else container)
@@ -768,7 +804,7 @@ private fun BoxScope.NleClipBlock(
                     overflow = TextOverflow.Ellipsis,
                     color = if (selected) MaterialTheme.colorScheme.onPrimary else Color.White,
                 )
-                if (blockWidth >= 70.dp) {
+                if (blockWidth >= 70.dp && clipHeight >= detailLineHeight) {
                     Text(
                         "${formatTrimTime(durationMs)} · ${formatNleTimelineSpeed(clip.speed)}",
                         style = MaterialTheme.typography.labelSmall,
@@ -831,8 +867,11 @@ private fun NleCanvasTrackRow(
     emphasized: Boolean,
     pixelsPerMs: Float,
     onSelectItem: (String) -> Unit,
+    itemHeight: Dp,
     modifier: Modifier = Modifier,
 ) {
+    val density = LocalDensity.current
+    val detailLineHeight = (32f * density.fontScale).dp
     Box(
         modifier = modifier
             .fillMaxWidth()
@@ -863,7 +902,7 @@ private fun NleCanvasTrackRow(
                         .align(Alignment.CenterStart)
                         .offset(x = (item.startMs * pixelsPerMs).dp)
                         .width(width)
-                        .height(42.dp),
+                        .height(itemHeight),
                 ) {
                     Row(
                         modifier = Modifier
@@ -897,7 +936,7 @@ private fun NleCanvasTrackRow(
                                 overflow = TextOverflow.Ellipsis,
                                 color = if (selected) MaterialTheme.colorScheme.onPrimary else Color.White,
                             )
-                            if (width >= 72.dp) {
+                            if (width >= 72.dp && itemHeight >= detailLineHeight) {
                                 Text(
                                     formatTrimTime(item.endMs - item.startMs),
                                     style = MaterialTheme.typography.labelSmall,

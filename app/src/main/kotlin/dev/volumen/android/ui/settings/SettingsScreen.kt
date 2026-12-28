@@ -2,6 +2,7 @@ package dev.volumen.android.ui.settings
 
 import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -35,16 +36,73 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.volumen.android.ui.common.formatBytes
+import dev.volumen.android.ui.common.listHorizontalPadding
 import dev.volumen.data.settings.SaveFolder
 import dev.volumen.model.QualityMode
 import dev.volumen.model.GalleryDlRelease
 import dev.volumen.model.GalleryDlUpdateState
 import dev.volumen.model.RuntimeRelease
 import dev.volumen.model.RuntimeUpdateState
+
+@Composable
+private fun RuntimeHeader(
+    title: String,
+    version: String,
+    checking: Boolean,
+    enabled: Boolean,
+    onCheck: () -> Unit,
+) {
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+        val stacked = maxWidth < 320.dp
+        val titleContent: @Composable (Modifier) -> Unit = { modifier ->
+            Column(modifier = modifier) {
+                Text(
+                    title,
+                    style = MaterialTheme.typography.titleLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    version,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        val checkButton: @Composable () -> Unit = {
+            Button(onClick = onCheck, enabled = enabled) {
+                if (checking) {
+                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                } else {
+                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                }
+                Text("检查更新", maxLines = 1)
+            }
+        }
+        if (stacked) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                titleContent(Modifier)
+                checkButton()
+            }
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                titleContent(Modifier.weight(1f))
+                checkButton()
+            }
+        }
+    }
+}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -55,6 +113,7 @@ fun SettingsScreen(viewModel: SettingsViewModel = hiltViewModel()) {
     val galleryDlUpdateState by viewModel.galleryDlUpdateState.collectAsStateWithLifecycle()
     val galleryDlVersion by viewModel.galleryDlVersion.collectAsStateWithLifecycle()
     val installedGalleryDlVersions by viewModel.installedGalleryDlVersions.collectAsStateWithLifecycle()
+    val horizontalPadding = listHorizontalPadding()
     val context = LocalContext.current
     val uriHandler = LocalUriHandler.current
     val openLink: (String) -> Unit = { url ->
@@ -70,7 +129,7 @@ fun SettingsScreen(viewModel: SettingsViewModel = hiltViewModel()) {
         galleryDlUpdateState is GalleryDlUpdateState.Installing
 
     LazyColumn(
-        contentPadding = PaddingValues(16.dp),
+        contentPadding = PaddingValues(horizontal = horizontalPadding, vertical = 16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         item {
@@ -79,28 +138,13 @@ fun SettingsScreen(viewModel: SettingsViewModel = hiltViewModel()) {
                     modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column {
-                            Text("yt-dlp 运行时", style = MaterialTheme.typography.titleLarge)
-                            Text(
-                                runtimeVersion?.raw ?: "正在初始化…",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        Button(onClick = viewModel::checkForUpdate, enabled = !busy) {
-                            if (updateState is RuntimeUpdateState.Checking) {
-                                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                            } else {
-                                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                            }
-                            Text("检查更新")
-                        }
-                    }
+                    RuntimeHeader(
+                        title = "yt-dlp 运行时",
+                        version = runtimeVersion?.raw ?: "正在初始化…",
+                        checking = updateState is RuntimeUpdateState.Checking,
+                        enabled = !busy,
+                        onCheck = viewModel::checkForUpdate,
+                    )
                     UpdateStateContent(updateState, onUpdate = viewModel::installUpdate)
                     HorizontalDivider()
                     SettingSwitch(
@@ -137,28 +181,13 @@ fun SettingsScreen(viewModel: SettingsViewModel = hiltViewModel()) {
                     modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column {
-                            Text("gallery-dl 运行时", style = MaterialTheme.typography.titleLarge)
-                            Text(
-                                galleryDlVersion.raw,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        Button(onClick = viewModel::checkGalleryDlUpdate, enabled = !galleryBusy) {
-                            if (galleryDlUpdateState is GalleryDlUpdateState.Checking) {
-                                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                            } else {
-                                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                            }
-                            Text("检查更新")
-                        }
-                    }
+                    RuntimeHeader(
+                        title = "gallery-dl 运行时",
+                        version = galleryDlVersion.raw,
+                        checking = galleryDlUpdateState is GalleryDlUpdateState.Checking,
+                        enabled = !galleryBusy,
+                        onCheck = viewModel::checkGalleryDlUpdate,
+                    )
                     GalleryDlUpdateStateContent(galleryDlUpdateState, onUpdate = viewModel::installGalleryDlUpdate)
                     if (installedGalleryDlVersions.size > 1) {
                         Text("已安装版本", style = MaterialTheme.typography.labelLarge)

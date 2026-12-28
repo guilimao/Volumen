@@ -18,13 +18,21 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.waterfall
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -58,13 +66,13 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledIconButton
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.PrimaryTabRow
+import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -73,7 +81,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -92,6 +99,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.transformer.CompositionPlayer
@@ -121,6 +129,7 @@ fun NleEditorScreen(
     viewModel: MediaTrimViewModel,
     onDismiss: () -> Unit,
 ) {
+    EditorSystemBars(darkBackground = true)
     val colorScheme = remember { nleColorScheme() }
     MaterialTheme(colorScheme = colorScheme) {
         Surface(modifier = Modifier.fillMaxSize(), color = NleBackground) {
@@ -143,7 +152,6 @@ private fun NleEditorContent(
     viewModel: MediaTrimViewModel,
     onDismiss: () -> Unit,
 ) {
-    val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
     var snappingEnabled by rememberSaveable { mutableStateOf(true) }
     var pixelsPerMs by rememberSaveable { mutableStateOf(0.055f) }
@@ -170,17 +178,27 @@ private fun NleEditorContent(
         }
     }
 
-    Box(modifier = Modifier.fillMaxSize().background(NleBackground)) {
-        Column(modifier = Modifier.fillMaxSize()) {
-            NleTopBar(
-                state = state,
-                export = export,
-                onBack = dismissEditor,
-                onUndo = viewModel::undoProject,
-                onRedo = viewModel::redoProject,
-                onExport = viewModel::export,
+    Scaffold(
+        modifier = Modifier.fillMaxSize(),
+        containerColor = NleBackground,
+        snackbarHost = {
+            SnackbarHost(
+                hostState = snackbarHostState,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                snackbar = { snackbarData ->
+                    Snackbar(
+                        snackbarData = snackbarData,
+                        containerColor = NleSurfaceHighest,
+                        contentColor = MaterialTheme.colorScheme.onSurface,
+                    )
+                },
             )
-
+        },
+        contentWindowInsets = WindowInsets.systemBars
+            .union(WindowInsets.displayCutout)
+            .union(WindowInsets.waterfall),
+    ) { innerPadding ->
+        Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
             when {
                 state.loading -> Box(
                     modifier = Modifier.fillMaxSize(),
@@ -192,206 +210,63 @@ private fun NleEditorContent(
                     ) {
                         CircularProgressIndicator(color = NlePrimary)
                         Text("正在准备工作台…", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        TextButton(onClick = dismissEditor) { Text("返回") }
                     }
                 }
                 state.error != null -> Box(
                     modifier = Modifier.fillMaxSize().padding(20.dp),
                     contentAlignment = Alignment.Center,
                 ) {
-                    NleMessageCard(
-                        title = "无法打开媒体",
-                        message = state.error.orEmpty(),
-                        error = true,
-                    )
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        NleMessageCard(
+                            title = "无法打开媒体",
+                            message = state.error.orEmpty(),
+                            error = true,
+                        )
+                        TextButton(onClick = dismissEditor) { Text("返回") }
+                    }
                 }
                 state.project == null -> Box(
                     modifier = Modifier.fillMaxSize().padding(20.dp),
                     contentAlignment = Alignment.Center,
                 ) {
-                    NleMessageCard(
-                        title = "时间轴不可用",
-                        message = "此项目没有可编辑的视频轨道。",
-                        error = true,
-                    )
-                }
-                else -> BoxWithConstraints(
-                    modifier = Modifier.fillMaxWidth().weight(1f),
-                ) {
-                    val mode = state.editorMode
-                    val previewHeight = minOf(240.dp, maxHeight * 0.30f)
-                    val canvasToolbarHeight = minOf(104.dp, maxHeight * 0.15f)
-                    val clipPanelHeight = minOf(156.dp, maxHeight * 0.22f)
-                    val canvasPanelHeight = minOf(190.dp, maxHeight * 0.25f)
-                    val contextHeight = when {
-                        mode == NleEditorMode.CANVAS && state.selectedCanvasItem != null -> canvasPanelHeight
-                        mode != NleEditorMode.CANVAS && state.selectedClip != null -> clipPanelHeight
-                        else -> 0.dp
-                    }
-                    val editingEnabled = state.ready && !export.running && !state.importing
-
                     Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(horizontal = 10.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        NlePreview(
-                            state = state,
-                            player = player,
-                            enabled = editingEnabled && mode == NleEditorMode.CANVAS,
-                            modifier = Modifier.fillMaxWidth().height(previewHeight),
-                            onAddTextAt = { point ->
-                                viewModel.pausePreview()
-                                textTarget = CanvasTextTarget(
-                                    existingItem = null,
-                                    position = point,
-                                    startMs = state.playheadTimelineMs,
-                                )
-                            },
-                            viewModel = viewModel,
+                        NleMessageCard(
+                            title = "时间轴不可用",
+                            message = "此项目没有可编辑的视频轨道。",
+                            error = true,
                         )
-                        NlePlaybackControls(
-                            state = state,
-                            enabled = editingEnabled,
-                            viewModel = viewModel,
-                        )
-                        NleModeTabs(
-                            mode = mode,
-                            enabled = editingEnabled,
-                            onModeChange = viewModel::setEditorMode,
-                        )
-
-                        if (mode == NleEditorMode.CANVAS) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(canvasToolbarHeight)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .verticalScroll(rememberScrollState()),
-                            ) {
-                                MediaCanvasToolBar(
-                                    state = state,
-                                    enabled = editingEnabled,
-                                    onToolChange = viewModel::setCanvasTool,
-                                    onColorChange = viewModel::setCanvasColor,
-                                    onStrokeWidthChange = viewModel::setCanvasStrokeWidth,
-                                    onUndo = viewModel::undoCanvas,
-                                    onRedo = viewModel::redoCanvas,
-                                )
-                            }
-                        } else {
-                            NleTimelineToolbar(
-                                state = state,
-                                enabled = editingEnabled,
-                                snappingEnabled = snappingEnabled,
-                                pixelsPerMs = pixelsPerMs,
-                                onSnappingChange = { snappingEnabled = it },
-                                onZoomChange = { pixelsPerMs = it },
-                                onImport = {
-                                    importLauncher.launch(arrayOf("video/*", "audio/*"))
-                                },
-                                onAddVideoTrack = { viewModel.addTrack(NleTrackType.VIDEO) },
-                                onAddAudioTrack = { viewModel.addTrack(NleTrackType.AUDIO) },
-                            )
-                        }
-
-                        NleTimeline(
-                            state = state,
-                            enabled = editingEnabled,
-                            snappingEnabled = snappingEnabled,
-                            pixelsPerMs = pixelsPerMs,
-                            onSelectClip = viewModel::selectClip,
-                            onSelectTrack = viewModel::selectTrack,
-                            onMoveClip = viewModel::moveClip,
-                            onTrimClipStart = viewModel::trimClipStart,
-                            onTrimClipEnd = viewModel::trimClipEnd,
-                            onSeek = viewModel::seekToTimelinePosition,
-                            onSelectCanvasItem = { itemId ->
-                                viewModel.selectCanvasItem(itemId)
-                                state.canvasItems.firstOrNull { it.id == itemId }?.let { item ->
-                                    viewModel.seekToTimelinePosition(item.startMs)
-                                }
-                            },
-                            onToggleTrackMuted = { trackId ->
-                                viewModel.selectTrack(trackId)
-                                viewModel.toggleSelectedTrackMuted()
-                            },
-                            onToggleTrackHidden = { trackId ->
-                                viewModel.selectTrack(trackId)
-                                viewModel.toggleSelectedTrackHidden()
-                            },
-                            onScrubbingChanged = viewModel::onScrubbingChanged,
-                            modifier = Modifier.fillMaxWidth().weight(1f),
-                        )
-
-                        if (contextHeight > 0.dp) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(contextHeight)
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .verticalScroll(rememberScrollState()),
-                            ) {
-                                when {
-                                    mode == NleEditorMode.CANVAS -> {
-                                        state.selectedCanvasItem?.let { item ->
-                                            MediaCanvasItemEditor(
-                                                state = state,
-                                                enabled = editingEnabled,
-                                                onBeginEdit = viewModel::beginCanvasEdit,
-                                                onUpdateDraft = viewModel::updateCanvasItemDraft,
-                                                onEndEdit = viewModel::endCanvasEdit,
-                                                onDelete = viewModel::deleteCanvasItem,
-                                                onEditText = { item ->
-                                                    viewModel.pausePreview()
-                                                    textTarget = CanvasTextTarget(
-                                                        existingItem = item,
-                                                        position = null,
-                                                        startMs = item.startMs,
-                                                    )
-                                                },
-                                            )
-                                        }
-                                    }
-                                    else -> state.selectedClip?.let { clip ->
-                                        NleClipProperties(
-                                            state = state,
-                                            clip = clip,
-                                            enabled = editingEnabled,
-                                            viewModel = viewModel,
-                                        )
-                                    }
-                                }
-                            }
-                        }
+                        TextButton(onClick = dismissEditor) { Text("返回") }
                     }
                 }
-            }
-        }
-
-        SnackbarHost(
-            hostState = snackbarHostState,
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .padding(top = 72.dp, start = 12.dp, end = 12.dp),
-            snackbar = { snackbarData ->
-                Snackbar(
-                    snackbarData = snackbarData,
-                    containerColor = NleSurfaceHighest,
-                    contentColor = MaterialTheme.colorScheme.onSurface,
+                else -> NleWorkspace(
+                    state = state,
+                    export = export,
+                    player = player,
+                    viewModel = viewModel,
+                    onBack = dismissEditor,
+                    onUndo = viewModel::undoProject,
+                    onRedo = viewModel::redoProject,
+                    onExport = viewModel::export,
+                    enabled = state.ready && !export.running && !state.importing,
+                    snappingEnabled = snappingEnabled,
+                    pixelsPerMs = pixelsPerMs,
+                    showExportPanel = showExportPanel,
+                    onSnappingChange = { snappingEnabled = it },
+                    onZoomChange = { pixelsPerMs = it },
+                    onImport = {
+                        importLauncher.launch(arrayOf("video/*", "audio/*"))
+                    },
+                    onDismissExportPanel = { showExportPanel = false },
+                    onRequestTextTarget = { textTarget = it },
                 )
-            },
-        )
-
-        if (showExportPanel && export.phase != MediaTrimPhase.IDLE) {
-            NleExportPanel(
-                export = export,
-                onExport = viewModel::retryExport,
-                onCancel = viewModel::cancelExport,
-                onOpen = { openNleResult(context, export.outputUri) },
-                onDismiss = { showExportPanel = false },
-                modifier = Modifier.align(Alignment.BottomCenter),
-            )
+            }
         }
     }
 
@@ -414,9 +289,194 @@ private fun NleEditorContent(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun NleTopBar(
+private fun NleWorkspace(
+    state: MediaTrimEditorState,
+    export: MediaTrimExportState,
+    player: CompositionPlayer?,
+    viewModel: MediaTrimViewModel,
+    onBack: () -> Unit,
+    onUndo: () -> Unit,
+    onRedo: () -> Unit,
+    onExport: () -> Unit,
+    enabled: Boolean,
+    snappingEnabled: Boolean,
+    pixelsPerMs: Float,
+    showExportPanel: Boolean,
+    onSnappingChange: (Boolean) -> Unit,
+    onZoomChange: (Float) -> Unit,
+    onImport: () -> Unit,
+    onDismissExportPanel: () -> Unit,
+    onRequestTextTarget: (CanvasTextTarget) -> Unit,
+) {
+    val context = LocalContext.current
+    val mode = state.editorMode
+    val hasInspector = when {
+        mode == NleEditorMode.CANVAS -> state.selectedCanvasItem != null
+        else -> state.selectedClip != null
+    }
+    val exportVisible = showExportPanel && export.phase != MediaTrimPhase.IDLE
+
+    NleResponsiveWorkspace(
+        modifier = Modifier.fillMaxSize(),
+        preview = { modifier ->
+            NlePreview(
+                state = state,
+                player = player,
+                enabled = enabled && mode == NleEditorMode.CANVAS,
+                modifier = modifier,
+                onAddTextAt = { point ->
+                    viewModel.pausePreview()
+                    onRequestTextTarget(
+                        CanvasTextTarget(
+                            existingItem = null,
+                            position = point,
+                            startMs = state.playheadTimelineMs,
+                        ),
+                    )
+                },
+                viewModel = viewModel,
+            )
+        },
+        actions = {
+            NleActionStrip(
+                state = state,
+                export = export,
+                onBack = onBack,
+                onUndo = onUndo,
+                onRedo = onRedo,
+                onExport = onExport,
+            )
+        },
+        transport = {
+            NlePlaybackControls(state = state, enabled = enabled, viewModel = viewModel)
+        },
+        modeTabs = {
+            NleModeTabs(mode = mode, enabled = enabled, onModeChange = viewModel::setEditorMode)
+        },
+        toolbar = { compact, maxHeight ->
+            if (mode == NleEditorMode.CANVAS) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = maxHeight)
+                        .clip(RoundedCornerShape(10.dp))
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    MediaCanvasToolBar(
+                        state = state,
+                        enabled = enabled,
+                        onToolChange = viewModel::setCanvasTool,
+                        onColorChange = viewModel::setCanvasColor,
+                        onStrokeWidthChange = viewModel::setCanvasStrokeWidth,
+                        onUndo = viewModel::undoCanvas,
+                        onRedo = viewModel::redoCanvas,
+                        compact = compact,
+                    )
+                }
+            } else {
+                NleTimelineToolbar(
+                    state = state,
+                    enabled = enabled,
+                    snappingEnabled = snappingEnabled,
+                    pixelsPerMs = pixelsPerMs,
+                    onSnappingChange = onSnappingChange,
+                    onZoomChange = onZoomChange,
+                    onImport = onImport,
+                    onAddVideoTrack = { viewModel.addTrack(NleTrackType.VIDEO) },
+                    onAddAudioTrack = { viewModel.addTrack(NleTrackType.AUDIO) },
+                )
+            }
+        },
+        timeline = { modifier, compact ->
+            NleTimeline(
+                state = state,
+                enabled = enabled,
+                snappingEnabled = snappingEnabled,
+                pixelsPerMs = pixelsPerMs,
+                onSelectClip = viewModel::selectClip,
+                onSelectTrack = viewModel::selectTrack,
+                onMoveClip = viewModel::moveClip,
+                onTrimClipStart = viewModel::trimClipStart,
+                onTrimClipEnd = viewModel::trimClipEnd,
+                onSeek = viewModel::seekToTimelinePosition,
+                onSelectCanvasItem = { itemId ->
+                    viewModel.selectCanvasItem(itemId)
+                    state.canvasItems.firstOrNull { it.id == itemId }?.let { item ->
+                        viewModel.seekToTimelinePosition(item.startMs)
+                    }
+                },
+                onToggleTrackMuted = { trackId ->
+                    viewModel.selectTrack(trackId)
+                    viewModel.toggleSelectedTrackMuted()
+                },
+                onToggleTrackHidden = { trackId ->
+                    viewModel.selectTrack(trackId)
+                    viewModel.toggleSelectedTrackHidden()
+                },
+                onScrubbingChanged = viewModel::onScrubbingChanged,
+                compact = compact,
+                modifier = modifier,
+            )
+        },
+        inspector = if (hasInspector) {
+            { compact ->
+                when (mode) {
+                    NleEditorMode.CANVAS -> state.selectedCanvasItem?.let { item ->
+                        MediaCanvasItemEditor(
+                            state = state,
+                            enabled = enabled,
+                            onBeginEdit = viewModel::beginCanvasEdit,
+                            onUpdateDraft = viewModel::updateCanvasItemDraft,
+                            onEndEdit = viewModel::endCanvasEdit,
+                            onDelete = viewModel::deleteCanvasItem,
+                            onEditText = { item ->
+                                viewModel.pausePreview()
+                                onRequestTextTarget(
+                                    CanvasTextTarget(
+                                        existingItem = item,
+                                        position = null,
+                                        startMs = item.startMs,
+                                    ),
+                                )
+                            },
+                            compact = compact,
+                        )
+                    }
+                    else -> state.selectedClip?.let { clip ->
+                        NleClipProperties(
+                            state = state,
+                            clip = clip,
+                            enabled = enabled,
+                            viewModel = viewModel,
+                            compact = compact,
+                        )
+                    }
+                }
+            }
+        } else {
+            null
+        },
+        exportPanel = if (exportVisible) {
+            { compact ->
+                NleExportPanel(
+                    export = export,
+                    onExport = viewModel::retryExport,
+                    onCancel = viewModel::cancelExport,
+                    onOpen = { openNleResult(context, export.outputUri) },
+                    onDismiss = onDismissExportPanel,
+                    compact = compact,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        } else {
+            null
+        },
+    )
+}
+
+@Composable
+private fun NleActionStrip(
     state: MediaTrimEditorState,
     export: MediaTrimExportState,
     onBack: () -> Unit,
@@ -424,59 +484,213 @@ private fun NleTopBar(
     onRedo: () -> Unit,
     onExport: () -> Unit,
 ) {
-    TopAppBar(
-        title = {
-            Column {
-                Text(
-                    text = state.source?.output?.name?.ifBlank { "未命名项目" }.orEmpty().ifBlank { "多轨剪辑" },
-                    style = MaterialTheme.typography.titleMedium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = listOfNotNull(
-                        state.width.takeIf { it > 0 && state.height > 0 }?.let { "${it}×${state.height}" },
-                        state.fps?.let { "%.2f fps".format(Locale.US, it) },
-                    ).joinToString(" · ").ifBlank { "视频剪辑工作台" },
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                )
-            }
-        },
-        navigationIcon = {
-            IconButton(onClick = onBack) {
-                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
-            }
-        },
-        actions = {
-            IconButton(
-                onClick = onUndo,
-                enabled = state.canUndoProject && !export.running && !state.importing,
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+        color = NleSurfaceHigh,
+    ) {
+        BoxWithConstraints(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp),
+        ) {
+            val availableWidth = maxWidth
+            val showTitle = availableWidth >= 300.dp
+            val showExportLabel = availableWidth >= 260.dp
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = "撤销项目编辑")
+                IconButton(onClick = onBack) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
+                }
+                if (showTitle) {
+                    Text(
+                        text = state.source?.output?.name?.ifBlank { "未命名项目" }.orEmpty()
+                            .ifBlank { "多轨剪辑" },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f).padding(horizontal = 4.dp),
+                    )
+                } else {
+                    Spacer(Modifier.weight(1f))
+                }
+                IconButton(
+                    onClick = onUndo,
+                    enabled = state.canUndoProject && !export.running && !state.importing,
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = "撤销项目编辑")
+                }
+                IconButton(
+                    onClick = onRedo,
+                    enabled = state.canRedoProject && !export.running && !state.importing,
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.Redo, contentDescription = "重做项目编辑")
+                }
+                Button(
+                    onClick = onExport,
+                    enabled = state.ready && !state.loading && !export.running && !state.importing &&
+                        state.project?.clips?.isNotEmpty() == true,
+                    contentPadding = PaddingValues(
+                        horizontal = if (showExportLabel) 12.dp else 8.dp,
+                        vertical = 0.dp,
+                    ),
+                    modifier = Modifier.heightIn(min = 40.dp),
+                ) {
+                    if (showExportLabel) {
+                        Text(if (export.running) "导出中" else "导出")
+                    } else {
+                        Icon(
+                            Icons.Default.FileUpload,
+                            contentDescription = "导出",
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
             }
-            IconButton(
-                onClick = onRedo,
-                enabled = state.canRedoProject && !export.running && !state.importing,
+        }
+    }
+}
+
+/**
+ * Shared responsive frame for the NLE workbench.
+ *
+ * Portrait keeps the preview-first vertical stack. Landscape switches to two panes so the preview
+ * and timeline never fight over the limited height: preview/transport on the left, tools, timeline
+ * and the context inspector on the right. The inspector is height-capped and scrolls instead of
+ * squeezing the timeline to zero.
+ */
+@Composable
+internal fun NleResponsiveWorkspace(
+    modifier: Modifier = Modifier,
+    preview: @Composable (Modifier) -> Unit,
+    actions: @Composable () -> Unit,
+    transport: @Composable () -> Unit,
+    modeTabs: @Composable () -> Unit,
+    toolbar: @Composable (compact: Boolean, maxHeight: Dp) -> Unit,
+    timeline: @Composable (modifier: Modifier, compact: Boolean) -> Unit,
+    inspector: (@Composable (compact: Boolean) -> Unit)? = null,
+    exportPanel: (@Composable (compact: Boolean) -> Unit)? = null,
+) {
+    BoxWithConstraints(modifier.testTag("nle-workspace")) {
+        val paneHeight = maxHeight
+        val landscape = maxWidth > maxHeight
+        val shortPortrait = !landscape && maxHeight < 520.dp
+        val compact = landscape || maxHeight < 640.dp
+        val exportCompact = landscape || maxHeight < 720.dp
+        // The export panel replaces the inspector while it is visible: the two never stack and
+        // the preview keeps a stable size while export progress or results are shown.
+        val contextContent = exportPanel ?: inspector
+        val contextCompact = if (exportPanel != null) exportCompact else compact
+
+        if (shortPortrait) {
+            // Very short portrait screens cannot fit preview, timeline and inspector at once.
+            // Let the whole workbench scroll instead of collapsing the timeline or inspector.
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                    .testTag("nle-workspace-short"),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Icon(Icons.AutoMirrored.Filled.Redo, contentDescription = "重做项目编辑")
+                preview(Modifier.fillMaxWidth().height(140.dp).testTag("nle-preview-pane"))
+                actions()
+                transport()
+                modeTabs()
+                toolbar(true, 64.dp)
+                timeline(Modifier.fillMaxWidth().height(200.dp), true)
+                if (contextContent != null) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .testTag("nle-context-pane"),
+                    ) {
+                        contextContent(contextCompact)
+                    }
+                }
             }
-            TextButton(
-                onClick = onExport,
-                enabled = state.ready && !state.loading && !export.running && !state.importing &&
-                    state.project?.clips?.isNotEmpty() == true,
+        } else if (landscape) {
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                    .testTag("nle-workspace-landscape"),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text(if (export.running) "导出中" else "导出")
+                Column(
+                    modifier = Modifier.weight(0.44f).fillMaxHeight(),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    preview(Modifier.fillMaxWidth().weight(1f).testTag("nle-preview-pane"))
+                    actions()
+                    transport()
+                    modeTabs()
+                }
+                Column(
+                    modifier = Modifier.weight(0.56f).fillMaxHeight(),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    toolbar(true, 72.dp)
+                    timeline(Modifier.fillMaxWidth().weight(1f), true)
+                    if (contextContent != null) {
+                        val contextMax = (paneHeight - 42.dp - 12.dp - 96.dp)
+                            .coerceIn(0.dp, 150.dp)
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = contextMax)
+                                .clip(RoundedCornerShape(12.dp))
+                                .verticalScroll(rememberScrollState())
+                                .testTag("nle-context-pane"),
+                        ) {
+                            contextContent(contextCompact)
+                        }
+                    }
+                }
             }
-        },
-        colors = androidx.compose.material3.TopAppBarDefaults.topAppBarColors(
-            containerColor = NleSurfaceHigh,
-            titleContentColor = MaterialTheme.colorScheme.onSurface,
-            navigationIconContentColor = MaterialTheme.colorScheme.onSurface,
-            actionIconContentColor = MaterialTheme.colorScheme.onSurface,
-        ),
-    )
+        } else {
+            val previewCap = if (maxHeight >= 1000.dp) 360.dp else 240.dp
+            val previewHeight = minOf(
+                previewCap,
+                maxHeight * 0.30f,
+                (maxHeight - 468.dp).coerceAtLeast(96.dp),
+            )
+            val toolbarMax = if (compact) {
+                64.dp
+            } else {
+                minOf(104.dp, maxHeight * 0.15f)
+            }
+            val contextMax = (maxHeight - previewHeight - 358.dp).coerceIn(0.dp, 190.dp)
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                    .testTag("nle-workspace-portrait"),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                preview(Modifier.fillMaxWidth().height(previewHeight).testTag("nle-preview-pane"))
+                actions()
+                transport()
+                modeTabs()
+                toolbar(compact, toolbarMax)
+                timeline(Modifier.fillMaxWidth().weight(1f), compact)
+                if (contextContent != null) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = contextMax)
+                            .clip(RoundedCornerShape(12.dp))
+                            .verticalScroll(rememberScrollState())
+                            .testTag("nle-context-pane"),
+                    ) {
+                        contextContent(contextCompact)
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable
@@ -577,13 +791,15 @@ private fun NlePlaybackControls(
     enabled: Boolean,
     viewModel: MediaTrimViewModel,
 ) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .horizontalScroll(rememberScrollState()),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column(modifier = Modifier.width(104.dp)) {
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+        val timeWidth = if (maxWidth < 360.dp) 76.dp else 104.dp
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.width(timeWidth)) {
             Text(
                 formatTrimTime(state.playheadTimelineMs),
                 style = MaterialTheme.typography.titleSmall,
@@ -649,6 +865,7 @@ private fun NlePlaybackControls(
                 modifier = Modifier.size(20.dp),
                 tint = MaterialTheme.colorScheme.error,
             )
+            }
         }
     }
 }
@@ -699,7 +916,7 @@ private fun NleModeTabs(
                 onClick = { onModeChange(item) },
                 enabled = enabled,
                 modifier = Modifier
-                    .height(44.dp)
+                    .heightIn(min = 44.dp)
                     .testTag(
                         when (item) {
                             NleEditorMode.EDIT -> "nle-mode-edit"
@@ -794,7 +1011,7 @@ private fun NleTimelineToolbar(
             onValueChange = onZoomChange,
             valueRange = 0.02f..0.24f,
             enabled = enabled,
-            modifier = Modifier.width(92.dp).height(34.dp),
+            modifier = Modifier.width(92.dp),
         )
         Text(
             "${(pixelsPerMs * 1_000f).roundToInt()}",
@@ -811,22 +1028,20 @@ private fun NleClipProperties(
     clip: NleClip,
     enabled: Boolean,
     viewModel: MediaTrimViewModel,
+    compact: Boolean = false,
 ) {
     val source = state.project?.source(clip.sourceId)
     val track = state.project?.track(clip.trackId)
-    var draftSpeed by remember(clip.id) { mutableStateOf(clip.speed) }
-    var editingSpeed by remember(clip.id) { mutableStateOf(false) }
-    LaunchedEffect(clip.id, clip.speed, editingSpeed) {
-        if (!editingSpeed) draftSpeed = clip.speed
-    }
     Card(
         modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(containerColor = NleSurfaceHigh),
         elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
     ) {
         Column(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
-            verticalArrangement = Arrangement.spacedBy(3.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = if (compact) 5.dp else 6.dp),
+            verticalArrangement = Arrangement.spacedBy(if (compact) 2.dp else 3.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(
@@ -849,7 +1064,48 @@ private fun NleClipProperties(
                         maxLines = 1,
                     )
                 }
-                Text(formatNleSpeed(clip.speed), style = MaterialTheme.typography.labelLarge, color = NlePrimary)
+                if (compact) {
+                    IconButton(
+                        onClick = viewModel::separateSelectedClipAudioVideo,
+                        enabled = enabled && clip.videoEnabled && clip.audioEnabled,
+                        modifier = Modifier.size(36.dp),
+                    ) {
+                        Icon(
+                            Icons.Default.CallSplit,
+                            contentDescription = "分离音视频",
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    IconButton(
+                        onClick = viewModel::duplicateSelectedClip,
+                        enabled = enabled,
+                        modifier = Modifier.size(36.dp),
+                    ) {
+                        Icon(
+                            Icons.Default.ContentCopy,
+                            contentDescription = "复制片段",
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    IconButton(
+                        onClick = viewModel::deleteSelectedClip,
+                        enabled = enabled,
+                        modifier = Modifier.size(36.dp),
+                    ) {
+                        Icon(
+                            Icons.Default.Delete,
+                            contentDescription = "删除片段",
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                } else {
+                    Text(
+                        formatNleSpeed(clip.speed),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = NlePrimary,
+                    )
+                }
             }
             Text(
                 "源 ${formatTrimTime(clip.sourceStartMs)} – ${formatTrimTime(clip.sourceEndMs)}  ·  " +
@@ -859,63 +1115,89 @@ private fun NleClipProperties(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    Icons.Default.Speed,
-                    contentDescription = null,
-                    modifier = Modifier.size(16.dp),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Text(
-                    "速度",
-                    style = MaterialTheme.typography.labelSmall,
-                    modifier = Modifier.padding(start = 4.dp),
-                )
-                Slider(
-                    value = draftSpeed,
-                    onValueChange = {
-                        editingSpeed = true
-                        draftSpeed = it
-                    },
-                    onValueChangeFinished = {
-                        viewModel.setClipSpeed(clip.id, draftSpeed)
-                        editingSpeed = false
-                    },
-                    valueRange = NLE_MIN_CLIP_SPEED..NLE_MAX_CLIP_SPEED,
-                    enabled = enabled,
-                    modifier = Modifier.weight(1f).padding(horizontal = 6.dp).height(30.dp),
-                )
-                Text(
-                    formatNleSpeed(draftSpeed),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = NlePrimary,
-                    modifier = Modifier.width(38.dp),
-                )
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                TextButton(
-                    onClick = viewModel::separateSelectedClipAudioVideo,
-                    enabled = enabled && clip.videoEnabled && clip.audioEnabled,
-                ) {
-                    Icon(Icons.Default.CallSplit, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Text("分离", modifier = Modifier.padding(start = 3.dp))
-                }
-                TextButton(onClick = viewModel::duplicateSelectedClip, enabled = enabled) {
-                    Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Text("复制", modifier = Modifier.padding(start = 3.dp))
-                }
-                TextButton(
-                    onClick = viewModel::deleteSelectedClip,
-                    enabled = enabled,
-                    colors = androidx.compose.material3.ButtonDefaults.textButtonColors(
-                        contentColor = MaterialTheme.colorScheme.error,
-                    ),
-                ) {
-                    Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Text("删除", modifier = Modifier.padding(start = 3.dp))
+            NleClipSpeedControl(
+                clip = clip,
+                enabled = enabled,
+                compact = compact,
+                onSpeedChange = { viewModel.setClipSpeed(clip.id, it) },
+            )
+            if (!compact) {
+                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    TextButton(
+                        onClick = viewModel::separateSelectedClipAudioVideo,
+                        enabled = enabled && clip.videoEnabled && clip.audioEnabled,
+                    ) {
+                        Icon(Icons.Default.CallSplit, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Text("分离", modifier = Modifier.padding(start = 3.dp))
+                    }
+                    TextButton(onClick = viewModel::duplicateSelectedClip, enabled = enabled) {
+                        Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Text("复制", modifier = Modifier.padding(start = 3.dp))
+                    }
+                    TextButton(
+                        onClick = viewModel::deleteSelectedClip,
+                        enabled = enabled,
+                        colors = androidx.compose.material3.ButtonDefaults.textButtonColors(
+                            contentColor = MaterialTheme.colorScheme.error,
+                        ),
+                    ) {
+                        Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Text("删除", modifier = Modifier.padding(start = 3.dp))
+                    }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun NleClipSpeedControl(
+    clip: NleClip,
+    enabled: Boolean,
+    compact: Boolean,
+    onSpeedChange: (Float) -> Unit,
+) {
+    var draftSpeed by remember(clip.id) { mutableStateOf(clip.speed) }
+    var editingSpeed by remember(clip.id) { mutableStateOf(false) }
+    LaunchedEffect(clip.id, clip.speed, editingSpeed) {
+        if (!editingSpeed) draftSpeed = clip.speed
+    }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Icon(
+            Icons.Default.Speed,
+            contentDescription = null,
+            modifier = Modifier.size(if (compact) 14.dp else 16.dp),
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        if (!compact) {
+            Text(
+                "速度",
+                style = MaterialTheme.typography.labelSmall,
+                modifier = Modifier.padding(start = 4.dp),
+            )
+        }
+        Slider(
+            value = draftSpeed,
+            onValueChange = {
+                editingSpeed = true
+                draftSpeed = it
+            },
+            onValueChangeFinished = {
+                onSpeedChange(draftSpeed)
+                editingSpeed = false
+            },
+            valueRange = NLE_MIN_CLIP_SPEED..NLE_MAX_CLIP_SPEED,
+            enabled = enabled,
+            modifier = Modifier
+                .weight(1f)
+                .padding(horizontal = 6.dp),
+        )
+        Text(
+            formatNleSpeed(draftSpeed),
+            style = MaterialTheme.typography.labelSmall,
+            color = NlePrimary,
+            modifier = Modifier.width(38.dp),
+        )
     }
 }
 
@@ -927,15 +1209,36 @@ private fun NleExportPanel(
     onOpen: () -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
+    compact: Boolean = false,
 ) {
+    val title = when {
+        export.running -> "正在导出"
+        export.phase == MediaTrimPhase.COMPLETED -> "导出完成"
+        export.phase == MediaTrimPhase.ERROR -> "导出失败"
+        else -> "导出已取消"
+    }
     Surface(
-        modifier = modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
-        shape = RoundedCornerShape(18.dp),
+        modifier = modifier.fillMaxWidth().padding(
+            horizontal = if (compact) 0.dp else 14.dp,
+            vertical = if (compact) 0.dp else 12.dp,
+        ),
+        shape = RoundedCornerShape(if (compact) 12.dp else 18.dp),
         color = NleSurfaceHighest,
-        tonalElevation = 6.dp,
-        shadowElevation = 10.dp,
+        tonalElevation = if (compact) 0.dp else 6.dp,
+        shadowElevation = if (compact) 0.dp else 10.dp,
         border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
     ) {
+        if (compact) {
+            CompactNleExportPanel(
+                export = export,
+                title = title,
+                onExport = onExport,
+                onCancel = onCancel,
+                onOpen = onOpen,
+                onDismiss = onDismiss,
+            )
+            return@Surface
+        }
         Column(
             modifier = Modifier.fillMaxWidth().padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -943,12 +1246,7 @@ private fun NleExportPanel(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        when {
-                            export.running -> "正在导出"
-                            export.phase == MediaTrimPhase.COMPLETED -> "导出完成"
-                            export.phase == MediaTrimPhase.ERROR -> "导出失败"
-                            else -> "导出已取消"
-                        },
+                        title,
                         style = MaterialTheme.typography.titleMedium,
                     )
                     if (!export.running) {
@@ -1032,6 +1330,88 @@ private fun NleExportPanel(
                         TextButton(onClick = onDismiss) { Text("关闭") }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CompactNleExportPanel(
+    export: MediaTrimExportState,
+    title: String,
+    onExport: () -> Unit,
+    onCancel: () -> Unit,
+    onOpen: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    title,
+                    style = MaterialTheme.typography.titleSmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                val detail = when {
+                    export.running -> export.status
+                    export.phase == MediaTrimPhase.COMPLETED -> export.outputName ?: export.status
+                    export.phase == MediaTrimPhase.ERROR -> export.error ?: export.status
+                    else -> export.status
+                }
+                if (detail.isNotBlank()) {
+                    Text(
+                        detail,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (export.phase == MediaTrimPhase.ERROR && !export.running) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            when {
+                export.running -> TextButton(onClick = onCancel) { Text("取消导出") }
+                export.phase == MediaTrimPhase.COMPLETED -> Button(
+                    onClick = onOpen,
+                    enabled = export.outputUri != null,
+                ) {
+                    Text("打开结果")
+                }
+                export.phase == MediaTrimPhase.ERROR -> Button(onClick = onExport) { Text("重试") }
+                else -> Button(onClick = onExport) { Text("重新导出") }
+            }
+            if (!export.running) {
+                IconButton(onClick = onDismiss, modifier = Modifier.size(36.dp)) {
+                    Icon(
+                        Icons.Default.Close,
+                        contentDescription = "收起导出面板",
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+        }
+        if (export.running) {
+            val progress = export.progress
+            if (progress != null) {
+                LinearProgressIndicator(
+                    progress = { progress.coerceIn(0f, 1f) },
+                    modifier = Modifier.fillMaxWidth().height(4.dp),
+                    color = NlePrimary,
+                    trackColor = NleSurface,
+                )
+            } else {
+                LinearProgressIndicator(
+                    modifier = Modifier.fillMaxWidth().height(4.dp),
+                    color = NlePrimary,
+                    trackColor = NleSurface,
+                )
             }
         }
     }

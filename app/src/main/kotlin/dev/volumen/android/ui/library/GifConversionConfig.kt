@@ -1,6 +1,7 @@
 package dev.volumen.android.ui.library
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -25,6 +26,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.volumen.converter.AnimationCrop
 import dev.volumen.converter.AnimationDither
@@ -305,41 +307,66 @@ fun GifConversionConfigSection(
                     checked = config.exactDimensions,
                     onCheckedChange = { onConfigChange(config.copy(exactDimensions = it)) },
                 )
-                Text("精确宽高（不保持比例）")
+                Text(
+                    "精确宽高（不保持比例）",
+                    modifier = Modifier.weight(1f),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
 
         Text("裁剪", style = MaterialTheme.typography.labelLarge)
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Checkbox(
-                checked = config.crop != null,
-                enabled = sourceMetadata != null,
-                onCheckedChange = { enabled ->
-                    sourceMetadata?.let { metadata ->
-                        onConfigChange(
-                            config.copy(
-                                crop = if (enabled) {
-                                    AnimationCrop(
-                                        x = 0,
-                                        y = 0,
-                                        width = metadata.width.coerceIn(1, 16_384),
-                                        height = metadata.height.coerceIn(1, 16_384),
-                                    )
-                                } else {
-                                    null
-                                },
-                            ),
-                        )
-                    }
-                },
-            )
-            Text("启用矩形裁剪")
-            TextButton(
-                enabled = sourceMetadata != null,
-                onClick = {
-                    sourceMetadata?.let { onConfigChange(config.copy(crop = AnimationCrop(0, 0, it.width, it.height))) }
-                },
-            ) { Text("使用完整画面") }
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val stacked = maxWidth < 300.dp
+            val cropToggle: @Composable () -> Unit = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(
+                        checked = config.crop != null,
+                        enabled = sourceMetadata != null,
+                        onCheckedChange = { enabled ->
+                            sourceMetadata?.let { metadata ->
+                                onConfigChange(
+                                    config.copy(
+                                        crop = if (enabled) {
+                                            AnimationCrop(
+                                                x = 0,
+                                                y = 0,
+                                                width = metadata.width.coerceIn(1, 16_384),
+                                                height = metadata.height.coerceIn(1, 16_384),
+                                            )
+                                        } else {
+                                            null
+                                        },
+                                    ),
+                                )
+                            }
+                        },
+                    )
+                    Text("启用矩形裁剪")
+                }
+            }
+            val useFullButton: @Composable () -> Unit = {
+                TextButton(
+                    enabled = sourceMetadata != null,
+                    onClick = {
+                        sourceMetadata?.let {
+                            onConfigChange(config.copy(crop = AnimationCrop(0, 0, it.width, it.height)))
+                        }
+                    },
+                ) { Text("使用完整画面") }
+            }
+            if (stacked) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    cropToggle()
+                    useFullButton()
+                }
+            } else {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    cropToggle()
+                    useFullButton()
+                }
+            }
         }
         if (sourceMetadata == null) {
             Text(
@@ -501,38 +528,27 @@ fun GifConversionConfigSection(
             Text("图片序列（已选 ${sequenceSelection?.selectedOutputs()?.size ?: 0} 张）", style = MaterialTheme.typography.labelLarge)
             sequenceSelection?.let { selection ->
                 selection.orderedOutputs.forEachIndexed { index, output ->
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(
-                            checked = gifOutputKey(output) in selection.selectedKeys,
-                            onCheckedChange = { checked ->
-                                val selected = selection.selectedKeys.toMutableSet()
-                                if (checked) selected += gifOutputKey(output) else selected -= gifOutputKey(output)
-                                onSequenceSelectionChange(selection.copy(selectedKeys = selected))
-                            },
-                        )
-                        Text(
-                            output.name,
-                            modifier = Modifier.weight(1f),
-                            maxLines = 1,
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                        TextButton(
-                            enabled = index > 0,
-                            onClick = {
-                                val reordered = selection.orderedOutputs.toMutableList()
-                                reordered[index] = reordered[index - 1].also { reordered[index - 1] = reordered[index] }
-                                onSequenceSelectionChange(selection.copy(orderedOutputs = reordered))
-                            },
-                        ) { Text("上移") }
-                        TextButton(
-                            enabled = index < selection.orderedOutputs.lastIndex,
-                            onClick = {
-                                val reordered = selection.orderedOutputs.toMutableList()
-                                reordered[index] = reordered[index + 1].also { reordered[index + 1] = reordered[index] }
-                                onSequenceSelectionChange(selection.copy(orderedOutputs = reordered))
-                            },
-                        ) { Text("下移") }
-                    }
+                    GifSequenceOutputRow(
+                        output = output,
+                        index = index,
+                        lastIndex = selection.orderedOutputs.lastIndex,
+                        checked = gifOutputKey(output) in selection.selectedKeys,
+                        onCheckedChange = { checked ->
+                            val selected = selection.selectedKeys.toMutableSet()
+                            if (checked) selected += gifOutputKey(output) else selected -= gifOutputKey(output)
+                            onSequenceSelectionChange(selection.copy(selectedKeys = selected))
+                        },
+                        onMoveUp = {
+                            val reordered = selection.orderedOutputs.toMutableList()
+                            reordered[index] = reordered[index - 1].also { reordered[index - 1] = reordered[index] }
+                            onSequenceSelectionChange(selection.copy(orderedOutputs = reordered))
+                        },
+                        onMoveDown = {
+                            val reordered = selection.orderedOutputs.toMutableList()
+                            reordered[index] = reordered[index + 1].also { reordered[index + 1] = reordered[index] }
+                            onSequenceSelectionChange(selection.copy(orderedOutputs = reordered))
+                        },
+                    )
                 }
             }
             IntegerField(
@@ -542,6 +558,55 @@ fun GifConversionConfigSection(
                 onValidityChange = { reportFieldValidity("每帧时长（毫秒）", it) },
             ) {
                 onConfigChange(config.copy(frameDurationMillis = it.toLong()))
+            }
+        }
+    }
+}
+
+@Composable
+private fun GifSequenceOutputRow(
+    output: DownloadOutput,
+    index: Int,
+    lastIndex: Int,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    onMoveUp: () -> Unit,
+    onMoveDown: () -> Unit,
+) {
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+        val stacked = maxWidth < 340.dp
+        if (stacked) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = checked, onCheckedChange = onCheckedChange)
+                    Text(
+                        output.name,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    TextButton(enabled = index > 0, onClick = onMoveUp) { Text("上移") }
+                    TextButton(enabled = index < lastIndex, onClick = onMoveDown) { Text("下移") }
+                }
+            }
+        } else {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(checked = checked, onCheckedChange = onCheckedChange)
+                Text(
+                    output.name,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                TextButton(enabled = index > 0, onClick = onMoveUp) { Text("上移") }
+                TextButton(enabled = index < lastIndex, onClick = onMoveDown) { Text("下移") }
             }
         }
     }
