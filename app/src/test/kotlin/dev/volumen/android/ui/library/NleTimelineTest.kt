@@ -446,6 +446,70 @@ class NleTimelineTest {
         )
     }
 
+    @Test
+    fun selectedLinkGroupsMoveDeleteAndDuplicateAtomically() {
+        val separated = nleProjectForSource(mediaSource(durationMs = 2_000L))
+            .separateClipAudioVideo("clip-source")
+        val video = separated.clips.single { it.videoEnabled }
+        val audio = separated.clips.single { it.audioEnabled }
+
+        assertEquals(setOf(video.id, audio.id), separated.expandClipSelection(setOf(video.id)))
+        val moved = separated.moveClips(setOf(video.id), video.id, 500L)
+        assertEquals(500L, moved.clip(video.id)?.timelineStartMs)
+        assertEquals(500L, moved.clip(audio.id)?.timelineStartMs)
+
+        val deleted = separated.deleteClips(setOf(video.id))
+        assertTrue(deleted.clips.isEmpty())
+
+        val duplicated = separated.duplicateClips(setOf(video.id))
+        assertEquals(4, duplicated.clips.size)
+        assertEquals(2, duplicated.clips.mapNotNull { it.linkGroupId }.distinct().size)
+    }
+
+    @Test
+    fun batchSpeedRejectsAnyOverlapAndTrackDeletionUnlinksPartners() {
+        val project = nleProjectForSource(mediaSource(durationMs = 1_000L))
+            .addSourceClip(mediaSource(id = "second", durationMs = 1_000L), "track-video", 1_000L)
+        assertEquals(500L, project.setClipsSpeed(setOf("clip-source"), 2f)
+            .clip("clip-source")?.outputDurationMs)
+        assertSame(project, project.setClipsSpeed(setOf("clip-source"), 0.5f))
+
+        val separated = nleProjectForSource(mediaSource(durationMs = 2_000L))
+            .separateClipAudioVideo("clip-source")
+        val audioTrack = separated.tracks.single { it.type == NleTrackType.AUDIO }
+        val removed = separated.deleteTrack(audioTrack.id)
+        assertNull(removed.track(audioTrack.id))
+        assertEquals(1, removed.clips.size)
+        assertNull(removed.clips.single().linkGroupId)
+        assertSame(separated, separated.renameTrack("track-video", "   "))
+        assertEquals("Main", separated.renameTrack("track-video", "Main").track("track-video")?.name)
+    }
+
+    @Test
+    fun batchSeparationReusesOneAudioTrackForNonOverlappingClips() {
+        val project = nleProjectForSource(mediaSource(durationMs = 1_000L))
+            .addSourceClip(mediaSource(id = "second", durationMs = 1_000L), "track-video", 1_000L)
+        assertEquals("Video 2", project.addTrack(NleTrackType.VIDEO).tracks.last().name)
+        val selected = project.clips.mapTo(mutableSetOf(), NleClip::id)
+        val separated = project.separateClipsAudioVideo(selected)
+        assertEquals(1, separated.tracks.count { it.type == NleTrackType.AUDIO })
+        assertEquals(4, separated.clips.size)
+        assertEquals(2, separated.clips.count { it.audioEnabled && !it.videoEnabled })
+        assertEquals(2, separated.clips.count { it.videoEnabled && !it.audioEnabled })
+    }
+
+    @Test
+    fun zoomRangeFitsWholeTimelineAndCapsTheWidestLayout() {
+        val short = nleZoomRange(viewportWidthDp = 360f, durationMs = 10_000L)
+        assertEquals(360f / 10_000f, short.min, 0.000001f)
+        assertEquals(NLE_MAX_ZOOM_DP_PER_MS, short.max, 0.000001f)
+
+        val long = nleZoomRange(viewportWidthDp = 360f, durationMs = 7_200_000L)
+        assertEquals(360f / 7_200_000f, long.min, 0.0000001f)
+        assertTrue(long.max * 7_200_000f <= NLE_MAX_CONTENT_WIDTH_DP + 1f)
+        assertTrue(long.min < long.max)
+    }
+
     private fun mediaSource(
         id: String = "source",
         durationMs: Long = 1_000L,

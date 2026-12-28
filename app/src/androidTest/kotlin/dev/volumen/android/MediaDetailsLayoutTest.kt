@@ -115,7 +115,7 @@ class MediaDetailsLayoutTest {
             )
         }
         compose.waitUntil(timeoutMillis = 10_000) {
-            compose.onAllNodesWithText("裁剪").fetchSemanticsNodes().isNotEmpty()
+            compose.onAllNodesWithText("剪辑").fetchSemanticsNodes().isNotEmpty()
         }
 
         compose.onNodeWithTag("media-trim-action").performClick()

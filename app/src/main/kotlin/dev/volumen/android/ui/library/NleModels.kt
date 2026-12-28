@@ -4,10 +4,29 @@ import kotlin.math.roundToLong
 
 internal const val NLE_MIN_CLIP_SPEED = 0.25f
 internal const val NLE_MAX_CLIP_SPEED = 4f
+internal const val NLE_MAX_ZOOM_DP_PER_MS = 0.24f
+internal const val NLE_MAX_CONTENT_WIDTH_DP = 1_200_000f
+
+internal data class NleZoomRange(val min: Float, val max: Float)
+
+/**
+ * Fits the whole timeline at [min] and caps the widest layout at [NLE_MAX_CONTENT_WIDTH_DP] so a
+ * long project cannot grow an unbounded Compose row while zooming.
+ */
+internal fun nleZoomRange(viewportWidthDp: Float, durationMs: Long): NleZoomRange {
+    val duration = maxOf(durationMs, 10_000L).toFloat()
+    val viewport = viewportWidthDp.takeIf { it > 0f } ?: 360f
+    val fit = (viewport / duration).coerceAtLeast(0.00001f)
+    val max = maxOf(
+        fit,
+        minOf(NLE_MAX_ZOOM_DP_PER_MS, NLE_MAX_CONTENT_WIDTH_DP / duration),
+    )
+    return NleZoomRange(min = minOf(fit, max).coerceAtLeast(0.00001f), max = max)
+}
 
 enum class NleTrackType { VIDEO, AUDIO }
 
-enum class NleEditorMode { EDIT, CANVAS, AUDIO }
+enum class NleEditorMode { EDIT, CANVAS }
 
 data class NleMediaSource(
     val id: String,

@@ -267,7 +267,7 @@ private fun MediaDetailsSheetContent(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Icon(Icons.Default.ContentCut, contentDescription = null)
-                            Text("裁剪", style = MaterialTheme.typography.titleSmall)
+                            Text("剪辑", style = MaterialTheme.typography.titleSmall)
                         }
                     }
                 }

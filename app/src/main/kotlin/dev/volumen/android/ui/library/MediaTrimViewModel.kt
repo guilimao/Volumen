@@ -50,7 +50,7 @@ data class MediaTrimEditorState(
     val height: Int = 0,
     val fps: Double? = null,
     val project: NleProject? = null,
-    val selectedClipId: String? = null,
+    val selectedClipIds: Set<String> = emptySet(),
     val selectedTrackId: String? = null,
     val editorMode: NleEditorMode = NleEditorMode.EDIT,
     val importing: Boolean = false,
@@ -77,13 +77,19 @@ data class MediaTrimEditorState(
         get() = project?.durationMs ?: segments.totalOutputDurationMs()
 
     val canSplitSelected: Boolean
-        get() = selectedClip?.let { clip ->
-            project?.canSplitClipAt(clip.id, playheadTimelineMs) ?: false
-        } ?: selectedSegment?.let { segment ->
-            val position = trimTimelinePositionAt(segments, playheadTimelineMs) ?: return@let false
-            position.segment.id == segment.id &&
-                segment.canSplitAtSourcePosition(position.sourcePositionMs)
-        } ?: false
+        get() {
+            val selectedProject = project
+            if (selectedProject != null) {
+                return selectedClips.any { clip ->
+                    selectedProject.canSplitClipAt(clip.id, playheadTimelineMs)
+                }
+            }
+            return selectedSegment?.let { segment ->
+                val position = trimTimelinePositionAt(segments, playheadTimelineMs) ?: return@let false
+                position.segment.id == segment.id &&
+                    segment.canSplitAtSourcePosition(position.sourcePositionMs)
+            } ?: false
+        }
 
     // Kept as convenient read-only aliases for callers that still display the selected range.
     val startPositionMs: Long
@@ -95,8 +101,18 @@ data class MediaTrimEditorState(
     val selectedCanvasItem: MediaCanvasItem?
         get() = canvasItems.firstOrNull { it.id == selectedCanvasItemId }
 
+    /** Compatibility alias for callers that only handle one selected clip. */
+    val selectedClipId: String?
+        get() = selectedClipIds.singleOrNull() ?: selectedClipIds.firstOrNull()
+
+    val selectedClips: List<NleClip>
+        get() = project?.clips?.filter { it.id in selectedClipIds }.orEmpty()
+
+    val selectedClipGroups: List<List<NleClip>>
+        get() = project?.selectedClipGroups(selectedClipIds).orEmpty()
+
     val selectedClip: NleClip?
-        get() = project?.clip(selectedClipId.orEmpty())
+        get() = selectedClips.firstOrNull()
 
     val selectedTrack: NleTrack?
         get() = project?.track(selectedTrackId.orEmpty())
@@ -208,7 +224,7 @@ class MediaTrimViewModel @Inject constructor(
                     height = source.height,
                     fps = source.fps,
                     project = project,
-                    selectedClipId = project?.clips?.firstOrNull()?.id,
+                    selectedClipIds = project?.clips?.firstOrNull()?.id?.let(::setOf) ?: emptySet(),
                     selectedTrackId = project?.tracks?.firstOrNull()?.id,
                     canvasItems = project?.canvasItems.orEmpty(),
                     composition = if (source.kind == MediaKind.VIDEO) {
@@ -246,11 +262,52 @@ class MediaTrimViewModel @Inject constructor(
     fun selectClip(clipId: String?) {
         val current = mutableState.value
         if (repository.state.value.running) return
-        if (clipId != null && current.project?.clip(clipId) == null) return
+        val project = current.project
+        if (clipId != null && project?.clip(clipId) == null) return
+        val selected = if (clipId == null) {
+            emptySet()
+        } else {
+            project?.expandClipSelection(setOf(clipId)) ?: emptySet()
+        }
         mutableState.update {
             it.copy(
-                selectedClipId = clipId,
+                selectedClipIds = selected,
                 selectedTrackId = clipId?.let { id -> it.project?.clip(id)?.trackId } ?: it.selectedTrackId,
+                selectedCanvasItemId = null,
+                selectedSegmentId = null,
+                notice = null,
+            )
+        }
+    }
+
+    /** Tap toggles the whole link group; other selected groups stay selected. */
+    fun toggleClipSelection(clipId: String) {
+        val current = mutableState.value
+        if (repository.state.value.running) return
+        val project = current.project ?: return
+        val group = project.expandClipSelection(setOf(clipId))
+        if (group.isEmpty()) return
+        val next = if (group.all { it in current.selectedClipIds }) {
+            current.selectedClipIds - group
+        } else {
+            current.selectedClipIds + group
+        }
+        mutableState.update {
+            it.copy(
+                selectedClipIds = next,
+                selectedTrackId = project.clip(clipId)?.trackId ?: it.selectedTrackId,
+                selectedCanvasItemId = null,
+                selectedSegmentId = null,
+                notice = null,
+            )
+        }
+    }
+
+    fun clearClipSelection() {
+        if (repository.state.value.running) return
+        mutableState.update {
+            it.copy(
+                selectedClipIds = emptySet(),
                 selectedCanvasItemId = null,
                 selectedSegmentId = null,
                 notice = null,
@@ -261,7 +318,9 @@ class MediaTrimViewModel @Inject constructor(
     fun selectTrack(trackId: String) {
         val current = mutableState.value
         if (current.project?.track(trackId) == null || repository.state.value.running) return
-        mutableState.update { it.copy(selectedTrackId = trackId, selectedClipId = null, notice = null) }
+        mutableState.update {
+            it.copy(selectedTrackId = trackId, selectedClipIds = emptySet(), notice = null)
+        }
     }
 
     fun importClips(uris: List<Uri>) {
@@ -299,7 +358,7 @@ class MediaTrimViewModel @Inject constructor(
                 commitProject(project, historySnapshot = before)
                 mutableState.update {
                     it.copy(
-                        selectedClipId = lastClipId,
+                        selectedClipIds = lastClipId?.let(::setOf) ?: emptySet(),
                         selectedTrackId = lastClipId?.let { id -> project.clip(id)?.trackId } ?: it.selectedTrackId,
                         notice = "已导入 ${imported.size} 个片段",
                     )
@@ -319,17 +378,66 @@ class MediaTrimViewModel @Inject constructor(
     fun addTrack(type: NleTrackType) {
         if (editingLocked()) return
         val project = mutableState.value.project ?: return
-        if (project.tracks.count { it.type == type } >= 4) {
-            mutableState.update { it.copy(notice = "最多支持 4 条${if (type == NleTrackType.VIDEO) "视频" else "音频"}轨") }
+        if (project.tracks.count { it.type == type } >= NLE_MAX_TRACKS_PER_TYPE) {
+            mutableState.update {
+                it.copy(
+                    notice = "最多支持 ${NLE_MAX_TRACKS_PER_TYPE} 条" +
+                        "${if (type == NleTrackType.VIDEO) "视频" else "音频"}轨",
+                )
+            }
             return
         }
         updateProject(project.addTrack(type))
+    }
+
+    fun deleteTrack(trackId: String) {
+        if (editingLocked()) return
+        val project = mutableState.value.project ?: return
+        val track = project.track(trackId) ?: return
+        if (track.type == NleTrackType.VIDEO &&
+            project.tracks.count { it.type == NleTrackType.VIDEO } <= 1
+        ) {
+            mutableState.update { it.copy(notice = "至少保留一条视频轨") }
+            return
+        }
+        val updated = project.deleteTrack(trackId)
+        if (updated == project) return
+        updateProject(updated)
+        mutableState.update { it.copy(notice = "已删除轨道") }
+    }
+
+    fun renameTrack(trackId: String, name: String) {
+        if (editingLocked()) return
+        val project = mutableState.value.project ?: return
+        if (name.isBlank()) {
+            mutableState.update { it.copy(notice = "轨道名称不能为空") }
+            return
+        }
+        updateProject(project.renameTrack(trackId, name))
     }
 
     fun moveClip(clipId: String, timelineStartMs: Long, trackId: String? = null) {
         if (editingLocked()) return
         val project = mutableState.value.project ?: return
         updateProject(project.moveClip(clipId, timelineStartMs, trackId))
+    }
+
+    fun moveSelectedClips(primaryClipId: String, deltaMs: Long, trackId: String? = null) {
+        if (editingLocked()) return
+        val current = mutableState.value
+        val selected = current.selectedClipIds.ifEmpty { setOf(primaryClipId) }
+        moveClips(selected, primaryClipId, deltaMs, trackId)
+    }
+
+    fun moveClips(
+        selectedClipIds: Set<String>,
+        primaryClipId: String,
+        deltaMs: Long,
+        trackId: String? = null,
+    ) {
+        if (editingLocked()) return
+        val project = mutableState.value.project ?: return
+        updateProject(project.moveClips(selectedClipIds, primaryClipId, deltaMs, trackId))
     }
 
     fun trimClipStart(clipId: String, timelineStartMs: Long) {
@@ -380,54 +488,156 @@ class MediaTrimViewModel @Inject constructor(
         updateProject(updated)
     }
 
+    fun setSelectedClipsSpeed(speed: Float) {
+        if (editingLocked()) return
+        val current = mutableState.value
+        val project = current.project ?: return
+        if (!speed.isFinite() || speed !in MEDIA_TRIM_MIN_SPEED..MEDIA_TRIM_MAX_SPEED) {
+            mutableState.update { it.copy(notice = "变速范围仅支持 0.25× – 4×") }
+            return
+        }
+        val selected = current.selectedClipIds
+        if (selected.isEmpty()) return
+        val expanded = project.expandClipSelection(selected)
+        if (expanded.all { project.clip(it)?.speed == speed }) return
+        val updated = project.setClipsSpeed(selected, speed)
+        if (updated == project) {
+            mutableState.update { it.copy(notice = "变速后会与同轨片段重叠，请先移动片段") }
+            return
+        }
+        updateProject(updated)
+    }
+
     fun splitSelectedClip() {
         val current = mutableState.value
         if (editingLocked()) return
-        val clipId = current.selectedClipId ?: return
         val project = current.project ?: return
-        val updated = project.splitClipAt(clipId, current.playheadTimelineMs)
+        val groups = project.selectedClipGroups(current.selectedClipIds)
+        if (groups.isEmpty()) return
+        var updated = project
+        val splitOriginalIds = mutableSetOf<String>()
+        val firstHalfIds = mutableSetOf<String>()
+        groups.forEach { group ->
+            val representative = group.firstOrNull() ?: return@forEach
+            if (!updated.canSplitClipAt(representative.id, current.playheadTimelineMs)) {
+                return@forEach
+            }
+            val before = updated
+            val split = updated.splitClipAt(representative.id, current.playheadTimelineMs)
+            if (split == before) return@forEach
+            updated = split
+            group.forEach { original ->
+                splitOriginalIds += original.id
+                updated.clips
+                    .filter { it.id.startsWith("${original.id}-a") }
+                    .forEach { firstHalfIds += it.id }
+            }
+        }
         if (updated == project) {
             mutableState.update { it.copy(notice = "请把播放头移到选中片段内部再分割") }
             return
         }
         updateProject(updated)
+        val remainingSelected = (current.selectedClipIds - splitOriginalIds)
+            .filter { id -> updated.clip(id) != null }
+            .toSet()
         mutableState.update {
-            it.copy(selectedClipId = updated.clips.firstOrNull { clip -> clip.id.startsWith("$clipId-a") }?.id)
+            it.copy(selectedClipIds = firstHalfIds + remainingSelected)
         }
     }
 
     fun duplicateSelectedClip() {
         if (editingLocked()) return
-        val clipId = mutableState.value.selectedClipId ?: return
-        val project = mutableState.value.project ?: return
-        updateProject(project.duplicateClip(clipId))
+        val current = mutableState.value
+        val project = current.project ?: return
+        if (current.selectedClipIds.isEmpty()) return
+        val updated = project.duplicateClips(current.selectedClipIds)
+        if (updated != project) updateProject(updated)
     }
 
     fun deleteSelectedClip() {
         if (editingLocked()) return
-        val clipId = mutableState.value.selectedClipId ?: return
-        val project = mutableState.value.project ?: return
-        val groupId = project.clip(clipId)?.linkGroupId
-        val updated = if (groupId == null) {
-            project.deleteClip(clipId)
-        } else {
-            project.copy(clips = project.clips.filterNot { it.linkGroupId == groupId })
-        }
+        val current = mutableState.value
+        val project = current.project ?: return
+        if (current.selectedClipIds.isEmpty()) return
+        val updated = project.deleteClips(current.selectedClipIds)
+        if (updated == project) return
         updateProject(updated)
-        mutableState.update { it.copy(selectedClipId = null) }
+        mutableState.update { it.copy(selectedClipIds = emptySet()) }
     }
 
     fun separateSelectedClipAudioVideo() {
         if (editingLocked()) return
-        val clipId = mutableState.value.selectedClipId ?: return
-        val project = mutableState.value.project ?: return
-        val updated = project.separateClipAudioVideo(clipId)
-        if (updated == project) {
+        val current = mutableState.value
+        val project = current.project ?: return
+        val groups = project.selectedClipGroups(current.selectedClipIds)
+        if (groups.isEmpty()) return
+        val eligible = groups.all { group ->
+            group.size == 1 && project.canSeparateClipAudioVideo(group.single().id)
+        }
+        if (!eligible) {
             mutableState.update { it.copy(notice = "只有同时包含音视频的片段可以分离") }
             return
         }
+        val updated = project.separateClipsAudioVideo(current.selectedClipIds)
+        if (updated == project) {
+            mutableState.update {
+                it.copy(notice = "音频轨数量将达到上限，请先删除空闲音频轨")
+            }
+            return
+        }
+        val selectedAfter = updated.expandClipSelection(current.selectedClipIds)
         updateProject(updated)
-        mutableState.update { it.copy(notice = "已分离为视频轨和音频轨") }
+        mutableState.update {
+            it.copy(
+                selectedClipIds = selectedAfter,
+                notice = "已分离为视频轨和音频轨",
+            )
+        }
+    }
+
+    fun unlinkSelectedClips() {
+        if (editingLocked()) return
+        val current = mutableState.value
+        val project = current.project ?: return
+        val updated = project.unlinkClips(current.selectedClipIds)
+        if (updated == project) return
+        updateProject(updated)
+        mutableState.update { it.copy(notice = "已取消链接") }
+    }
+
+    fun setSelectedClipTimelineRange(startMs: Long, endMs: Long) {
+        if (editingLocked()) return
+        val current = mutableState.value
+        val project = current.project ?: return
+        val group = project.selectedClipGroups(current.selectedClipIds).singleOrNull() ?: return
+        val clip = group.firstOrNull() ?: return
+        if (startMs < 0L || endMs - startMs < NLE_MIN_CLIP_DURATION_MS) {
+            mutableState.update { it.copy(notice = "片段时长至少需要 ${NLE_MIN_CLIP_DURATION_MS} ms") }
+            return
+        }
+        var updated = project
+        if (endMs != clip.timelineEndMs) {
+            val trimmed = updated.trimClipEnd(clip.id, endMs)
+            if (trimmed == updated) {
+                mutableState.update {
+                    it.copy(notice = "无法调整终点：可能超出源时长或与其他片段重叠")
+                }
+                return
+            }
+            updated = trimmed
+        }
+        if (startMs != clip.timelineStartMs) {
+            val trimmed = updated.trimClipStart(clip.id, startMs)
+            if (trimmed == updated) {
+                mutableState.update {
+                    it.copy(notice = "无法调整起点：可能超出源时长或与其他片段重叠")
+                }
+                return
+            }
+            updated = trimmed
+        }
+        if (updated != project) updateProject(updated)
     }
 
     fun toggleSelectedTrackMuted() {
@@ -437,9 +647,21 @@ class MediaTrimViewModel @Inject constructor(
         updateProject(project.toggleTrackMuted(trackId))
     }
 
+    fun toggleTrackMuted(trackId: String) {
+        if (editingLocked()) return
+        val project = mutableState.value.project ?: return
+        updateProject(project.toggleTrackMuted(trackId))
+    }
+
     fun toggleSelectedTrackHidden() {
         if (editingLocked()) return
         val trackId = mutableState.value.selectedTrackId ?: return
+        val project = mutableState.value.project ?: return
+        updateProject(project.toggleTrackHidden(trackId))
+    }
+
+    fun toggleTrackHidden(trackId: String) {
+        if (editingLocked()) return
         val project = mutableState.value.project ?: return
         updateProject(project.toggleTrackHidden(trackId))
     }
@@ -712,6 +934,13 @@ class MediaTrimViewModel @Inject constructor(
     }
 
     fun onScrubbingChanged(scrubbing: Boolean) {
+        if (scrubbing) {
+            previewJob?.cancel()
+            player?.pause()
+            if (mutableState.value.playing) {
+                mutableState.update { it.copy(playing = false) }
+            }
+        }
         player?.setScrubbingModeEnabled(scrubbing)
     }
 
@@ -1065,7 +1294,8 @@ class MediaTrimViewModel @Inject constructor(
         mutableState.update {
             it.copy(
                 project = updatedProject,
-                selectedClipId = it.selectedClipId?.takeIf { id -> updatedProject.clip(id) != null },
+                selectedClipIds = updatedProject.expandClipSelection(it.selectedClipIds)
+                    .filterTo(mutableSetOf()) { id -> updatedProject.clip(id) != null },
                 selectedTrackId = it.selectedTrackId?.takeIf { id -> updatedProject.track(id) != null },
                 playheadTimelineMs = it.playheadTimelineMs.coerceIn(0L, updatedProject.durationMs),
                 canvasItems = canvasItems,
@@ -1095,7 +1325,8 @@ class MediaTrimViewModel @Inject constructor(
         mutableState.update {
             it.copy(
                 project = project,
-                selectedClipId = it.selectedClipId?.takeIf { id -> project.clip(id) != null },
+                selectedClipIds = project.expandClipSelection(it.selectedClipIds)
+                    .filterTo(mutableSetOf()) { id -> project.clip(id) != null },
                 selectedTrackId = it.selectedTrackId?.takeIf { id -> project.track(id) != null },
                 playheadTimelineMs = it.playheadTimelineMs.coerceIn(0L, project.durationMs),
                 canvasItems = canvasItems,

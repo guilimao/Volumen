@@ -13,6 +13,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -41,14 +42,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Redo
 import androidx.compose.material.icons.automirrored.filled.Undo
-import androidx.compose.material.icons.filled.Audiotrack
 import androidx.compose.material.icons.filled.Brush
-import androidx.compose.material.icons.filled.CallSplit
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.FileUpload
+import androidx.compose.material.icons.filled.FitScreen
 import androidx.compose.material.icons.filled.GridOff
 import androidx.compose.material.icons.filled.GridOn
 import androidx.compose.material.icons.filled.Movie
@@ -57,11 +56,10 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
-import androidx.compose.material.icons.filled.Speed
-import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material.icons.filled.ZoomIn
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -71,6 +69,7 @@ import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
@@ -93,8 +92,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.material3.ColorScheme
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -102,11 +103,16 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupProperties
 import androidx.media3.transformer.CompositionPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import java.util.Locale
+import kotlin.math.exp
+import kotlin.math.ln
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 private val NleBackground = Color(0xFF120E0C)
 private val NleSurface = Color(0xFF191310)
@@ -119,6 +125,8 @@ private val NleOnPrimaryContainer = Color(0xFFFFE2C2)
 private val NleSecondary = Color(0xFF9BC7B8)
 private val NleTertiary = Color(0xFFC7A6DD)
 private const val NLE_FRAME_STEP_MS = 40L
+
+private enum class NleFloatingPanel { SPEED, TRIM }
 
 /** Full-screen, portrait-first video NLE. GIF editing intentionally stays on the legacy screen. */
 @Composable
@@ -157,6 +165,20 @@ private fun NleEditorContent(
     var pixelsPerMs by rememberSaveable { mutableStateOf(0.055f) }
     var showExportPanel by remember { mutableStateOf(true) }
     var textTarget by remember { mutableStateOf<CanvasTextTarget?>(null) }
+    var timelineViewportWidthDp by remember { mutableStateOf(0f) }
+    var floatingPanel by remember { mutableStateOf<NleFloatingPanel?>(null) }
+    var renameTrackId by remember { mutableStateOf<String?>(null) }
+    var deleteTrackId by remember { mutableStateOf<String?>(null) }
+    val viewportWidthDp = timelineViewportWidthDp.takeIf { it > 0f } ?: 360f
+    val zoomRange = nleZoomRange(viewportWidthDp, state.timelineDurationMs)
+    val fitZoom = zoomRange.min
+    val minZoom = zoomRange.min
+    val maxZoom = zoomRange.max
+    LaunchedEffect(minZoom, maxZoom) {
+        if (pixelsPerMs !in minZoom..maxZoom) {
+            pixelsPerMs = pixelsPerMs.coerceIn(minZoom, maxZoom)
+        }
+    }
     val importLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments(),
     ) { uris ->
@@ -257,14 +279,29 @@ private fun NleEditorContent(
                     enabled = state.ready && !export.running && !state.importing,
                     snappingEnabled = snappingEnabled,
                     pixelsPerMs = pixelsPerMs,
+                    zoomMin = minZoom,
+                    zoomMax = maxZoom,
                     showExportPanel = showExportPanel,
                     onSnappingChange = { snappingEnabled = it },
                     onZoomChange = { pixelsPerMs = it },
+                    onFitZoom = { pixelsPerMs = fitZoom },
                     onImport = {
                         importLauncher.launch(arrayOf("video/*", "audio/*"))
                     },
                     onDismissExportPanel = { showExportPanel = false },
                     onRequestTextTarget = { textTarget = it },
+                    onRequestSpeedPanel = { floatingPanel = NleFloatingPanel.SPEED },
+                    onRequestTrimPanel = { floatingPanel = NleFloatingPanel.TRIM },
+                    onRequestRenameTrack = { renameTrackId = it },
+                    onRequestDeleteTrack = { trackId ->
+                        val clipCount = state.project?.clips?.count { it.trackId == trackId } ?: 0
+                        if (clipCount == 0) {
+                            viewModel.deleteTrack(trackId)
+                        } else {
+                            deleteTrackId = trackId
+                        }
+                    },
+                    onTimelineViewportWidthChanged = { timelineViewportWidthDp = it.value },
                 )
             }
         }
@@ -287,6 +324,52 @@ private fun NleEditorContent(
             },
         )
     }
+
+    floatingPanel?.let { panel ->
+        when (panel) {
+            NleFloatingPanel.SPEED -> NleSpeedPanel(
+                state = state,
+                enabled = state.ready && !export.running && !state.importing,
+                onDismiss = { floatingPanel = null },
+                onApply = { speed ->
+                    viewModel.setSelectedClipsSpeed(speed)
+                    floatingPanel = null
+                },
+            )
+            NleFloatingPanel.TRIM -> NleTrimPanel(
+                state = state,
+                enabled = state.ready && !export.running && !state.importing,
+                onDismiss = { floatingPanel = null },
+                onApply = { startMs, endMs ->
+                    viewModel.setSelectedClipTimelineRange(startMs, endMs)
+                    floatingPanel = null
+                },
+            )
+        }
+    }
+
+    state.project?.track(renameTrackId.orEmpty())?.let { track ->
+        NleRenameTrackDialog(
+            track = track,
+            onDismiss = { renameTrackId = null },
+            onConfirm = { name ->
+                viewModel.renameTrack(track.id, name)
+                renameTrackId = null
+            },
+        )
+    }
+
+    state.project?.track(deleteTrackId.orEmpty())?.let { track ->
+        NleDeleteTrackDialog(
+            track = track,
+            clipCount = state.project?.clips?.count { it.trackId == track.id } ?: 0,
+            onDismiss = { deleteTrackId = null },
+            onConfirm = {
+                viewModel.deleteTrack(track.id)
+                deleteTrackId = null
+            },
+        )
+    }
 }
 
 @Composable
@@ -302,19 +385,24 @@ private fun NleWorkspace(
     enabled: Boolean,
     snappingEnabled: Boolean,
     pixelsPerMs: Float,
+    zoomMin: Float,
+    zoomMax: Float,
     showExportPanel: Boolean,
     onSnappingChange: (Boolean) -> Unit,
     onZoomChange: (Float) -> Unit,
+    onFitZoom: () -> Unit,
     onImport: () -> Unit,
     onDismissExportPanel: () -> Unit,
     onRequestTextTarget: (CanvasTextTarget) -> Unit,
+    onRequestSpeedPanel: () -> Unit,
+    onRequestTrimPanel: () -> Unit,
+    onRequestRenameTrack: (String) -> Unit,
+    onRequestDeleteTrack: (String) -> Unit,
+    onTimelineViewportWidthChanged: (Dp) -> Unit,
 ) {
     val context = LocalContext.current
     val mode = state.editorMode
-    val hasInspector = when {
-        mode == NleEditorMode.CANVAS -> state.selectedCanvasItem != null
-        else -> state.selectedClip != null
-    }
+    val hasInspector = mode == NleEditorMode.CANVAS && state.selectedCanvasItem != null
     val exportVisible = showExportPanel && export.phase != MediaTrimPhase.IDLE
 
     NleResponsiveWorkspace(
@@ -380,11 +468,12 @@ private fun NleWorkspace(
                     enabled = enabled,
                     snappingEnabled = snappingEnabled,
                     pixelsPerMs = pixelsPerMs,
+                    zoomMin = zoomMin,
+                    zoomMax = zoomMax,
                     onSnappingChange = onSnappingChange,
                     onZoomChange = onZoomChange,
+                    onFitZoom = onFitZoom,
                     onImport = onImport,
-                    onAddVideoTrack = { viewModel.addTrack(NleTrackType.VIDEO) },
-                    onAddAudioTrack = { viewModel.addTrack(NleTrackType.AUDIO) },
                 )
             }
         },
@@ -394,9 +483,12 @@ private fun NleWorkspace(
                 enabled = enabled,
                 snappingEnabled = snappingEnabled,
                 pixelsPerMs = pixelsPerMs,
-                onSelectClip = viewModel::selectClip,
+                onSelectClip = viewModel::toggleClipSelection,
+                onSelectClipGroup = viewModel::selectClip,
                 onSelectTrack = viewModel::selectTrack,
-                onMoveClip = viewModel::moveClip,
+                onMoveClips = { ids, primary, delta, track ->
+                    viewModel.moveClips(ids, primary, delta, track)
+                },
                 onTrimClipStart = viewModel::trimClipStart,
                 onTrimClipEnd = viewModel::trimClipEnd,
                 onSeek = viewModel::seekToTimelinePosition,
@@ -407,51 +499,50 @@ private fun NleWorkspace(
                     }
                 },
                 onToggleTrackMuted = { trackId ->
-                    viewModel.selectTrack(trackId)
-                    viewModel.toggleSelectedTrackMuted()
+                    viewModel.toggleTrackMuted(trackId)
                 },
                 onToggleTrackHidden = { trackId ->
-                    viewModel.selectTrack(trackId)
-                    viewModel.toggleSelectedTrackHidden()
+                    viewModel.toggleTrackHidden(trackId)
                 },
+                onClearClipSelection = viewModel::clearClipSelection,
+                onDuplicateSelected = viewModel::duplicateSelectedClip,
+                onSeparateSelected = viewModel::separateSelectedClipAudioVideo,
+                onUnlinkSelected = viewModel::unlinkSelectedClips,
+                onDeleteSelected = viewModel::deleteSelectedClip,
+                onRequestSpeedPanel = onRequestSpeedPanel,
+                onRequestTrimPanel = onRequestTrimPanel,
+                onAddVideoTrack = { viewModel.addTrack(NleTrackType.VIDEO) },
+                onAddAudioTrack = { viewModel.addTrack(NleTrackType.AUDIO) },
+                onRequestRenameTrack = onRequestRenameTrack,
+                onRequestDeleteTrack = onRequestDeleteTrack,
                 onScrubbingChanged = viewModel::onScrubbingChanged,
+                onViewportWidthChanged = onTimelineViewportWidthChanged,
                 compact = compact,
                 modifier = modifier,
             )
         },
         inspector = if (hasInspector) {
             { compact ->
-                when (mode) {
-                    NleEditorMode.CANVAS -> state.selectedCanvasItem?.let { item ->
-                        MediaCanvasItemEditor(
-                            state = state,
-                            enabled = enabled,
-                            onBeginEdit = viewModel::beginCanvasEdit,
-                            onUpdateDraft = viewModel::updateCanvasItemDraft,
-                            onEndEdit = viewModel::endCanvasEdit,
-                            onDelete = viewModel::deleteCanvasItem,
-                            onEditText = { item ->
-                                viewModel.pausePreview()
-                                onRequestTextTarget(
-                                    CanvasTextTarget(
-                                        existingItem = item,
-                                        position = null,
-                                        startMs = item.startMs,
-                                    ),
-                                )
-                            },
-                            compact = compact,
-                        )
-                    }
-                    else -> state.selectedClip?.let { clip ->
-                        NleClipProperties(
-                            state = state,
-                            clip = clip,
-                            enabled = enabled,
-                            viewModel = viewModel,
-                            compact = compact,
-                        )
-                    }
+                state.selectedCanvasItem?.let { item ->
+                    MediaCanvasItemEditor(
+                        state = state,
+                        enabled = enabled,
+                        onBeginEdit = viewModel::beginCanvasEdit,
+                        onUpdateDraft = viewModel::updateCanvasItemDraft,
+                        onEndEdit = viewModel::endCanvasEdit,
+                        onDelete = viewModel::deleteCanvasItem,
+                        onEditText = { item ->
+                            viewModel.pausePreview()
+                            onRequestTextTarget(
+                                CanvasTextTarget(
+                                    existingItem = item,
+                                    position = null,
+                                    startMs = item.startMs,
+                                ),
+                            )
+                        },
+                        compact = compact,
+                    )
                 }
             }
         } else {
@@ -574,10 +665,19 @@ internal fun NleResponsiveWorkspace(
 ) {
     BoxWithConstraints(modifier.testTag("nle-workspace")) {
         val paneHeight = maxHeight
+        val density = LocalDensity.current
         val landscape = maxWidth > maxHeight
         val shortPortrait = !landscape && maxHeight < 520.dp
         val compact = landscape || maxHeight < 640.dp
         val exportCompact = landscape || maxHeight < 720.dp
+        var portraitPreviewFraction by rememberSaveable { mutableStateOf(0.30f) }
+        var landscapePreviewFraction by rememberSaveable { mutableStateOf(0.44f) }
+        fun portraitPreviewHeight(cap: Dp): Dp {
+            val maximum = minOf(cap, maxHeight * 0.55f).coerceAtLeast(96.dp)
+            return (maxHeight * portraitPreviewFraction).coerceIn(96.dp, maximum)
+        }
+        val portraitHeightPx = with(density) { maxHeight.toPx() }
+        val landscapeWidthPx = with(density) { maxWidth.toPx() }
         // The export panel replaces the inspector while it is visible: the two never stack and
         // the preview keeps a stable size while export progress or results are shown.
         val contextContent = exportPanel ?: inspector
@@ -594,7 +694,22 @@ internal fun NleResponsiveWorkspace(
                     .testTag("nle-workspace-short"),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                preview(Modifier.fillMaxWidth().height(140.dp).testTag("nle-preview-pane"))
+                preview(
+                    Modifier.fillMaxWidth()
+                        .height(portraitPreviewHeight(240.dp))
+                        .testTag("nle-preview-pane"),
+                )
+                NlePreviewResizeHandle(
+                    horizontal = true,
+                    onDrag = { dragY ->
+                        if (portraitHeightPx > 0f) {
+                            portraitPreviewFraction = (
+                                portraitPreviewFraction + dragY / portraitHeightPx
+                                ).coerceIn(0.15f, 0.55f)
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth().height(16.dp),
+                )
                 actions()
                 transport()
                 modeTabs()
@@ -620,7 +735,7 @@ internal fun NleResponsiveWorkspace(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Column(
-                    modifier = Modifier.weight(0.44f).fillMaxHeight(),
+                    modifier = Modifier.weight(landscapePreviewFraction).fillMaxHeight(),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     preview(Modifier.fillMaxWidth().weight(1f).testTag("nle-preview-pane"))
@@ -628,8 +743,19 @@ internal fun NleResponsiveWorkspace(
                     transport()
                     modeTabs()
                 }
+                NlePreviewResizeHandle(
+                    horizontal = false,
+                    onDrag = { dragX ->
+                        if (landscapeWidthPx > 0f) {
+                            landscapePreviewFraction = (
+                                landscapePreviewFraction + dragX / landscapeWidthPx
+                                ).coerceIn(0.30f, 0.60f)
+                        }
+                    },
+                    modifier = Modifier.fillMaxHeight().width(16.dp),
+                )
                 Column(
-                    modifier = Modifier.weight(0.56f).fillMaxHeight(),
+                    modifier = Modifier.weight(1f - landscapePreviewFraction).fillMaxHeight(),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     toolbar(true, 72.dp)
@@ -652,17 +778,13 @@ internal fun NleResponsiveWorkspace(
             }
         } else {
             val previewCap = if (maxHeight >= 1000.dp) 360.dp else 240.dp
-            val previewHeight = minOf(
-                previewCap,
-                maxHeight * 0.30f,
-                (maxHeight - 468.dp).coerceAtLeast(96.dp),
-            )
+            val previewHeight = portraitPreviewHeight(previewCap)
             val toolbarMax = if (compact) {
                 64.dp
             } else {
                 minOf(104.dp, maxHeight * 0.15f)
             }
-            val contextMax = (maxHeight - previewHeight - 358.dp).coerceIn(0.dp, 190.dp)
+            val contextMax = (maxHeight - previewHeight - 374.dp).coerceIn(0.dp, 190.dp)
             Column(
                 modifier = Modifier
                     .fillMaxSize()
@@ -671,6 +793,17 @@ internal fun NleResponsiveWorkspace(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 preview(Modifier.fillMaxWidth().height(previewHeight).testTag("nle-preview-pane"))
+                NlePreviewResizeHandle(
+                    horizontal = true,
+                    onDrag = { dragY ->
+                        if (portraitHeightPx > 0f) {
+                            portraitPreviewFraction = (
+                                portraitPreviewFraction + dragY / portraitHeightPx
+                                ).coerceIn(0.15f, 0.55f)
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth().height(16.dp),
+                )
                 actions()
                 transport()
                 modeTabs()
@@ -690,6 +823,34 @@ internal fun NleResponsiveWorkspace(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun NlePreviewResizeHandle(
+    horizontal: Boolean,
+    onDrag: (Float) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier
+            .semantics { contentDescription = "调整预览大小" }
+            .testTag("nle-preview-resize")
+            .pointerInput(horizontal) {
+                detectDragGestures { change, dragAmount ->
+                    change.consume()
+                    onDrag(if (horizontal) dragAmount.y else dragAmount.x)
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            modifier = Modifier
+                .width(if (horizontal) 36.dp else 4.dp)
+                .height(if (horizontal) 4.dp else 36.dp)
+                .clip(RoundedCornerShape(2.dp))
+                .background(MaterialTheme.colorScheme.outline),
+        )
     }
 }
 
@@ -854,20 +1015,8 @@ private fun NlePlaybackControls(
         ) {
             Icon(Icons.Default.ContentCut, contentDescription = null, modifier = Modifier.size(20.dp))
         }
-        NleTransportButton(
-            onClick = viewModel::deleteSelectedClip,
-            enabled = enabled && state.selectedClip != null,
-            description = "删除选中片段",
-        ) {
-            Icon(
-                Icons.Default.Delete,
-                contentDescription = null,
-                modifier = Modifier.size(20.dp),
-                tint = MaterialTheme.colorScheme.error,
-            )
-            }
-        }
     }
+}
 }
 
 @Composable
@@ -894,16 +1043,14 @@ private fun NleModeTabs(
     enabled: Boolean,
     onModeChange: (NleEditorMode) -> Unit,
 ) {
-    val modes = listOf(NleEditorMode.EDIT, NleEditorMode.CANVAS, NleEditorMode.AUDIO)
+    val modes = listOf(NleEditorMode.EDIT, NleEditorMode.CANVAS)
     val labels = mapOf(
         NleEditorMode.EDIT to "剪辑",
         NleEditorMode.CANVAS to "画布",
-        NleEditorMode.AUDIO to "音频",
     )
     val icons = mapOf(
         NleEditorMode.EDIT to Icons.Default.Movie,
         NleEditorMode.CANVAS to Icons.Default.Brush,
-        NleEditorMode.AUDIO to Icons.Default.Audiotrack,
     )
     PrimaryTabRow(
         selectedTabIndex = modes.indexOf(mode).coerceAtLeast(0),
@@ -921,7 +1068,6 @@ private fun NleModeTabs(
                         when (item) {
                             NleEditorMode.EDIT -> "nle-mode-edit"
                             NleEditorMode.CANVAS -> "nle-mode-canvas"
-                            NleEditorMode.AUDIO -> "nle-mode-audio"
                         },
                     ),
                 text = { Text(labels.getValue(item), style = MaterialTheme.typography.labelLarge) },
@@ -943,11 +1089,12 @@ private fun NleTimelineToolbar(
     enabled: Boolean,
     snappingEnabled: Boolean,
     pixelsPerMs: Float,
+    zoomMin: Float,
+    zoomMax: Float,
     onSnappingChange: (Boolean) -> Unit,
     onZoomChange: (Float) -> Unit,
+    onFitZoom: () -> Unit,
     onImport: () -> Unit,
-    onAddVideoTrack: () -> Unit,
-    onAddAudioTrack: () -> Unit,
 ) {
     Row(
         modifier = Modifier
@@ -965,20 +1112,6 @@ private fun NleTimelineToolbar(
             } else {
                 Icon(Icons.Default.FileUpload, contentDescription = "导入片段", modifier = Modifier.size(20.dp))
             }
-        }
-        IconButton(
-            onClick = onAddVideoTrack,
-            enabled = enabled,
-            modifier = Modifier.size(42.dp).testTag("nle-add-video-track"),
-        ) {
-            Icon(Icons.Default.VideoLibrary, contentDescription = "添加视频轨", modifier = Modifier.size(20.dp))
-        }
-        IconButton(
-            onClick = onAddAudioTrack,
-            enabled = enabled,
-            modifier = Modifier.size(42.dp).testTag("nle-add-audio-track"),
-        ) {
-            Icon(Icons.Default.Audiotrack, contentDescription = "添加音频轨", modifier = Modifier.size(20.dp))
         }
         IconButton(
             onClick = { onSnappingChange(!snappingEnabled) },
@@ -1006,13 +1139,28 @@ private fun NleTimelineToolbar(
             modifier = Modifier.padding(start = 6.dp).size(18.dp),
             tint = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+        val safeMin = zoomMin.coerceAtLeast(0.000001f)
+        val safeMax = maxOf(zoomMax, safeMin * 1.001f)
+        val sliderMin = ln(safeMin)
+        val sliderMax = ln(safeMax)
         Slider(
-            value = pixelsPerMs,
-            onValueChange = onZoomChange,
-            valueRange = 0.02f..0.24f,
+            value = ln(pixelsPerMs.coerceIn(safeMin, safeMax)),
+            onValueChange = { value -> onZoomChange(exp(value).coerceIn(safeMin, safeMax)) },
+            valueRange = sliderMin..sliderMax,
             enabled = enabled,
             modifier = Modifier.width(92.dp),
         )
+        IconButton(
+            onClick = onFitZoom,
+            enabled = enabled,
+            modifier = Modifier.size(38.dp).testTag("nle-fit-timeline"),
+        ) {
+            Icon(
+                Icons.Default.FitScreen,
+                contentDescription = "适应时间轴",
+                modifier = Modifier.size(20.dp),
+            )
+        }
         Text(
             "${(pixelsPerMs * 1_000f).roundToInt()}",
             style = MaterialTheme.typography.labelSmall,
@@ -1023,126 +1171,81 @@ private fun NleTimelineToolbar(
 }
 
 @Composable
-private fun NleClipProperties(
+private fun NleSpeedPanel(
     state: MediaTrimEditorState,
-    clip: NleClip,
     enabled: Boolean,
-    viewModel: MediaTrimViewModel,
-    compact: Boolean = false,
+    onDismiss: () -> Unit,
+    onApply: (Float) -> Unit,
 ) {
-    val source = state.project?.source(clip.sourceId)
-    val track = state.project?.track(clip.trackId)
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = NleSurfaceHigh),
-        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
+    val selectionKey = state.selectedClipIds
+    val initialSpeed = remember(selectionKey) {
+        state.selectedClipGroups.firstOrNull()?.firstOrNull()?.speed ?: 1f
+    }
+    var speed by remember(selectionKey) { mutableStateOf(initialSpeed) }
+    Popup(
+        alignment = Alignment.Center,
+        properties = PopupProperties(focusable = true, dismissOnClickOutside = true),
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = if (compact) 5.dp else 6.dp),
-            verticalArrangement = Arrangement.spacedBy(if (compact) 2.dp else 3.dp),
+        Box(
+            modifier = Modifier.fillMaxWidth().padding(24.dp),
+            contentAlignment = Alignment.Center,
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    if (track?.type == NleTrackType.AUDIO) Icons.Default.Audiotrack else Icons.Default.Movie,
-                    contentDescription = null,
-                    tint = if (track?.type == NleTrackType.AUDIO) NleSecondary else NlePrimary,
-                    modifier = Modifier.size(18.dp),
-                )
-                Column(modifier = Modifier.weight(1f).padding(start = 6.dp)) {
+            Surface(
+                modifier = Modifier.fillMaxWidth().testTag("nle-speed-panel"),
+                shape = RoundedCornerShape(18.dp),
+                color = NleSurfaceHighest,
+                tonalElevation = 6.dp,
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
                     Text(
-                        source?.name.orEmpty().ifBlank { "媒体片段" },
-                        style = MaterialTheme.typography.titleSmall,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                        "变速 · 已选 ${state.selectedClipIds.size} 项",
+                        style = MaterialTheme.typography.titleMedium,
                     )
-                    Text(
-                        "${track?.name.orEmpty()} · 输出 ${formatTrimTime(clip.outputDurationMs)}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                    )
-                }
-                if (compact) {
-                    IconButton(
-                        onClick = viewModel::separateSelectedClipAudioVideo,
-                        enabled = enabled && clip.videoEnabled && clip.audioEnabled,
-                        modifier = Modifier.size(36.dp),
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Icon(
-                            Icons.Default.CallSplit,
-                            contentDescription = "分离音视频",
-                            modifier = Modifier.size(18.dp),
+                        Text("速度", style = MaterialTheme.typography.labelLarge)
+                        Text(
+                            formatNleSpeed(speed),
+                            style = MaterialTheme.typography.titleSmall,
+                            color = NlePrimary,
                         )
                     }
-                    IconButton(
-                        onClick = viewModel::duplicateSelectedClip,
+                    Slider(
+                        value = speed,
+                        onValueChange = { speed = it },
+                        valueRange = NLE_MIN_CLIP_SPEED..NLE_MAX_CLIP_SPEED,
                         enabled = enabled,
-                        modifier = Modifier.size(36.dp),
-                    ) {
-                        Icon(
-                            Icons.Default.ContentCopy,
-                            contentDescription = "复制片段",
-                            modifier = Modifier.size(18.dp),
-                        )
-                    }
-                    IconButton(
-                        onClick = viewModel::deleteSelectedClip,
-                        enabled = enabled,
-                        modifier = Modifier.size(36.dp),
-                    ) {
-                        Icon(
-                            Icons.Default.Delete,
-                            contentDescription = "删除片段",
-                            tint = MaterialTheme.colorScheme.error,
-                            modifier = Modifier.size(18.dp),
-                        )
-                    }
-                } else {
-                    Text(
-                        formatNleSpeed(clip.speed),
-                        style = MaterialTheme.typography.labelLarge,
-                        color = NlePrimary,
                     )
-                }
-            }
-            Text(
-                "源 ${formatTrimTime(clip.sourceStartMs)} – ${formatTrimTime(clip.sourceEndMs)}  ·  " +
-                    "输出 ${formatTrimTime(clip.timelineStartMs)} – ${formatTrimTime(clip.timelineEndMs)}",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            NleClipSpeedControl(
-                clip = clip,
-                enabled = enabled,
-                compact = compact,
-                onSpeedChange = { viewModel.setClipSpeed(clip.id, it) },
-            )
-            if (!compact) {
-                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                    TextButton(
-                        onClick = viewModel::separateSelectedClipAudioVideo,
-                        enabled = enabled && clip.videoEnabled && clip.audioEnabled,
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        Icon(Icons.Default.CallSplit, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Text("分离", modifier = Modifier.padding(start = 3.dp))
+                        listOf(0.5f, 1f, 1.5f, 2f).forEach { preset ->
+                            TextButton(
+                                onClick = { speed = preset },
+                                enabled = enabled,
+                            ) {
+                                Text(formatNleSpeed(preset))
+                            }
+                        }
                     }
-                    TextButton(onClick = viewModel::duplicateSelectedClip, enabled = enabled) {
-                        Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Text("复制", modifier = Modifier.padding(start = 3.dp))
-                    }
-                    TextButton(
-                        onClick = viewModel::deleteSelectedClip,
-                        enabled = enabled,
-                        colors = androidx.compose.material3.ButtonDefaults.textButtonColors(
-                            contentColor = MaterialTheme.colorScheme.error,
-                        ),
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
                     ) {
-                        Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Text("删除", modifier = Modifier.padding(start = 3.dp))
+                        TextButton(onClick = onDismiss) { Text("取消") }
+                        Button(
+                            onClick = { onApply(speed) },
+                            enabled = enabled && state.selectedClipIds.isNotEmpty(),
+                        ) {
+                            Text("应用")
+                        }
                     }
                 }
             }
@@ -1151,55 +1254,169 @@ private fun NleClipProperties(
 }
 
 @Composable
-private fun NleClipSpeedControl(
-    clip: NleClip,
+private fun NleTrimPanel(
+    state: MediaTrimEditorState,
     enabled: Boolean,
-    compact: Boolean,
-    onSpeedChange: (Float) -> Unit,
+    onDismiss: () -> Unit,
+    onApply: (Long, Long) -> Unit,
 ) {
-    var draftSpeed by remember(clip.id) { mutableStateOf(clip.speed) }
-    var editingSpeed by remember(clip.id) { mutableStateOf(false) }
-    LaunchedEffect(clip.id, clip.speed, editingSpeed) {
-        if (!editingSpeed) draftSpeed = clip.speed
+    val clip = state.selectedClipGroups.singleOrNull()?.firstOrNull()
+    if (clip == null) {
+        LaunchedEffect(Unit) { onDismiss() }
+        return
     }
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Icon(
-            Icons.Default.Speed,
-            contentDescription = null,
-            modifier = Modifier.size(if (compact) 14.dp else 16.dp),
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        if (!compact) {
-            Text(
-                "速度",
-                style = MaterialTheme.typography.labelSmall,
-                modifier = Modifier.padding(start = 4.dp),
-            )
+    var startText by remember(clip.id, clip.timelineStartMs) {
+        mutableStateOf(formatNleSeconds(clip.timelineStartMs))
+    }
+    var endText by remember(clip.id, clip.timelineEndMs) {
+        mutableStateOf(formatNleSeconds(clip.timelineEndMs))
+    }
+    var error by remember(clip.id) { mutableStateOf<String?>(null) }
+    Popup(
+        alignment = Alignment.Center,
+        properties = PopupProperties(focusable = true, dismissOnClickOutside = true),
+    ) {
+        Box(
+            modifier = Modifier.fillMaxWidth().padding(24.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Surface(
+                modifier = Modifier.fillMaxWidth().testTag("nle-trim-panel"),
+                shape = RoundedCornerShape(18.dp),
+                color = NleSurfaceHighest,
+                tonalElevation = 6.dp,
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text("精确裁剪", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        "时间轴起点 / 终点（秒）",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedTextField(
+                        value = startText,
+                        onValueChange = {
+                            startText = it
+                            error = null
+                        },
+                        label = { Text("起点") },
+                        singleLine = true,
+                        enabled = enabled,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = endText,
+                        onValueChange = {
+                            endText = it
+                            error = null
+                        },
+                        label = { Text("终点") },
+                        singleLine = true,
+                        enabled = enabled,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    error?.let {
+                        Text(
+                            it,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                    ) {
+                        TextButton(onClick = onDismiss) { Text("取消") }
+                        Button(
+                            onClick = {
+                                val startMs = parseNleSeconds(startText)
+                                val endMs = parseNleSeconds(endText)
+                                when {
+                                    startMs == null || endMs == null ->
+                                        error = "请输入有效的时间（秒）"
+                                    endMs - startMs < NLE_MIN_CLIP_DURATION_MS ->
+                                        error = "片段时长至少需要 ${NLE_MIN_CLIP_DURATION_MS} ms"
+                                    else -> onApply(startMs, endMs)
+                                }
+                            },
+                            enabled = enabled,
+                        ) {
+                            Text("应用")
+                        }
+                    }
+                }
+            }
         }
-        Slider(
-            value = draftSpeed,
-            onValueChange = {
-                editingSpeed = true
-                draftSpeed = it
-            },
-            onValueChangeFinished = {
-                onSpeedChange(draftSpeed)
-                editingSpeed = false
-            },
-            valueRange = NLE_MIN_CLIP_SPEED..NLE_MAX_CLIP_SPEED,
-            enabled = enabled,
-            modifier = Modifier
-                .weight(1f)
-                .padding(horizontal = 6.dp),
-        )
-        Text(
-            formatNleSpeed(draftSpeed),
-            style = MaterialTheme.typography.labelSmall,
-            color = NlePrimary,
-            modifier = Modifier.width(38.dp),
-        )
     }
 }
+
+@Composable
+private fun NleRenameTrackDialog(
+    track: NleTrack,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit,
+) {
+    var name by remember(track.id) { mutableStateOf(track.name) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("重命名轨道") },
+        text = {
+            OutlinedTextField(
+                value = name,
+                onValueChange = { name = it },
+                label = { Text("轨道名称") },
+                singleLine = true,
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = { onConfirm(name) }) { Text("保存") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        },
+    )
+}
+
+@Composable
+private fun NleDeleteTrackDialog(
+    track: NleTrack,
+    clipCount: Int,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("删除轨道") },
+        text = {
+            Text(
+                "删除「${track.name}」及其中 $clipCount 个片段？" +
+                    "其他轨道上与之链接的片段会保留并取消链接。",
+            )
+        },
+        confirmButton = {
+            TextButton(
+                onClick = onConfirm,
+                colors = ButtonDefaults.textButtonColors(
+                    contentColor = MaterialTheme.colorScheme.error,
+                ),
+            ) {
+                Text("删除")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        },
+    )
+}
+
+private fun formatNleSeconds(ms: Long): String =
+    String.format(Locale.US, "%.2f", ms / 1000.0)
+
+private fun parseNleSeconds(text: String): Long? =
+    text.trim().toDoubleOrNull()?.takeIf { it.isFinite() }?.let { (it * 1000.0).roundToLong() }
 
 @Composable
 private fun NleExportPanel(

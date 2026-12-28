@@ -104,7 +104,7 @@ chmod”不是可接受的更新方案。
   H.264、WebM、MP3 编码以保持轻量。动画 WebP 目前只能作为静态首帧处理；单张 GIF
   动图输入由 GifFrameExporter 解码后交给 FFmpeg 按时间戳帧重新编码，GIF/APNG 的
   图像压缩/转码只取首帧。
-- 视频裁剪使用 Media3 Transformer 输出 H.264/AAC MP4，画布图层在输出分辨率逐帧烧录。
+- 视频剪辑使用 Media3 Transformer 输出 H.264/AAC MP4，画布图层在输出分辨率逐帧烧录。
   Media3 不支持 GIF 多帧解码/编码，因此动图剪辑使用同一时间轴模型选择区间，由
   GifDrawable 解码所选帧、合成画布图层后交给 FFmpeg 兼容导出 GIF。
 

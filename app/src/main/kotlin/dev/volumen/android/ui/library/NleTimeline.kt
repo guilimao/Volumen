@@ -4,6 +4,32 @@ import kotlin.math.ceil
 import kotlin.math.roundToLong
 
 internal const val NLE_MIN_CLIP_DURATION_MS = 100L
+internal const val NLE_MAX_TRACKS_PER_TYPE = 4
+
+/** Expands selected clip ids to every member of the link groups they belong to. */
+internal fun NleProject.expandClipSelection(selectedClipIds: Set<String>): Set<String> {
+    if (selectedClipIds.isEmpty()) return emptySet()
+    val linkGroups = clips
+        .filter { it.id in selectedClipIds }
+        .mapNotNull(NleClip::linkGroupId)
+        .toSet()
+    return clips
+        .filter { clip ->
+            clip.id in selectedClipIds ||
+                (clip.linkGroupId != null && clip.linkGroupId in linkGroups)
+        }
+        .mapTo(mutableSetOf(), NleClip::id)
+}
+
+/** Returns selected link groups, each as one list. Unlinked clips form single-item groups. */
+internal fun NleProject.selectedClipGroups(selectedClipIds: Set<String>): List<List<NleClip>> {
+    val expanded = expandClipSelection(selectedClipIds)
+    return clips
+        .filter { it.id in expanded }
+        .groupBy { it.linkGroupId ?: it.id }
+        .values
+        .toList()
+}
 
 /** Adds media to a compatible track, moving the new clip to the track tail when it overlaps. */
 fun NleProject.addSourceClip(
@@ -89,6 +115,61 @@ fun NleProject.moveClip(
         member.id to normalizedMember.copy(timelineStartMs = memberStartMs, trackId = memberTrackId)
     }.toMap()
     if (group.map { moves.getValue(it.id) }.hasInternalOverlap()) return this
+    return copy(clips = clips.map { moves[it.id] ?: it })
+}
+
+/**
+ * Moves every selected link group by [deltaMs]. Only the primary clip may change track; its linked
+ * partners keep their tracks so separated video/audio stays on compatible rows.
+ */
+fun NleProject.moveClips(
+    selectedClipIds: Set<String>,
+    primaryClipId: String,
+    deltaMs: Long,
+    newTrackId: String? = null,
+): NleProject {
+    val primary = clip(primaryClipId) ?: return this
+    val movingIds = expandClipSelection(selectedClipIds)
+    if (primary.id !in movingIds) return this
+    if (deltaMs == 0L && (newTrackId == null || newTrackId == primary.trackId)) return this
+    val destinationTrackId = newTrackId ?: primary.trackId
+    val destinationTrack = track(destinationTrackId) ?: return this
+    if (!canPlaceOnTrack(primary, destinationTrack)) return this
+    val moving = clips.filter { it.id in movingIds }
+    val moves = moving.map { member ->
+        val memberStartMs = shiftTime(member.timelineStartMs, deltaMs) ?: return this
+        if (memberStartMs < 0L || memberStartMs > Long.MAX_VALUE - member.outputDurationMs) return this
+        val memberTrackId = if (member.id == primary.id) destinationTrackId else member.trackId
+        val memberTrack = track(memberTrackId) ?: return this
+        if (!canPlaceOnTrack(member, memberTrack)) return this
+        if (hasOverlap(
+                memberTrackId,
+                memberStartMs,
+                memberStartMs + member.outputDurationMs,
+                movingIds,
+            )
+        ) {
+            return this
+        }
+        val source = source(member.sourceId) ?: return this
+        val normalizedMember = if (member.id == primary.id && member.trackId != memberTrackId) {
+            when (memberTrack.type) {
+                NleTrackType.VIDEO -> member.copy(
+                    videoEnabled = member.videoEnabled && source.hasVideo,
+                    audioEnabled = member.audioEnabled && source.hasAudio,
+                )
+
+                NleTrackType.AUDIO -> member.copy(
+                    videoEnabled = false,
+                    audioEnabled = member.audioEnabled && source.hasAudio,
+                )
+            }
+        } else {
+            member
+        }
+        member.id to normalizedMember.copy(timelineStartMs = memberStartMs, trackId = memberTrackId)
+    }.toMap()
+    if (moving.map { moves.getValue(it.id) }.hasInternalOverlap()) return this
     return copy(clips = clips.map { moves[it.id] ?: it })
 }
 
@@ -246,6 +327,13 @@ fun NleProject.deleteClip(clipId: String): NleProject {
     return copy(clips = clips.filterNot { it.id == clipId })
 }
 
+/** Deletes every selected clip and its linked partners in one atomic edit. */
+fun NleProject.deleteClips(selectedClipIds: Set<String>): NleProject {
+    val expanded = expandClipSelection(selectedClipIds)
+    if (expanded.isEmpty()) return this
+    return copy(clips = clips.filterNot { it.id in expanded })
+}
+
 /** Duplicates a complete link group after the original when possible, otherwise appends the group. */
 fun NleProject.duplicateClip(clipId: String): NleProject {
     val clip = clip(clipId) ?: return this
@@ -290,6 +378,52 @@ fun NleProject.duplicateClip(clipId: String): NleProject {
     return copy(clips = clips + duplicates)
 }
 
+/** Duplicates each selected link group once, keeping copies clear of every existing clip. */
+fun NleProject.duplicateClips(selectedClipIds: Set<String>): NleProject {
+    val groups = selectedClipGroups(selectedClipIds)
+    if (groups.isEmpty()) return this
+    var result = this
+    groups.forEach { group ->
+        val representative = group.firstOrNull() ?: return@forEach
+        val current = result.clip(representative.id) ?: return@forEach
+        result = result.duplicateClip(current.id)
+    }
+    return result
+}
+
+/** Applies one speed to every selected link group, rejecting the edit when any overlap appears. */
+fun NleProject.setClipsSpeed(selectedClipIds: Set<String>, speed: Float): NleProject {
+    val expanded = expandClipSelection(selectedClipIds)
+    if (expanded.isEmpty()) return this
+    if (!speed.isFinite() || speed !in NLE_MIN_CLIP_SPEED..NLE_MAX_CLIP_SPEED) return this
+    val updated = clips.map { clip ->
+        if (clip.id in expanded) clip.copy(speed = speed) else clip
+    }
+    val changed = updated.filter { it.id in expanded }
+    val overlaps = changed.any { changedClip ->
+        updated.any { other ->
+            other.id != changedClip.id &&
+                other.trackId == changedClip.trackId &&
+                other.timelineStartMs < changedClip.timelineEndMs &&
+                changedClip.timelineStartMs < other.timelineEndMs
+        }
+    }
+    if (overlaps) return this
+    return copy(clips = updated)
+}
+
+/** Breaks link groups for all selected clips, leaving their timing and tracks untouched. */
+fun NleProject.unlinkClips(selectedClipIds: Set<String>): NleProject {
+    val expanded = expandClipSelection(selectedClipIds)
+    if (expanded.isEmpty()) return this
+    if (clips.none { it.id in expanded && it.linkGroupId != null }) return this
+    return copy(
+        clips = clips.map { clip ->
+            if (clip.id in expanded) clip.copy(linkGroupId = null) else clip
+        },
+    )
+}
+
 /** Splits an integrated video clip into linked video-only and audio-only clips on two tracks. */
 fun NleProject.separateClipAudioVideo(clipId: String): NleProject {
     val clip = clip(clipId) ?: return this
@@ -322,13 +456,121 @@ fun NleProject.separateClipAudioVideo(clipId: String): NleProject {
     )
 }
 
-fun NleProject.addTrack(type: NleTrackType): NleProject = copy(
-    tracks = tracks + NleTrack(
-        id = nextId("track-${type.name.lowercase()}"),
-        type = type,
-        name = if (type == NleTrackType.VIDEO) "Video" else "Audio",
-    ),
-)
+/** True when [separateClipAudioVideo] can split this clip into linked video and audio parts. */
+internal fun NleProject.canSeparateClipAudioVideo(clipId: String): Boolean {
+    val clip = clip(clipId) ?: return false
+    val track = track(clip.trackId) ?: return false
+    val source = source(clip.sourceId) ?: return false
+    return track.type == NleTrackType.VIDEO &&
+        clip.videoEnabled &&
+        clip.audioEnabled &&
+        source.hasVideo &&
+        source.hasAudio
+}
+
+/**
+ * Separates every selected integrated clip while reusing audio tracks whose existing clips do not
+ * overlap. This keeps a batch separation from consuming one new track per clip.
+ */
+fun NleProject.separateClipsAudioVideo(selectedClipIds: Set<String>): NleProject {
+    val expanded = expandClipSelection(selectedClipIds)
+    val candidates = clips.filter { it.id in expanded && canSeparateClipAudioVideo(it.id) }
+    if (candidates.isEmpty()) return this
+    val usedIds = allIds().toMutableSet()
+    val audioTrackIds = tracks
+        .filter { it.type == NleTrackType.AUDIO }
+        .mapTo(mutableListOf(), NleTrack::id)
+    var result = this
+    candidates.forEach { original ->
+        val clip = result.clip(original.id) ?: return@forEach
+        var targetTrackId = audioTrackIds.firstOrNull { trackId ->
+            result.clips.none { other ->
+                other.trackId == trackId &&
+                    other.timelineStartMs < clip.timelineEndMs &&
+                    clip.timelineStartMs < other.timelineEndMs
+            }
+        }
+        if (targetTrackId == null) {
+            if (audioTrackIds.size >= NLE_MAX_TRACKS_PER_TYPE) return this
+            val trackId = freshId("track-audio", usedIds)
+            usedIds += trackId
+            audioTrackIds += trackId
+            result = result.copy(
+                tracks = result.tracks + NleTrack(
+                    id = trackId,
+                    type = NleTrackType.AUDIO,
+                    name = "Audio",
+                ),
+            )
+            targetTrackId = trackId
+        }
+        val audioClipId = freshId("${clip.id}-audio", usedIds)
+        usedIds += audioClipId
+        val linkGroupId = clip.linkGroupId ?: freshId("link-${clip.id}", usedIds).also {
+            usedIds += it
+        }
+        val videoClip = clip.copy(audioEnabled = false, linkGroupId = linkGroupId)
+        val audioClip = clip.copy(
+            id = audioClipId,
+            trackId = targetTrackId,
+            videoEnabled = false,
+            audioEnabled = true,
+            linkGroupId = linkGroupId,
+        )
+        result = result.copy(
+            clips = result.clips.flatMap { existing ->
+                if (existing.id == clip.id) listOf(videoClip, audioClip) else listOf(existing)
+            },
+        )
+    }
+    return result
+}
+
+fun NleProject.addTrack(type: NleTrackType): NleProject {
+    val baseName = if (type == NleTrackType.VIDEO) "Video" else "Audio"
+    val usedNames = tracks.mapTo(mutableSetOf(), NleTrack::name)
+    val name = if (baseName !in usedNames) {
+        baseName
+    } else {
+        var index = 2
+        while ("$baseName $index" in usedNames) index++
+        "$baseName $index"
+    }
+    return copy(
+        tracks = tracks + NleTrack(
+            id = nextId("track-${type.name.lowercase()}"),
+            type = type,
+            name = name,
+        ),
+    )
+}
+
+/** Removes a track and its clips; clips linked from other tracks are unlinked, not deleted. */
+fun NleProject.deleteTrack(trackId: String): NleProject {
+    if (track(trackId) == null) return this
+    val removed = clips.filter { it.trackId == trackId }
+    val removedGroups = removed.mapNotNull(NleClip::linkGroupId).toSet()
+    val remaining = clips
+        .filterNot { it.trackId == trackId }
+        .map { clip ->
+            if (clip.linkGroupId != null && clip.linkGroupId in removedGroups) {
+                clip.copy(linkGroupId = null)
+            } else {
+                clip
+            }
+        }
+    return copy(
+        tracks = tracks.filterNot { it.id == trackId },
+        clips = remaining,
+    )
+}
+
+/** Renames a track; blank names are ignored so the track header never becomes unreadable. */
+fun NleProject.renameTrack(trackId: String, name: String): NleProject {
+    val trimmed = name.trim()
+    if (trimmed.isEmpty() || track(trackId)?.name == trimmed) return this
+    return copy(tracks = tracks.map { if (it.id == trackId) it.copy(name = trimmed) else it })
+}
 
 fun NleProject.toggleTrackMuted(trackId: String): NleProject {
     if (track(trackId) == null) return this
