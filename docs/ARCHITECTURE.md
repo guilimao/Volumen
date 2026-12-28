@@ -125,6 +125,9 @@ Transformer 的 Composition 级，避免预览重复烧录，也避免选段边�
 使用 GifDrawable 按顺序解码帧、在对应输出帧时间合成活跃画布元素并保留帧时长，再通过
 FFmpeg `makeGif(List<File>)` 兼容导出 GIF。预览和导出都将零时长帧按 100ms 处理，并在解码前
 限制源 GIF 总帧数，避免帧炸弹导致内存耗尽。
+动图剪辑复用同一套 NLE 时间轴与长按菜单，但以 `NleProject` 为编辑真源并保持单视频轨、
+无音频、片段首尾相接；每次提交会压实片段顺序并把画布钳制到内容末尾，导出时通过
+`toGifSegments()` 转回现有 `GifFrameExporter` 段模型，因此不改变 GIF 的预览/编码管线。
 导出使用 image2 纳秒文件时间戳与末尾哨兵帧保留可变帧率，并限制帧数、像素和临时磁盘预算。
 内置 FFmpeg 对 GIF 输入只能输出首帧，因此“制作动图”处理单张 GIF 时也先经 `GifFrameExporter`
 按时间戳帧解码，再交给 `makeGif(List<File>)` 重新编码；GIF/APNG 的图像压缩/转码只取首帧。

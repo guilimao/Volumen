@@ -50,6 +50,7 @@
 - `NleWorkspaceLayoutTest`：验证剪辑工作台横屏双栏布局、时间轴可用高度、
   预览/时间轴/属性面板互不遮挡、导出面板替代属性面板、超短屏滚动布局，以及真实时间轴在横屏布局中的渲染。
 - `NleCompositionTest`：验证多条 sequence、gap、源区间、变速、音视频开关与画布效果。
+- `NleGifTimelineTest`：验证 GIF 单轨/单源/首尾相接约束、压实与画布钳制、重排/裁剪/变速/拖动，以及片段导出画布平移。
 - `MediaClipImporterTest`：验证视频/音频 content URI 导入、元数据、缓存副本与清理。
 - `MediaCanvasRendererTest`：验证透明画布、画笔/矩形/椭圆/文字像素、边界与拖动限制。
 - `MediaCanvasEditorTest`：验证画笔滑动、擦除点击和文字落点等 Compose 触摸交互。

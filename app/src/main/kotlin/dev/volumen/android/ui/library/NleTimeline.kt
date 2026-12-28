@@ -635,7 +635,7 @@ private fun NleProject.hasOverlap(
 private fun NleProject.trackEndMs(trackId: String): Long =
     clips.filter { it.trackId == trackId }.maxOfOrNull(NleClip::timelineEndMs) ?: 0L
 
-private fun NleProject.allIds(): Set<String> = buildSet {
+internal fun NleProject.allIds(): Set<String> = buildSet {
     addAll(sources.map(NleMediaSource::id))
     addAll(tracks.map(NleTrack::id))
     addAll(clips.map(NleClip::id))
@@ -643,7 +643,7 @@ private fun NleProject.allIds(): Set<String> = buildSet {
     addAll(clips.mapNotNull(NleClip::linkGroupId))
 }
 
-private fun NleProject.nextId(prefix: String): String = freshId(prefix, allIds())
+internal fun NleProject.nextId(prefix: String): String = freshId(prefix, allIds())
 
 private fun freshId(prefix: String, usedIds: Set<String>): String {
     if (prefix !in usedIds) return prefix

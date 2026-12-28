@@ -10,7 +10,6 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitHorizontalTouchSlopOrCancellation
 import androidx.compose.foundation.gestures.awaitTouchSlopOrCancellation
 import androidx.compose.foundation.gestures.drag
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.horizontalDrag
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.gestures.scrollBy
@@ -67,6 +66,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
+import dev.volumen.model.MediaKind
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -157,6 +157,9 @@ internal fun NleTimeline(
     onAddAudioTrack: () -> Unit,
     onRequestRenameTrack: (String) -> Unit,
     onRequestDeleteTrack: (String) -> Unit,
+    onSplitSelected: () -> Unit = {},
+    onMoveSelectedClipBy: (Int) -> Unit = {},
+    onExportSelectedClip: () -> Unit = {},
     onScrubbingChanged: (Boolean) -> Unit = {},
     onViewportWidthChanged: (Dp) -> Unit = {},
     compact: Boolean = false,
@@ -372,7 +375,22 @@ internal fun NleTimeline(
         group.size == 1 && project.canSeparateClipAudioVideo(group.single().id)
     }
     val canUnlink = project.clips.any { it.id in state.selectedClipIds && it.linkGroupId != null }
+    val isGif = state.source?.kind == MediaKind.GIF
+    val sortedClips = project.clips.sortedBy { it.timelineStartMs }
+    val singleSelectedClip = selectedGroups.singleOrNull()?.singleOrNull()
+    val singleSelectedIndex = singleSelectedClip
+        ?.let { clip -> sortedClips.indexOfFirst { it.id == clip.id } }
+        ?: -1
     val clipMenuActions = buildList {
+        if (isGif) {
+            add(
+                NleMenuAction(
+                    label = "在播放头分割",
+                    enabled = state.canSplitSelected,
+                    onClick = onSplitSelected,
+                ),
+            )
+        }
         add(
             NleMenuAction(
                 label = "复制",
@@ -380,20 +398,39 @@ internal fun NleTimeline(
                 onClick = onDuplicateSelected,
             ),
         )
-        add(
-            NleMenuAction(
-                label = "分离音视频",
-                enabled = canSeparate,
-                onClick = onSeparateSelected,
-            ),
-        )
-        add(
-            NleMenuAction(
-                label = "取消链接",
-                enabled = canUnlink,
-                onClick = onUnlinkSelected,
-            ),
-        )
+        if (isGif) {
+            add(
+                NleMenuAction(
+                    label = "前移",
+                    enabled = singleSelectedClip != null && singleSelectedIndex > 0,
+                    onClick = { onMoveSelectedClipBy(-1) },
+                ),
+            )
+            add(
+                NleMenuAction(
+                    label = "后移",
+                    enabled = singleSelectedClip != null &&
+                        singleSelectedIndex >= 0 &&
+                        singleSelectedIndex < sortedClips.lastIndex,
+                    onClick = { onMoveSelectedClipBy(1) },
+                ),
+            )
+        } else {
+            add(
+                NleMenuAction(
+                    label = "分离音视频",
+                    enabled = canSeparate,
+                    onClick = onSeparateSelected,
+                ),
+            )
+            add(
+                NleMenuAction(
+                    label = "取消链接",
+                    enabled = canUnlink,
+                    onClick = onUnlinkSelected,
+                ),
+            )
+        }
         add(
             NleMenuAction(
                 label = "变速…",
@@ -408,6 +445,15 @@ internal fun NleTimeline(
                 onClick = onRequestTrimPanel,
             ),
         )
+        if (isGif) {
+            add(
+                NleMenuAction(
+                    label = "导出此片段",
+                    enabled = singleSelectedClip != null,
+                    onClick = onExportSelectedClip,
+                ),
+            )
+        }
         add(
             NleMenuAction(
                 label = "删除",
@@ -474,10 +520,14 @@ internal fun NleTimeline(
                 } else {
                     " · 已选 ${state.selectedClipIds.size}"
                 }
+                val gifHint = if (isGif) " · 自动首尾相接" else ""
                 Text(
-                    "${project.clips.size} 片段$selectionLabel · ${formatTrimTime(project.durationMs)}",
+                    "${project.clips.size} 片段$selectionLabel · " +
+                        "${formatTrimTime(project.durationMs)}$gifHint",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
@@ -517,49 +567,58 @@ internal fun NleTimeline(
                                 onSelect = { onSelectTrack(track.id) },
                                 onLongPress = { onSelectTrack(track.id) },
                                 menuActions = buildList {
-                                    add(
-                                        NleMenuAction(
-                                            label = "新增视频轨",
-                                            enabled = videoTrackCount < NLE_MAX_TRACKS_PER_TYPE,
-                                            onClick = onAddVideoTrack,
-                                        ),
-                                    )
-                                    add(
-                                        NleMenuAction(
-                                            label = "新增音频轨",
-                                            enabled = audioTrackCount < NLE_MAX_TRACKS_PER_TYPE,
-                                            onClick = onAddAudioTrack,
-                                        ),
-                                    )
-                                    add(
-                                        NleMenuAction(
-                                            label = if (track.muted) "取消静音轨道" else "静音轨道",
-                                            onClick = { onToggleTrackMuted(track.id) },
-                                        ),
-                                    )
-                                    if (track.type == NleTrackType.VIDEO) {
+                                    if (isGif) {
                                         add(
                                             NleMenuAction(
-                                                label = if (track.hidden) "显示轨道" else "隐藏轨道",
-                                                onClick = { onToggleTrackHidden(track.id) },
+                                                label = "重命名轨道",
+                                                onClick = { onRequestRenameTrack(track.id) },
+                                            ),
+                                        )
+                                    } else {
+                                        add(
+                                            NleMenuAction(
+                                                label = "新增视频轨",
+                                                enabled = videoTrackCount < NLE_MAX_TRACKS_PER_TYPE,
+                                                onClick = onAddVideoTrack,
+                                            ),
+                                        )
+                                        add(
+                                            NleMenuAction(
+                                                label = "新增音频轨",
+                                                enabled = audioTrackCount < NLE_MAX_TRACKS_PER_TYPE,
+                                                onClick = onAddAudioTrack,
+                                            ),
+                                        )
+                                        add(
+                                            NleMenuAction(
+                                                label = if (track.muted) "取消静音轨道" else "静音轨道",
+                                                onClick = { onToggleTrackMuted(track.id) },
+                                            ),
+                                        )
+                                        if (track.type == NleTrackType.VIDEO) {
+                                            add(
+                                                NleMenuAction(
+                                                    label = if (track.hidden) "显示轨道" else "隐藏轨道",
+                                                    onClick = { onToggleTrackHidden(track.id) },
+                                                ),
+                                            )
+                                        }
+                                        add(
+                                            NleMenuAction(
+                                                label = "重命名轨道",
+                                                onClick = { onRequestRenameTrack(track.id) },
+                                            ),
+                                        )
+                                        add(
+                                            NleMenuAction(
+                                                label = "删除轨道",
+                                                enabled = !(track.type == NleTrackType.VIDEO &&
+                                                    videoTrackCount <= 1),
+                                                destructive = true,
+                                                onClick = { onRequestDeleteTrack(track.id) },
                                             ),
                                         )
                                     }
-                                    add(
-                                        NleMenuAction(
-                                            label = "重命名轨道",
-                                            onClick = { onRequestRenameTrack(track.id) },
-                                        ),
-                                    )
-                                    add(
-                                        NleMenuAction(
-                                            label = "删除轨道",
-                                            enabled = !(track.type == NleTrackType.VIDEO &&
-                                                videoTrackCount <= 1),
-                                            destructive = true,
-                                            onClick = { onRequestDeleteTrack(track.id) },
-                                        ),
-                                    )
                                 },
                                 modifier = Modifier.height(trackHeight),
                             )
@@ -994,7 +1053,7 @@ private fun NleClipTrackRow(
         modifier = modifier
             .fillMaxWidth()
             .pointerInput(onClearClipSelection) {
-                detectTapGestures(onTap = { onClearClipSelection() })
+                detectNleBackgroundTap(onTap = onClearClipSelection)
             }
             .background(rowColor)
             .border(
@@ -1280,7 +1339,7 @@ private fun NleCanvasTrackRow(
         modifier = modifier
             .fillMaxWidth()
             .pointerInput(onClearClipSelection) {
-                detectTapGestures(onTap = { onClearClipSelection() })
+                detectNleBackgroundTap(onTap = onClearClipSelection)
             }
             .background(
                 if (emphasized) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.2f)
@@ -1565,5 +1624,32 @@ private suspend fun PointerInputScope.detectNleHorizontalDragGestures(
         } finally {
             if (completed) onEnd(total) else onCancel()
         }
+    }
+}
+
+/**
+ * Clears selection only when a tap reaches the row without being consumed by a clip or trim
+ * handle. This observer never consumes events, so it cannot steal drags from children.
+ */
+private suspend fun PointerInputScope.detectNleBackgroundTap(onTap: () -> Unit) {
+    awaitEachGesture {
+        val down = awaitFirstDown(requireUnconsumed = false)
+        if (down.isConsumed) return@awaitEachGesture
+        var last = down.position
+        var travel = 0f
+        var completedTap = false
+        while (true) {
+            val event = awaitPointerEvent()
+            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+            if (!change.pressed) {
+                completedTap = !change.isConsumed
+                break
+            }
+            val delta = change.position - last
+            last = change.position
+            travel += delta.getDistance()
+            if (change.isConsumed || travel > viewConfiguration.touchSlop) break
+        }
+        if (completedTap) onTap()
     }
 }

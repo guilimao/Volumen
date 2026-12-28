@@ -158,7 +158,7 @@ fun MediaTrimEditorDialog(
         onDismiss()
     }
 
-    if (state.project != null && state.source?.kind == MediaKind.VIDEO) {
+    if (task.request.mediaKind == MediaKind.VIDEO || task.request.mediaKind == MediaKind.GIF) {
         Dialog(
             onDismissRequest = closeEditor,
             properties = DialogProperties(
@@ -666,7 +666,7 @@ private fun TrimPreview(
 }
 
 @Composable
-private fun GifTrimPreview(state: MediaTrimEditorState) {
+internal fun GifTrimPreview(state: MediaTrimEditorState) {
     val context = LocalContext.current
     val uri = state.source?.output?.uri.orEmpty()
     var drawable by remember(uri) { mutableStateOf<GifDrawable?>(null) }
@@ -775,7 +775,11 @@ private fun GifTrimPreview(state: MediaTrimEditorState) {
         }
     }
 
-    val sourcePositionMs = trimTimelinePositionAt(state.segments, state.playheadTimelineMs)
+    val previewSegments = state.project
+        ?.takeIf { state.source?.kind == MediaKind.GIF }
+        ?.toGifSegments()
+        ?: state.segments
+    val sourcePositionMs = trimTimelinePositionAt(previewSegments, state.playheadTimelineMs)
         ?.sourcePositionMs ?: 0L
     val frameIndex = frameEnds?.let { ends ->
         if (ends.isEmpty()) 0 else ends.indices.firstOrNull { sourcePositionMs < ends[it] } ?: ends.lastIndex

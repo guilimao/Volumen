@@ -39,6 +39,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Redo
 import androidx.compose.material.icons.automirrored.filled.Undo
@@ -108,7 +109,9 @@ import androidx.compose.ui.window.PopupProperties
 import androidx.media3.transformer.CompositionPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import dev.volumen.model.MediaKind
 import java.util.Locale
+import kotlin.math.ceil
 import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.roundToInt
@@ -128,7 +131,7 @@ private const val NLE_FRAME_STEP_MS = 40L
 
 private enum class NleFloatingPanel { SPEED, TRIM }
 
-/** Full-screen, portrait-first video NLE. GIF editing intentionally stays on the legacy screen. */
+/** Full-screen, portrait-first NLE shared by video and animated GIF editing. */
 @Composable
 fun NleEditorScreen(
     state: MediaTrimEditorState,
@@ -341,7 +344,11 @@ private fun NleEditorContent(
                 enabled = state.ready && !export.running && !state.importing,
                 onDismiss = { floatingPanel = null },
                 onApply = { startMs, endMs ->
-                    viewModel.setSelectedClipTimelineRange(startMs, endMs)
+                    if (state.source?.kind == MediaKind.GIF) {
+                        viewModel.setSelectedClipSourceRange(startMs, endMs)
+                    } else {
+                        viewModel.setSelectedClipTimelineRange(startMs, endMs)
+                    }
                     floatingPanel = null
                 },
             )
@@ -474,6 +481,7 @@ private fun NleWorkspace(
                     onZoomChange = onZoomChange,
                     onFitZoom = onFitZoom,
                     onImport = onImport,
+                    onAddGifSegment = viewModel::addGifSegment,
                 )
             }
         },
@@ -515,6 +523,9 @@ private fun NleWorkspace(
                 onAddAudioTrack = { viewModel.addTrack(NleTrackType.AUDIO) },
                 onRequestRenameTrack = onRequestRenameTrack,
                 onRequestDeleteTrack = onRequestDeleteTrack,
+                onSplitSelected = viewModel::splitSelectedClip,
+                onMoveSelectedClipBy = viewModel::moveSelectedClipBy,
+                onExportSelectedClip = viewModel::exportSelectedClip,
                 onScrubbingChanged = viewModel::onScrubbingChanged,
                 onViewportWidthChanged = onTimelineViewportWidthChanged,
                 compact = compact,
@@ -554,7 +565,13 @@ private fun NleWorkspace(
                     export = export,
                     onExport = viewModel::retryExport,
                     onCancel = viewModel::cancelExport,
-                    onOpen = { openNleResult(context, export.outputUri) },
+                    onOpen = {
+                        openNleResult(
+                            context = context,
+                            uriString = export.outputUri,
+                            isGif = state.source?.kind == MediaKind.GIF,
+                        )
+                    },
                     onDismiss = onDismissExportPanel,
                     compact = compact,
                     modifier = Modifier.fillMaxWidth(),
@@ -596,7 +613,9 @@ private fun NleActionStrip(
                 if (showTitle) {
                     Text(
                         text = state.source?.output?.name?.ifBlank { "未命名项目" }.orEmpty()
-                            .ifBlank { "多轨剪辑" },
+                            .ifBlank {
+                                if (state.source?.kind == MediaKind.GIF) "GIF 剪辑" else "多轨剪辑"
+                            },
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
@@ -883,18 +902,22 @@ private fun NlePreview(
                 .clip(RoundedCornerShape(12.dp))
                 .background(Color.Black),
         ) {
-            AndroidView(
-                modifier = Modifier.fillMaxSize(),
-                factory = { context ->
-                    PlayerView(context).apply {
-                        useController = false
-                        resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-                        setShutterBackgroundColor(android.graphics.Color.BLACK)
-                    }
-                },
-                update = { view -> view.player = player },
-                onRelease = { view -> view.player = null },
-            )
+            if (state.source?.kind == MediaKind.GIF) {
+                GifTrimPreview(state = state)
+            } else {
+                AndroidView(
+                    modifier = Modifier.fillMaxSize(),
+                    factory = { context ->
+                        PlayerView(context).apply {
+                            useController = false
+                            resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                            setShutterBackgroundColor(android.graphics.Color.BLACK)
+                        }
+                    },
+                    update = { view -> view.player = player },
+                    onRelease = { view -> view.player = null },
+                )
+            }
             MediaCanvasDrawingLayer(
                 state = state,
                 enabled = enabled,
@@ -906,7 +929,10 @@ private fun NlePreview(
                 onEndEdit = viewModel::endCanvasEdit,
                 onAddTextAt = onAddTextAt,
             )
-            if (!state.previewReady && state.previewError == null) {
+            if (!state.previewReady &&
+                state.previewError == null &&
+                state.source?.kind != MediaKind.GIF
+            ) {
                 CircularProgressIndicator(
                     modifier = Modifier.align(Alignment.Center),
                     color = NlePrimary,
@@ -1095,22 +1121,46 @@ private fun NleTimelineToolbar(
     onZoomChange: (Float) -> Unit,
     onFitZoom: () -> Unit,
     onImport: () -> Unit,
+    onAddGifSegment: () -> Unit,
 ) {
+    val isGif = state.source?.kind == MediaKind.GIF
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .horizontalScroll(rememberScrollState()),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        IconButton(
-            onClick = onImport,
-            enabled = enabled && !state.importing,
-            modifier = Modifier.size(42.dp).testTag("nle-import-button"),
-        ) {
-            if (state.importing) {
-                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = NlePrimary)
-            } else {
-                Icon(Icons.Default.FileUpload, contentDescription = "导入片段", modifier = Modifier.size(20.dp))
+        if (isGif) {
+            IconButton(
+                onClick = onAddGifSegment,
+                enabled = enabled,
+                modifier = Modifier.size(42.dp).testTag("nle-add-gif-segment"),
+            ) {
+                Icon(
+                    Icons.Default.Add,
+                    contentDescription = "添加选段",
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+        } else {
+            IconButton(
+                onClick = onImport,
+                enabled = enabled && !state.importing,
+                modifier = Modifier.size(42.dp).testTag("nle-import-button"),
+            ) {
+                if (state.importing) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = NlePrimary,
+                    )
+                } else {
+                    Icon(
+                        Icons.Default.FileUpload,
+                        contentDescription = "导入片段",
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
             }
         }
         IconButton(
@@ -1265,11 +1315,19 @@ private fun NleTrimPanel(
         LaunchedEffect(Unit) { onDismiss() }
         return
     }
-    var startText by remember(clip.id, clip.timelineStartMs) {
-        mutableStateOf(formatNleSeconds(clip.timelineStartMs))
+    val sourceMode = state.source?.kind == MediaKind.GIF
+    val startValue = if (sourceMode) clip.sourceStartMs else clip.timelineStartMs
+    val endValue = if (sourceMode) clip.sourceEndMs else clip.timelineEndMs
+    val minimumDurationMs = if (sourceMode) {
+        ceil(NLE_MIN_CLIP_DURATION_MS * clip.speed.toDouble()).toLong()
+    } else {
+        NLE_MIN_CLIP_DURATION_MS
     }
-    var endText by remember(clip.id, clip.timelineEndMs) {
-        mutableStateOf(formatNleSeconds(clip.timelineEndMs))
+    var startText by remember(clip.id, startValue) {
+        mutableStateOf(formatNleSeconds(startValue))
+    }
+    var endText by remember(clip.id, endValue) {
+        mutableStateOf(formatNleSeconds(endValue))
     }
     var error by remember(clip.id) { mutableStateOf<String?>(null) }
     Popup(
@@ -1292,7 +1350,7 @@ private fun NleTrimPanel(
                 ) {
                     Text("精确裁剪", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "时间轴起点 / 终点（秒）",
+                        if (sourceMode) "源媒体起点 / 终点（秒）" else "时间轴起点 / 终点（秒）",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -1302,7 +1360,7 @@ private fun NleTrimPanel(
                             startText = it
                             error = null
                         },
-                        label = { Text("起点") },
+                        label = { Text(if (sourceMode) "源起点" else "起点") },
                         singleLine = true,
                         enabled = enabled,
                         modifier = Modifier.fillMaxWidth(),
@@ -1313,7 +1371,7 @@ private fun NleTrimPanel(
                             endText = it
                             error = null
                         },
-                        label = { Text("终点") },
+                        label = { Text(if (sourceMode) "源终点" else "终点") },
                         singleLine = true,
                         enabled = enabled,
                         modifier = Modifier.fillMaxWidth(),
@@ -1337,8 +1395,8 @@ private fun NleTrimPanel(
                                 when {
                                     startMs == null || endMs == null ->
                                         error = "请输入有效的时间（秒）"
-                                    endMs - startMs < NLE_MIN_CLIP_DURATION_MS ->
-                                        error = "片段时长至少需要 ${NLE_MIN_CLIP_DURATION_MS} ms"
+                                    endMs - startMs < minimumDurationMs ->
+                                        error = "区间至少需要 $minimumDurationMs ms"
                                     else -> onApply(startMs, endMs)
                                 }
                             },
@@ -1516,7 +1574,7 @@ private fun NleExportPanel(
                 }
                 export.phase == MediaTrimPhase.COMPLETED -> {
                     Text(
-                        export.outputName ?: "视频已保存",
+                        export.outputName ?: "已保存到媒体库",
                         style = MaterialTheme.typography.bodyMedium,
                         maxLines = 2,
                     )
@@ -1681,12 +1739,12 @@ private fun nleColorScheme(): ColorScheme = darkColorScheme(
     onErrorContainer = Color(0xFFFFDAD6),
 )
 
-private fun openNleResult(context: Context, uriString: String?) {
+private fun openNleResult(context: Context, uriString: String?, isGif: Boolean) {
     val uri = uriString?.let(Uri::parse) ?: return
     runCatching {
         context.startActivity(
             Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, "video/mp4")
+                setDataAndType(uri, if (isGif) "image/gif" else "video/mp4")
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             },
         )

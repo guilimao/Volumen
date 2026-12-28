@@ -148,6 +148,9 @@ class MediaTrimViewModel @Inject constructor(
     private fun editingLocked(): Boolean =
         mutableState.value.importing || repository.state.value.running
 
+    private fun isGif(): Boolean =
+        mutableState.value.source?.kind == MediaKind.GIF
+
     fun load(task: DownloadTask, output: DownloadOutput) {
         attached = true
         val key = "${task.id}\n${output.name}\n${output.uri}"
@@ -195,31 +198,36 @@ class MediaTrimViewModel @Inject constructor(
                     sourceStartMs = 0,
                     sourceEndMs = durationMs,
                 )
-                val project = if (source.kind == MediaKind.VIDEO) {
+                val project = if (source.kind == MediaKind.VIDEO || source.kind == MediaKind.GIF) {
+                    val isGif = source.kind == MediaKind.GIF
                     nleProjectForSource(
                         NleMediaSource(
                             id = "base",
                             name = output.name,
                             uri = source.output.uri,
-                            mime = "video/*",
+                            mime = if (isGif) "image/gif" else "video/*",
                             durationMs = durationMs,
                             width = source.width,
                             height = source.height,
                             hasVideo = true,
-                            hasAudio = source.hasAudio,
-                            channelCount = source.channelCount,
+                            hasAudio = !isGif && source.hasAudio,
+                            channelCount = if (isGif) 0 else source.channelCount,
                         ),
                     )
                 } else {
                     null
                 }
+                val gifSegments = project
+                    ?.takeIf { source.kind == MediaKind.GIF }
+                    ?.toGifSegments()
+                    .orEmpty()
                 mutableState.value = MediaTrimEditorState(
                     loading = false,
                     ready = true,
                     source = source,
                     durationMs = durationMs,
-                    segments = listOf(initialSegment),
-                    selectedSegmentId = initialSegment.id,
+                    segments = gifSegments.ifEmpty { listOf(initialSegment) },
+                    selectedSegmentId = gifSegments.firstOrNull()?.id ?: initialSegment.id,
                     width = source.width,
                     height = source.height,
                     fps = source.fps,
@@ -326,6 +334,10 @@ class MediaTrimViewModel @Inject constructor(
     fun importClips(uris: List<Uri>) {
         val current = mutableState.value
         if (current.project == null || current.importing || repository.state.value.running) return
+        if (isGif()) {
+            mutableState.update { it.copy(notice = "GIF 编辑器不支持导入片段") }
+            return
+        }
         val loadKey = loadedKey
         val importTrackId = current.selectedTrackId
         val importPlayheadMs = current.playheadTimelineMs
@@ -377,6 +389,10 @@ class MediaTrimViewModel @Inject constructor(
 
     fun addTrack(type: NleTrackType) {
         if (editingLocked()) return
+        if (isGif()) {
+            mutableState.update { it.copy(notice = "GIF 编辑器只支持一条视频轨") }
+            return
+        }
         val project = mutableState.value.project ?: return
         if (project.tracks.count { it.type == type } >= NLE_MAX_TRACKS_PER_TYPE) {
             mutableState.update {
@@ -392,6 +408,10 @@ class MediaTrimViewModel @Inject constructor(
 
     fun deleteTrack(trackId: String) {
         if (editingLocked()) return
+        if (isGif()) {
+            mutableState.update { it.copy(notice = "GIF 编辑器不支持删除轨道") }
+            return
+        }
         val project = mutableState.value.project ?: return
         val track = project.track(trackId) ?: return
         if (track.type == NleTrackType.VIDEO &&
@@ -437,18 +457,38 @@ class MediaTrimViewModel @Inject constructor(
     ) {
         if (editingLocked()) return
         val project = mutableState.value.project ?: return
+        if (isGif()) {
+            updateProject(project.shiftGifClips(selectedClipIds, deltaMs))
+            return
+        }
         updateProject(project.moveClips(selectedClipIds, primaryClipId, deltaMs, trackId))
     }
 
     fun trimClipStart(clipId: String, timelineStartMs: Long) {
         if (editingLocked()) return
         val project = mutableState.value.project ?: return
+        if (isGif()) {
+            val clip = project.clip(clipId) ?: return
+            val deltaMs = timelineStartMs - clip.timelineStartMs
+            val sourceDelta = (deltaMs * clip.speed).roundToLong()
+            val updated = project.trimGifClipStart(clipId, clip.sourceStartMs + sourceDelta)
+            if (updated != project) updateProject(updated)
+            return
+        }
         updateProject(project.trimClipStart(clipId, timelineStartMs))
     }
 
     fun trimClipEnd(clipId: String, timelineEndMs: Long) {
         if (editingLocked()) return
         val project = mutableState.value.project ?: return
+        if (isGif()) {
+            val clip = project.clip(clipId) ?: return
+            val deltaMs = timelineEndMs - clip.timelineEndMs
+            val sourceDelta = (deltaMs * clip.speed).roundToLong()
+            val updated = project.trimGifClipEnd(clipId, clip.sourceEndMs + sourceDelta)
+            if (updated != project) updateProject(updated)
+            return
+        }
         updateProject(project.trimClipEnd(clipId, timelineEndMs))
     }
 
@@ -457,6 +497,11 @@ class MediaTrimViewModel @Inject constructor(
         val project = mutableState.value.project ?: return
         if (!speed.isFinite() || speed !in MEDIA_TRIM_MIN_SPEED..MEDIA_TRIM_MAX_SPEED) {
             mutableState.update { it.copy(notice = "变速范围仅支持 0.25× – 4×") }
+            return
+        }
+        if (isGif()) {
+            val updated = project.setGifClipsSpeed(setOf(clipId), speed)
+            if (updated != project) updateProject(updated)
             return
         }
         val target = project.clip(clipId) ?: return
@@ -498,6 +543,11 @@ class MediaTrimViewModel @Inject constructor(
         }
         val selected = current.selectedClipIds
         if (selected.isEmpty()) return
+        if (isGif()) {
+            val updated = project.setGifClipsSpeed(selected, speed)
+            if (updated != project) updateProject(updated)
+            return
+        }
         val expanded = project.expandClipSelection(selected)
         if (expanded.all { project.clip(it)?.speed == speed }) return
         val updated = project.setClipsSpeed(selected, speed)
@@ -560,6 +610,12 @@ class MediaTrimViewModel @Inject constructor(
         val current = mutableState.value
         val project = current.project ?: return
         if (current.selectedClipIds.isEmpty()) return
+        if (isGif() &&
+            project.expandClipSelection(current.selectedClipIds).size >= project.clips.size
+        ) {
+            mutableState.update { it.copy(notice = "GIF 至少保留一个片段") }
+            return
+        }
         val updated = project.deleteClips(current.selectedClipIds)
         if (updated == project) return
         updateProject(updated)
@@ -568,6 +624,10 @@ class MediaTrimViewModel @Inject constructor(
 
     fun separateSelectedClipAudioVideo() {
         if (editingLocked()) return
+        if (isGif()) {
+            mutableState.update { it.copy(notice = "GIF 没有音轨，无法分离音视频") }
+            return
+        }
         val current = mutableState.value
         val project = current.project ?: return
         val groups = project.selectedClipGroups(current.selectedClipIds)
@@ -598,6 +658,7 @@ class MediaTrimViewModel @Inject constructor(
 
     fun unlinkSelectedClips() {
         if (editingLocked()) return
+        if (isGif()) return
         val current = mutableState.value
         val project = current.project ?: return
         val updated = project.unlinkClips(current.selectedClipIds)
@@ -608,6 +669,10 @@ class MediaTrimViewModel @Inject constructor(
 
     fun setSelectedClipTimelineRange(startMs: Long, endMs: Long) {
         if (editingLocked()) return
+        if (isGif()) {
+            mutableState.update { it.copy(notice = "GIF 请使用源区间精确裁剪") }
+            return
+        }
         val current = mutableState.value
         val project = current.project ?: return
         val group = project.selectedClipGroups(current.selectedClipIds).singleOrNull() ?: return
@@ -640,8 +705,83 @@ class MediaTrimViewModel @Inject constructor(
         if (updated != project) updateProject(updated)
     }
 
+    fun setSelectedClipSourceRange(startMs: Long, endMs: Long) {
+        if (editingLocked() || !isGif()) return
+        val current = mutableState.value
+        val project = current.project ?: return
+        val clip = project.selectedClipGroups(current.selectedClipIds)
+            .singleOrNull()
+            ?.singleOrNull()
+            ?: return
+        if (startMs < 0L || endMs <= startMs) {
+            mutableState.update { it.copy(notice = "源区间无效") }
+            return
+        }
+        val updated = project.setGifClipSourceRange(clip.id, startMs, endMs)
+        if (updated == project) {
+            mutableState.update {
+                it.copy(notice = "无法调整源区间：请检查源时长和最小片段限制")
+            }
+            return
+        }
+        updateProject(updated)
+    }
+
+    fun addGifSegment() {
+        if (editingLocked() || !isGif()) return
+        val current = mutableState.value
+        val project = current.project ?: return
+        val source = project.sources.singleOrNull() ?: return
+        val segments = project.toGifSegments()
+        val uncovered = segments.firstUncoveredTrimRange(source.durationMs)
+        val selected = project.selectedClipGroups(current.selectedClipIds)
+            .singleOrNull()
+            ?.singleOrNull()
+        val range = uncovered ?: selected?.let { clip ->
+            val afterSelectionMs = clip.sourceEndMs + 1_000L
+            when {
+                source.durationMs - afterSelectionMs >= MEDIA_TRIM_MIN_SEGMENT_MS ->
+                    afterSelectionMs to source.durationMs
+                source.durationMs - clip.sourceEndMs >= MEDIA_TRIM_MIN_SEGMENT_MS ->
+                    clip.sourceEndMs to source.durationMs
+                else -> clip.sourceStartMs to clip.sourceEndMs
+            }
+        } ?: (0L to source.durationMs)
+        val updated = project.addGifClip(source.id, range.first, range.second)
+        if (updated == project) return
+        val newClipId = updated.clips.lastOrNull { it.sourceId == source.id }?.id
+        updateProject(updated)
+        mutableState.update {
+            it.copy(
+                selectedClipIds = newClipId?.let(::setOf) ?: it.selectedClipIds,
+                notice = if (uncovered != null) {
+                    "已添加未覆盖区间，可继续精细裁剪"
+                } else {
+                    "源片已完整覆盖，已添加可复制的选段"
+                },
+            )
+        }
+    }
+
+    fun moveSelectedClipBy(offset: Int) {
+        if (editingLocked() || !isGif()) return
+        val current = mutableState.value
+        val project = current.project ?: return
+        val clip = project.selectedClipGroups(current.selectedClipIds)
+            .singleOrNull()
+            ?.singleOrNull()
+            ?: return
+        val updated = project.reorderGifClip(clip.id, offset)
+        if (updated == project) return
+        updateProject(updated)
+        mutableState.update {
+            it.copy(selectedClipIds = setOf(clip.id), notice = "已调整片段顺序")
+        }
+    }
+
     fun toggleSelectedTrackMuted() {
         if (editingLocked()) return
+        if (isGif()) return
         val trackId = mutableState.value.selectedTrackId ?: return
         val project = mutableState.value.project ?: return
         updateProject(project.toggleTrackMuted(trackId))
@@ -649,12 +789,14 @@ class MediaTrimViewModel @Inject constructor(
 
     fun toggleTrackMuted(trackId: String) {
         if (editingLocked()) return
+        if (isGif()) return
         val project = mutableState.value.project ?: return
         updateProject(project.toggleTrackMuted(trackId))
     }
 
     fun toggleSelectedTrackHidden() {
         if (editingLocked()) return
+        if (isGif()) return
         val trackId = mutableState.value.selectedTrackId ?: return
         val project = mutableState.value.project ?: return
         updateProject(project.toggleTrackHidden(trackId))
@@ -662,6 +804,7 @@ class MediaTrimViewModel @Inject constructor(
 
     fun toggleTrackHidden(trackId: String) {
         if (editingLocked()) return
+        if (isGif()) return
         val project = mutableState.value.project ?: return
         updateProject(project.toggleTrackHidden(trackId))
     }
@@ -1012,6 +1155,21 @@ class MediaTrimViewModel @Inject constructor(
         }
         val task = sourceTask ?: return
         pausePreview()
+        if (source.kind == MediaKind.GIF) {
+            val project = current.project ?: return
+            project.gifTimelineIssue()?.let { issue ->
+                mutableState.update { it.copy(notice = issue) }
+                return
+            }
+            val request = MediaTrimRequest(
+                segments = project.toGifSegments(),
+                exportKind = MediaTrimExportKind.EDIT,
+                canvasItems = project.canvasItems,
+            )
+            lastExportRequest = request
+            repository.start(task, source.output, request)
+            return
+        }
         val canvasItems = normalizeCanvasItems(current.canvasItems, current.timelineDurationMs)
         val project = current.project?.copy(canvasItems = canvasItems)
         val request = MediaTrimRequest(
@@ -1026,6 +1184,49 @@ class MediaTrimViewModel @Inject constructor(
             source.output,
             request,
         )
+    }
+
+    /** Exports exactly one selected GIF clip with canvas layers shifted to the clip-local origin. */
+    fun exportSelectedClip() {
+        endCanvasEdit()
+        val current = mutableState.value
+        val source = current.source ?: return
+        if (!current.ready || editingLocked()) return
+        if (source.kind != MediaKind.GIF) {
+            mutableState.update { it.copy(notice = "仅 GIF 支持导出所选片段") }
+            return
+        }
+        val project = current.project ?: return
+        project.gifTimelineIssue()?.let { issue ->
+            mutableState.update { it.copy(notice = issue) }
+            return
+        }
+        val clip = project.selectedClipGroups(current.selectedClipIds)
+            .singleOrNull()
+            ?.singleOrNull()
+            ?: return
+        val task = sourceTask ?: return
+        pausePreview()
+        val canvasItems = shiftCanvasItemsForClip(
+            items = project.canvasItems,
+            clipStartMs = clip.timelineStartMs,
+            clipEndMs = clip.timelineEndMs,
+            outputDurationMs = clip.outputDurationMs,
+        )
+        val request = MediaTrimRequest(
+            segments = listOf(
+                TrimSegment(
+                    id = clip.id,
+                    sourceStartMs = clip.sourceStartMs,
+                    sourceEndMs = clip.sourceEndMs,
+                    speed = clip.speed,
+                ),
+            ),
+            exportKind = MediaTrimExportKind.CLIP,
+            canvasItems = canvasItems,
+        )
+        lastExportRequest = request
+        repository.start(task, source.output, request)
     }
 
     fun exportSegment(segmentId: String) {
@@ -1196,14 +1397,29 @@ class MediaTrimViewModel @Inject constructor(
     ) {
         val current = mutableState.value
         if (current.source == null) return
+        val isGif = current.source.kind == MediaKind.GIF
+        val contentEndMs = current.project?.videoContentEndMs() ?: 0L
+        val safeItems = if (isGif) {
+            items.mapNotNull { item ->
+                if (item.startMs >= contentEndMs) {
+                    null
+                } else {
+                    item.copy(endMs = item.endMs.coerceAtMost(contentEndMs))
+                }
+            }
+        } else {
+            items
+        }
         pausePreview()
         repository.clearResult()
         if (recordHistory) pushCanvasHistory(current.canvasItems)
-        val updatedProject = current.project?.copy(canvasItems = items)
+        val updatedProject = current.project
+            ?.copy(canvasItems = safeItems)
+            ?.let { if (isGif) it.normalizeGifProject() else it }
         mutableState.update {
             it.copy(
                 project = updatedProject ?: it.project,
-                canvasItems = items,
+                canvasItems = safeItems,
                 selectedCanvasItemId = selectedId,
                 canUndoCanvas = canvasUndoStack.isNotEmpty(),
                 canRedoCanvas = if (recordHistory) false else it.canRedoCanvas,
@@ -1221,14 +1437,29 @@ class MediaTrimViewModel @Inject constructor(
 
     private fun applyCanvasHistory(items: List<MediaCanvasItem>) {
         val current = mutableState.value
+        val isGif = current.source?.kind == MediaKind.GIF
+        val contentEndMs = current.project?.videoContentEndMs() ?: 0L
+        val safeItems = if (isGif) {
+            items.mapNotNull { item ->
+                if (item.startMs >= contentEndMs) {
+                    null
+                } else {
+                    item.copy(endMs = item.endMs.coerceAtMost(contentEndMs))
+                }
+            }
+        } else {
+            items
+        }
         repository.clearResult()
-        val updatedProject = current.project?.copy(canvasItems = items)
+        val updatedProject = current.project
+            ?.copy(canvasItems = safeItems)
+            ?.let { if (isGif) it.normalizeGifProject() else it }
         mutableState.update {
             it.copy(
                 project = updatedProject ?: it.project,
-                canvasItems = items,
+                canvasItems = safeItems,
                 selectedCanvasItemId = it.selectedCanvasItemId?.takeIf { selectedId ->
-                    items.any { item -> item.id == selectedId }
+                    safeItems.any { item -> item.id == selectedId }
                 },
                 canUndoCanvas = canvasUndoStack.isNotEmpty(),
                 canRedoCanvas = canvasRedoStack.isNotEmpty(),
@@ -1284,9 +1515,11 @@ class MediaTrimViewModel @Inject constructor(
         historySnapshot: NleProject? = null,
     ) {
         val current = mutableState.value
-        if (project == current.project) return
-        val canvasItems = current.canvasItems
-        val updatedProject = project.copy(canvasItems = canvasItems)
+        val isGif = current.source?.kind == MediaKind.GIF
+        val candidate = if (isGif) project.normalizeGifProject() else project
+        if (candidate == current.project) return
+        val canvasItems = if (isGif) candidate.canvasItems else current.canvasItems
+        val updatedProject = candidate.copy(canvasItems = canvasItems)
         val before = (historySnapshot ?: current.project)?.copy(canvasItems = canvasItems)
         if (before != null) pushProjectHistory(before)
         pausePreview()
