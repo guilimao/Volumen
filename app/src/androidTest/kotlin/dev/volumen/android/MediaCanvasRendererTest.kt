@@ -136,6 +136,46 @@ class MediaCanvasRendererTest {
     }
 
     @Test
+    fun textVisualBoundsHugTheGlyphsAndCanMoveToTheCanvasBottom() {
+        val item = MediaCanvasItem(
+            id = "title",
+            type = MediaCanvasType.TEXT,
+            startMs = 0,
+            endMs = 1_000,
+            color = Color.WHITE,
+            strokeWidth = 0.01f,
+            x = 0.1f,
+            y = 0.7f,
+            width = 0.7f,
+            height = 0.22f,
+            text = "HELLO",
+        )
+        val bounds = requireNotNull(MediaCanvasRenderer.visualBounds(item, width = 320, height = 180))
+        assertTrue(
+            "Text frame height ${bounds.bottom - bounds.top} should hug the glyphs, not the box",
+            bounds.bottom - bounds.top < item.height * 0.8f,
+        )
+        assertTrue(
+            "Text frame width ${bounds.right - bounds.left} should hug the glyphs",
+            bounds.right - bounds.left < item.width * 0.8f,
+        )
+
+        val moved = item.movedBy(0f, 1f, boundsOverride = bounds)
+        assertTrue("Text should move down", moved.y > item.y)
+        assertTrue(
+            "The layout box may extend below the canvas once the ink reaches the bottom",
+            moved.y + moved.height > 1f,
+        )
+        val movedBounds = requireNotNull(
+            MediaCanvasRenderer.visualBounds(moved, width = 320, height = 180),
+        )
+        assertTrue("Visible text must stay inside the canvas", movedBounds.bottom <= 1.001f)
+
+        val pinned = moved.movedBy(0f, 1f, boundsOverride = movedBounds)
+        assertEquals(moved.y, pinned.y, 0.0001f)
+    }
+
+    @Test
     fun overlayDrawsActiveTextAtTimelinePosition() {
         val item = MediaCanvasItem(
             id = "title",

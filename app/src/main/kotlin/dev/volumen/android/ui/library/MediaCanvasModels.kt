@@ -84,15 +84,30 @@ data class MediaCanvasItem(
      * Translates the layer and clamps the translation so its geometry remains inside the canvas.
      * Stroke caps may still extend to the canvas edge because [bounds] includes stroke width.
      */
-    fun movedBy(dx: Float, dy: Float): MediaCanvasItem {
+    fun movedBy(
+        dx: Float,
+        dy: Float,
+        boundsOverride: CanvasBounds? = null,
+    ): MediaCanvasItem {
         require(dx.isFinite() && dy.isFinite()) { "Canvas movement must be finite" }
         if (dx == 0f && dy == 0f) return this
 
-        val currentBounds = geometryBounds
+        val currentBounds = boundsOverride ?: geometryBounds
         val maxDx = (1f - currentBounds.right).coerceAtLeast(0f)
         val maxDy = (1f - currentBounds.bottom).coerceAtLeast(0f)
         val constrainedDx = dx.coerceIn(-currentBounds.left, maxDx)
         val constrainedDy = dy.coerceIn(-currentBounds.top, maxDy)
+
+        // Text uses its rendered ink bounds for movement. Its layout box may extend past the
+        // canvas edge while the visible glyphs stay inside, so it must not be clamped back to
+        // the box's original top-left/size.
+        if (type == MediaCanvasType.TEXT && boundsOverride != null) {
+            val maxStart = 1f - CANVAS_EDGE_TOLERANCE
+            return copy(
+                x = (x + constrainedDx).coerceIn(0f, maxStart),
+                y = (y + constrainedDy).coerceIn(0f, maxStart),
+            )
+        }
 
         return when (type) {
             MediaCanvasType.STROKE -> copy(
@@ -174,6 +189,10 @@ data class MediaCanvasItem(
     private fun requirePositiveNormalizedSize() {
         require(width > 0f && height > 0f) { "Canvas item $id needs positive width and height" }
         require(x < 1f && y < 1f) { "Canvas item $id must start inside the canvas" }
+        // Text boxes are wrapping/layout bounds. The selection border and dragging follow the
+        // rendered ink bounds, so a text layout box may extend past the canvas edge while the
+        // visible text itself stays inside.
+        if (type == MediaCanvasType.TEXT) return
         // A small tolerance avoids rejecting decimal values such as 0.2f + 0.8f because of
         // binary floating-point representation, while still rejecting meaningful overflow.
         val tolerance = 0.000001

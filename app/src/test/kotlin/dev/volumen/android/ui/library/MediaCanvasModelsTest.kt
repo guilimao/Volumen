@@ -91,4 +91,21 @@ class MediaCanvasModelsTest {
         assertEquals(1f, canvasTextFontSizePx(0f, 100), 0.0001f)
         assertTrue(canvasTextFontSizePx(100f, 3) < canvasTextFontSizePx(100f, 2))
     }
+
+    @Test
+    fun textLayoutBoxMayExtendBelowCanvasWhileItsStartStaysInside() {
+        val item = MediaCanvasItem(
+            id = "text",
+            type = MediaCanvasType.TEXT,
+            startMs = 0L,
+            endMs = 1_000L,
+            x = 0.1f,
+            y = 0.9f,
+            width = 0.7f,
+            height = 0.22f,
+            text = "HELLO",
+        )
+        assertTrue(item.y + item.height > 1f)
+        assertTrue(item.x in 0f..1f && item.y in 0f..1f)
+    }
 }

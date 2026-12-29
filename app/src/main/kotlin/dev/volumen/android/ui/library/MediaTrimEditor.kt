@@ -94,13 +94,10 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.zIndex
 import androidx.activity.compose.BackHandler
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.media3.ui.AspectRatioFrameLayout
-import androidx.media3.ui.PlayerView
 import androidx.media3.transformer.CompositionPlayer
 import coil.compose.AsyncImage
 import dev.volumen.model.MediaKind
@@ -628,17 +625,9 @@ private fun TrimPreview(
             if (source?.kind == MediaKind.GIF) {
                 GifTrimPreview(state = state)
             } else {
-                AndroidView(
+                NlePlayerSurface(
+                    player = player,
                     modifier = Modifier.fillMaxSize(),
-                    factory = { context ->
-                        PlayerView(context).apply {
-                            useController = false
-                            resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-                            setShutterBackgroundColor(android.graphics.Color.BLACK)
-                        }
-                    },
-                    update = { view -> view.player = player },
-                    onRelease = { view -> view.player = null },
                 )
             }
             if (!state.previewReady && state.previewError == null && source?.kind != MediaKind.GIF) {

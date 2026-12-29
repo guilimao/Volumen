@@ -5,6 +5,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.Rect
 import android.graphics.RectF
 import android.text.Layout
 import android.text.StaticLayout
@@ -55,6 +56,23 @@ internal object MediaCanvasRenderer {
                 drawItem(canvas, item, width, height, cache)
             }
         }
+    }
+
+    /**
+     * Tight visual bounds for selection, hit testing and dragging. Shapes use their geometry plus
+     * half a stroke; text uses the actual glyph ink bounds intersected with its layout box, so a
+     * single line of text does not get a two-line-tall selection frame.
+     */
+    fun visualBounds(item: MediaCanvasItem, width: Int, height: Int): CanvasBounds? {
+        if (item.type != MediaCanvasType.TEXT) return item.boundsForVideo(width, height)
+        if (width <= 0 || height <= 0) return item.bounds
+        val layer = layerCache.get().get(item, width, height)
+        val rect = layer.textBounds ?: return item.boundsForVideo(width, height)
+        val left = (rect.left / width).coerceIn(0f, 1f)
+        val top = (rect.top / height).coerceIn(0f, 1f)
+        val right = (rect.right / width).coerceIn(left, 1f)
+        val bottom = (rect.bottom / height).coerceIn(top, 1f)
+        return CanvasBounds(left = left, top = top, right = right, bottom = bottom)
     }
 
     private fun drawItem(
@@ -145,6 +163,7 @@ internal object MediaCanvasRenderer {
         var outlineLayout: StaticLayout? = null
         var fillLayout: StaticLayout? = null
         var clipRect: RectF? = null
+        var textBounds: RectF? = null
     }
 
     private fun strokePaint(item: MediaCanvasItem, minimumDimension: Float): Paint = Paint(
@@ -197,14 +216,61 @@ internal object MediaCanvasRenderer {
         }
         val outlinePaint = outlineTextPaint(textSizePx, outlineWidthPx)
         val outlineLayout = buildTextLayout(item.text, outlinePaint, layoutWidth)
-        layer.fillLayout = fillLayout
-        layer.outlineLayout = outlineLayout
-        layer.clipRect = RectF(
+        val clipRect = RectF(
             item.x * width,
             item.y * height,
             (item.x + item.width) * width,
             (item.y + item.height) * height,
         )
+        layer.fillLayout = fillLayout
+        layer.outlineLayout = outlineLayout
+        layer.clipRect = clipRect
+        layer.textBounds = computeTextInkBounds(
+            item = item,
+            layout = fillLayout,
+            paint = fillPaint,
+            outlineWidthPx = outlineWidthPx,
+            clipRect = clipRect,
+        )
+    }
+
+    private fun computeTextInkBounds(
+        item: MediaCanvasItem,
+        layout: StaticLayout,
+        paint: TextPaint,
+        outlineWidthPx: Float,
+        clipRect: RectF,
+    ): RectF? {
+        val glyphBounds = Rect()
+        var left = Float.POSITIVE_INFINITY
+        var top = Float.POSITIVE_INFINITY
+        var right = Float.NEGATIVE_INFINITY
+        var bottom = Float.NEGATIVE_INFINITY
+        for (lineIndex in 0 until layout.lineCount) {
+            val lineStart = layout.getLineStart(lineIndex)
+            val lineEnd = layout.getLineEnd(lineIndex)
+            if (lineEnd <= lineStart) continue
+            val line = item.text.substring(lineStart, lineEnd).trimEnd('\n', '\r')
+            if (line.isBlank()) continue
+            paint.getTextBounds(line, 0, line.length, glyphBounds)
+            val lineLeft = layout.getLineLeft(lineIndex)
+            val baseline = layout.getLineBaseline(lineIndex).toFloat()
+            left = minOf(left, lineLeft + glyphBounds.left)
+            top = minOf(top, baseline + glyphBounds.top)
+            right = maxOf(right, lineLeft + glyphBounds.right)
+            bottom = maxOf(bottom, baseline + glyphBounds.bottom)
+        }
+        if (!left.isFinite() || !right.isFinite() || right <= left || bottom <= top) return null
+        // Include the outline stroke plus a hair of padding so the selection frame never cuts
+        // into the glyphs, then intersect with the item's own clip rectangle.
+        val expansion = outlineWidthPx / 2f + 1f
+        val bounds = RectF(
+            clipRect.left + left - expansion,
+            clipRect.top + top - expansion,
+            clipRect.left + right + expansion,
+            clipRect.top + bottom + expansion,
+        )
+        return if (bounds.intersect(clipRect)) bounds else null
     }
 
     private fun fillTextPaint(color: Int, textSizePx: Float): TextPaint =

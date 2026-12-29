@@ -25,6 +25,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Create
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CropSquare
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
@@ -408,9 +409,23 @@ internal fun MediaCanvasDrawingLayer(
                             onBeginEdit()
                             var moved = selectedHit
                             drag(down.id) { change ->
+                                val visualBounds = if (
+                                    moved.type == MediaCanvasType.TEXT &&
+                                    snapshot.width > 0 &&
+                                    snapshot.height > 0
+                                ) {
+                                    MediaCanvasRenderer.visualBounds(
+                                        moved,
+                                        snapshot.width,
+                                        snapshot.height,
+                                    )
+                                } else {
+                                    null
+                                }
                                 moved = moved.movedBy(
                                     dx = change.positionChange().x / layerSize.width,
                                     dy = change.positionChange().y / layerSize.height,
+                                    boundsOverride = visualBounds,
                                 )
                                 draft = moved
                                 onUpdateDraft(moved)
@@ -432,7 +447,10 @@ internal fun MediaCanvasDrawingLayer(
             )
         }
         val selected = state.selectedCanvasItem?.takeIf { it.isActiveAt(state.playheadTimelineMs) }
-        selected?.boundsForVideo(state.width, state.height)?.let { bounds ->
+        selected?.let { item ->
+            MediaCanvasRenderer.visualBounds(item, state.width, state.height)
+                ?: item.boundsForVideo(state.width, state.height)
+        }?.let { bounds ->
             Canvas(modifier = Modifier.fillMaxSize()) {
                 drawRect(
                     color = Color(0xFF00C7BE),
@@ -537,11 +555,16 @@ internal fun MediaCanvasItemEditor(
     onDelete: (String) -> Unit,
     onEditText: (MediaCanvasItem) -> Unit,
     compact: Boolean = false,
+    title: String? = null,
+    onClose: (() -> Unit)? = null,
+    showTextAction: Boolean = true,
+    showDeleteAction: Boolean = true,
 ) {
     val item = state.selectedCanvasItem ?: return
     val timelineEndMs = maxOf(state.timelineDurationMs, item.endMs, item.startMs + 1L)
+    val heading = title ?: "画布 · ${canvasTypeLabel(item.type)}"
     if (compact) {
-        Card(modifier = Modifier.fillMaxWidth()) {
+        Card(modifier = Modifier.fillMaxWidth().testTag("nle-canvas-duration-card")) {
             Column(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -552,23 +575,37 @@ internal fun MediaCanvasItemEditor(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        "画布 · ${canvasTypeLabel(item.type)}",
+                        heading,
                         style = MaterialTheme.typography.titleSmall,
                         modifier = Modifier.weight(1f),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    if (item.type == MediaCanvasType.TEXT) {
+                    if (showTextAction && item.type == MediaCanvasType.TEXT) {
                         TextButton(onClick = { onEditText(item) }, enabled = enabled) {
                             Text("编辑文字")
                         }
                     }
-                    IconButton(onClick = { onDelete(item.id) }, enabled = enabled) {
-                        Icon(
-                            Icons.Default.Delete,
-                            contentDescription = "删除画布元素",
-                            modifier = Modifier.size(18.dp),
-                        )
+                    if (showDeleteAction) {
+                        IconButton(onClick = { onDelete(item.id) }, enabled = enabled) {
+                            Icon(
+                                Icons.Default.Delete,
+                                contentDescription = "删除画布元素",
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                    if (onClose != null) {
+                        IconButton(
+                            onClick = onClose,
+                            modifier = Modifier.size(34.dp).testTag("nle-canvas-card-close"),
+                        ) {
+                            Icon(
+                                Icons.Default.Close,
+                                contentDescription = "关闭卡片",
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
                     }
                 }
                 Row(
@@ -618,7 +655,7 @@ internal fun MediaCanvasItemEditor(
         }
         return
     }
-    Card(modifier = Modifier.fillMaxWidth()) {
+    Card(modifier = Modifier.fillMaxWidth().testTag("nle-canvas-duration-card")) {
         Column(
             modifier = Modifier.fillMaxWidth().padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -629,23 +666,38 @@ internal fun MediaCanvasItemEditor(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    "画布 · ${canvasTypeLabel(item.type)}",
+                    heading,
                     style = MaterialTheme.typography.titleSmall,
                     modifier = Modifier.weight(1f),
                 )
-                if (item.type == MediaCanvasType.TEXT) {
+                if (showTextAction && item.type == MediaCanvasType.TEXT) {
                     TextButton(onClick = { onEditText(item) }, enabled = enabled) {
                         Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(18.dp))
                         Text("编辑文字")
                     }
                 }
-                IconButton(onClick = { onDelete(item.id) }, enabled = enabled) {
-                    Icon(Icons.Default.Delete, contentDescription = "删除画布元素")
+                if (showDeleteAction) {
+                    IconButton(onClick = { onDelete(item.id) }, enabled = enabled) {
+                        Icon(Icons.Default.Delete, contentDescription = "删除画布元素")
+                    }
+                }
+                if (onClose != null) {
+                    IconButton(
+                        onClick = onClose,
+                        modifier = Modifier.testTag("nle-canvas-card-close"),
+                    ) {
+                        Icon(Icons.Default.Close, contentDescription = "关闭卡片")
+                    }
                 }
             }
             Text(
-                "显示 ${formatTrimTime(item.startMs)} – ${formatTrimTime(item.endMs)}",
-                style = MaterialTheme.typography.bodySmall,
+                "起点 ${formatTrimTime(item.startMs)} · 终点 ${formatTrimTime(item.endMs)}",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                "起点",
+                style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Slider(
@@ -658,6 +710,11 @@ internal fun MediaCanvasItemEditor(
                 valueRange = 0f..(item.endMs - 1L).coerceAtLeast(1L).toFloat(),
                 enabled = enabled,
             )
+            Text(
+                "终点",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
             Slider(
                 value = item.endMs.toFloat(),
                 onValueChange = { position ->
@@ -669,14 +726,115 @@ internal fun MediaCanvasItemEditor(
                 enabled = enabled,
             )
             Text(
-                if (item.type == MediaCanvasType.TEXT) {
-                    "拖动文字移动，拖右下角手柄缩放；时间范围控制烧录出现时段。"
-                } else {
-                    "选择工具可拖动元素；时间范围控制烧录出现时段。"
-                },
+                "拖动时间轴片段两端或使用滑块精确调整显示时段；长按时间轴元素可打开更多操作。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+        }
+    }
+}
+
+/**
+ * Style card opened from the canvas item's long-press menu. Changes apply only to the selected
+ * item; the canvas toolbar continues to define defaults for newly drawn items.
+ */
+@Composable
+internal fun MediaCanvasStyleCard(
+    item: MediaCanvasItem,
+    enabled: Boolean,
+    onColorChange: (Int) -> Unit,
+    onBeginEdit: () -> Unit,
+    onUpdateDraft: (MediaCanvasItem) -> Unit,
+    onEndEdit: () -> Unit,
+    onClose: () -> Unit,
+    compact: Boolean = false,
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth().testTag("nle-canvas-style-card"),
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "调整样式 · ${canvasTypeLabel(item.type)}",
+                    style = MaterialTheme.typography.titleSmall,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                IconButton(
+                    onClick = onClose,
+                    modifier = Modifier.size(34.dp).testTag("nle-canvas-style-close"),
+                ) {
+                    Icon(
+                        Icons.Default.Close,
+                        contentDescription = "关闭样式卡片",
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "颜色",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                canvasPalette.forEach { color ->
+                    val selected = item.color == color.toArgb()
+                    Box(
+                        modifier = Modifier
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .background(color)
+                            .border(
+                                width = if (selected) 3.dp else 1.dp,
+                                color = if (selected) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.outline
+                                },
+                                shape = CircleShape,
+                            )
+                            .clickable(enabled = enabled) { onColorChange(color.toArgb()) }
+                            .testTag("nle-canvas-style-color-${color.toArgb()}"),
+                    )
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    if (item.type == MediaCanvasType.TEXT) "描边粗细" else "粗细",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Slider(
+                    value = item.strokeWidth.coerceIn(0.001f, 0.1f),
+                    onValueChange = { width ->
+                        onBeginEdit()
+                        onUpdateDraft(item.copy(strokeWidth = width.coerceIn(0.001f, 0.1f)))
+                    },
+                    onValueChangeFinished = onEndEdit,
+                    valueRange = 0.001f..0.1f,
+                    enabled = enabled,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    "${(item.strokeWidth * 100).roundToInt()}%",
+                    style = MaterialTheme.typography.labelMedium,
+                )
+            }
         }
     }
 }
@@ -705,7 +863,27 @@ internal fun MediaCanvasTextDialog(
         ?: (fixedStartMs + 5_000L).coerceAtMost(state.timelineDurationMs).coerceAtLeast(fixedStartMs + 1L)
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(if (existingItem == null) "添加文字" else "编辑文字") },
+        title = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    if (existingItem == null) "添加文字" else "编辑文字",
+                    modifier = Modifier.weight(1f),
+                )
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.size(34.dp).testTag("nle-canvas-text-close"),
+                ) {
+                    Icon(
+                        Icons.Default.Close,
+                        contentDescription = "关闭文字卡片",
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+        },
         text = {
             OutlinedTextField(
                 value = text,
@@ -774,11 +952,16 @@ private fun hitTestCanvasItem(
     point: CanvasPoint,
     videoWidth: Int,
     videoHeight: Int,
-): MediaCanvasItem? = items.lastOrNull {
-    it.isActiveAt(timelinePositionMs) &&
-        it.boundsForVideo(videoWidth, videoHeight)?.let { bounds ->
-            point.x in bounds.left..bounds.right && point.y in bounds.top..bounds.bottom
-        } == true
+): MediaCanvasItem? = items.lastOrNull { item ->
+    if (!item.isActiveAt(timelinePositionMs)) return@lastOrNull false
+    val bounds = MediaCanvasRenderer.visualBounds(item, videoWidth, videoHeight)
+        ?: item.boundsForVideo(videoWidth, videoHeight)
+        ?: return@lastOrNull false
+    // Text ink can be very thin (one short line); give it a small hit slop while keeping the
+    // visible selection border tight to the glyphs.
+    val slop = if (item.type == MediaCanvasType.TEXT) 0.012f else 0f
+    point.x in (bounds.left - slop)..(bounds.right + slop) &&
+        point.y in (bounds.top - slop)..(bounds.bottom + slop)
 }
 
 private fun canvasTypeLabel(type: MediaCanvasType): String = when (type) {

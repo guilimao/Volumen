@@ -10,6 +10,98 @@ internal const val NLE_MAX_CONTENT_WIDTH_PX = 100_000_000f
 internal data class NleZoomRange(val min: Float, val max: Float)
 
 /**
+ * Computes the horizontal scroll offset after a zoom change.
+ *
+ * When the playhead is visible it stays under the same viewport pixel, so zooming is centered on
+ * the cursor. When the playhead is off-screen the viewport center is preserved instead, which
+ * avoids jumping to a distant part of the timeline. The result is clamped to the new scroll range
+ * so the viewport never exposes empty space before 0 or after the content end.
+ */
+internal fun nleScrollForZoom(
+    oldPixelsPerMs: Float,
+    newPixelsPerMs: Float,
+    scrollOffsetPx: Float,
+    viewportWidthPx: Int,
+    playheadMs: Long,
+    contentDurationMs: Long,
+    density: Float,
+): Float {
+    if (oldPixelsPerMs <= 0f || newPixelsPerMs <= 0f || viewportWidthPx <= 0 || density <= 0f) {
+        return scrollOffsetPx
+    }
+    val newMaxScroll = (
+        contentDurationMs.coerceAtLeast(1L) * newPixelsPerMs * density - viewportWidthPx
+        ).coerceAtLeast(0f)
+    val playheadViewportX = playheadMs * oldPixelsPerMs * density - scrollOffsetPx
+    val playheadVisible = playheadViewportX >= 0f && playheadViewportX <= viewportWidthPx
+    val anchorMs: Float
+    val anchorViewportX: Float
+    if (playheadVisible) {
+        anchorMs = playheadMs.toFloat()
+        anchorViewportX = playheadViewportX
+    } else {
+        anchorMs = (scrollOffsetPx + viewportWidthPx / 2f) / (oldPixelsPerMs * density)
+        anchorViewportX = viewportWidthPx / 2f
+    }
+    return (anchorMs * newPixelsPerMs * density - anchorViewportX)
+        .coerceIn(0f, newMaxScroll)
+}
+
+/**
+ * Keeps the content under the viewport center stable when the viewport changes width (rotation
+ * or a preview-size drag) so the timeline does not jump to a different time.
+ */
+internal fun nleScrollForViewportResize(
+    oldScrollOffsetPx: Float,
+    oldViewportWidthPx: Int,
+    newViewportWidthPx: Int,
+    oldPixelsPerMs: Float,
+    newPixelsPerMs: Float,
+    contentDurationMs: Long,
+    density: Float,
+): Float {
+    if (
+        oldViewportWidthPx <= 0 || newViewportWidthPx <= 0 ||
+        oldPixelsPerMs <= 0f || newPixelsPerMs <= 0f || density <= 0f
+    ) {
+        return oldScrollOffsetPx
+    }
+    val centerMs = (oldScrollOffsetPx + oldViewportWidthPx / 2f) / (oldPixelsPerMs * density)
+    val newMaxScroll = (
+        contentDurationMs.coerceAtLeast(1L) * newPixelsPerMs * density - newViewportWidthPx
+        ).coerceAtLeast(0f)
+    return (centerMs * newPixelsPerMs * density - newViewportWidthPx / 2f)
+        .coerceIn(0f, newMaxScroll)
+}
+
+/**
+ * Assigns canvas layers to non-overlapping lanes in time order. A layer goes to the first lane
+ * whose last item ends at or before its start; when no lane fits a new lane is created. Lanes are
+ * derived from the items, so overlapping layers automatically get their own timeline row.
+ */
+internal fun nleCanvasLanes(items: List<MediaCanvasItem>): List<List<MediaCanvasItem>> {
+    if (items.isEmpty()) return emptyList()
+    val sorted = items.sortedWith(
+        compareBy<MediaCanvasItem> { it.startMs }
+            .thenBy { it.endMs }
+            .thenBy { it.id },
+    )
+    val lanes = mutableListOf<MutableList<MediaCanvasItem>>()
+    val laneEnds = mutableListOf<Long>()
+    for (item in sorted) {
+        val laneIndex = laneEnds.indexOfFirst { it <= item.startMs }
+        if (laneIndex >= 0) {
+            lanes[laneIndex].add(item)
+            laneEnds[laneIndex] = item.endMs
+        } else {
+            lanes.add(mutableListOf(item))
+            laneEnds.add(item.endMs)
+        }
+    }
+    return lanes
+}
+
+/**
  * Fits the whole timeline at [min]. The upper bound is only a scroll-range guard; the timeline
  * itself is virtualized, so this is not a Compose layout width.
  */

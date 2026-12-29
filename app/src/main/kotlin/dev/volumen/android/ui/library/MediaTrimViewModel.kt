@@ -50,6 +50,7 @@ data class MediaTrimEditorState(
     val segments: List<TrimSegment> = emptyList(),
     val selectedSegmentId: String? = null,
     val playheadTimelineMs: Long = 0,
+    val timelineZoom: Float = 0.055f,
     val width: Int = 0,
     val height: Int = 0,
     val fps: Double? = null,
@@ -147,6 +148,8 @@ class MediaTrimViewModel @Inject constructor(
     private var canvasEditSnapshot: List<MediaCanvasItem>? = null
     private val projectUndoStack = ArrayDeque<NleProject>()
     private val projectRedoStack = ArrayDeque<NleProject>()
+    private var timelineViewCenterMs: Long = 0L
+    private var timelineViewRestorable: Boolean = false
 
     val previewPlayer: CompositionPlayer?
         get() = player
@@ -184,6 +187,8 @@ class MediaTrimViewModel @Inject constructor(
         projectRedoStack.clear()
         lastExportRequest = null
         sourceTask = null
+        timelineViewCenterMs = 0L
+        timelineViewRestorable = false
         repository.clearResult()
         mutableState.value = MediaTrimEditorState()
         loadJob = viewModelScope.launch {
@@ -289,8 +294,47 @@ class MediaTrimViewModel @Inject constructor(
 
     fun setEditorMode(mode: NleEditorMode) {
         if (repository.state.value.running) return
-        mutableState.update { it.copy(editorMode = mode, notice = null) }
+        mutableState.update { current ->
+            if (mode == NleEditorMode.CANVAS) {
+                // Canvas mode isolates the audio/video timeline: clips and tracks must not be
+                // selected or edited until the user returns to edit mode.
+                current.copy(
+                    editorMode = mode,
+                    selectedClipIds = emptySet(),
+                    selectedTrackId = null,
+                    selectedCanvasItemId = null,
+                    selectedSegmentId = null,
+                    notice = null,
+                )
+            } else {
+                current.copy(
+                    editorMode = mode,
+                    selectedCanvasItemId = null,
+                    notice = null,
+                )
+            }
+        }
     }
+
+    /** Timeline zoom lives in the ViewModel so rotation keeps the same scale. */
+    fun setTimelineZoom(zoom: Float) {
+        if (!zoom.isFinite() || zoom <= 0f) return
+        if (mutableState.value.timelineZoom == zoom) return
+        mutableState.update { it.copy(timelineZoom = zoom) }
+    }
+
+    /**
+     * Remembers the timeline viewport center so rotation can restore the same time range.
+     * Deliberately not Compose state: it updates on every scroll frame and is only read when the
+     * timeline is composed again after a configuration change.
+     */
+    fun rememberTimelineCenter(centerMs: Long) {
+        timelineViewCenterMs = centerMs.coerceAtLeast(0L)
+        timelineViewRestorable = true
+    }
+
+    val restoreTimelineCenterMs: Long get() = timelineViewCenterMs
+    val hasRestorableTimelineCenter: Boolean get() = timelineViewRestorable
 
     fun selectClip(clipId: String?) {
         val current = mutableState.value
@@ -868,6 +912,69 @@ class MediaTrimViewModel @Inject constructor(
         )
     }
 
+    /** Moves a canvas layer in time without changing its duration. */
+    fun moveCanvasItem(itemId: String, newStartMs: Long) {
+        val current = mutableState.value
+        if (!current.ready || editingLocked()) return
+        val item = current.canvasItems.firstOrNull { it.id == itemId } ?: return
+        val durationMs = (item.endMs - item.startMs).coerceAtLeast(1L)
+        val limitMs = canvasTimeLimitMs(current)
+        val startMs = newStartMs.coerceIn(0L, (limitMs - durationMs).coerceAtLeast(0L))
+        if (startMs == item.startMs) return
+        commitCanvasItems(
+            items = current.canvasItems.map { existing ->
+                if (existing.id == itemId) {
+                    existing.copy(startMs = startMs, endMs = startMs + durationMs)
+                } else {
+                    existing
+                }
+            },
+            selectedId = itemId,
+            recordHistory = true,
+        )
+    }
+
+    /** Trims the start of a canvas layer while keeping its end fixed. */
+    fun trimCanvasItemStart(itemId: String, newStartMs: Long) {
+        val current = mutableState.value
+        if (!current.ready || editingLocked()) return
+        val item = current.canvasItems.firstOrNull { it.id == itemId } ?: return
+        val minimumDuration = NLE_MIN_CLIP_DURATION_MS
+            .coerceAtMost((item.endMs - item.startMs).coerceAtLeast(1L))
+        val startMs = newStartMs.coerceIn(0L, (item.endMs - minimumDuration).coerceAtLeast(0L))
+        if (startMs == item.startMs) return
+        commitCanvasItems(
+            items = current.canvasItems.map { existing ->
+                if (existing.id == itemId) existing.copy(startMs = startMs) else existing
+            },
+            selectedId = itemId,
+            recordHistory = true,
+        )
+    }
+
+    /** Trims the end of a canvas layer while keeping its start fixed. */
+    fun trimCanvasItemEnd(itemId: String, newEndMs: Long) {
+        val current = mutableState.value
+        if (!current.ready || editingLocked()) return
+        val item = current.canvasItems.firstOrNull { it.id == itemId } ?: return
+        val limitMs = canvasTimeLimitMs(current)
+        if (item.startMs >= limitMs) return
+        val minimumDuration = NLE_MIN_CLIP_DURATION_MS
+            .coerceAtMost((limitMs - item.startMs).coerceAtLeast(1L))
+        val endMs = newEndMs.coerceIn(
+            (item.startMs + minimumDuration).coerceAtMost(limitMs),
+            limitMs,
+        )
+        if (endMs == item.endMs) return
+        commitCanvasItems(
+            items = current.canvasItems.map { existing ->
+                if (existing.id == itemId) existing.copy(endMs = endMs) else existing
+            },
+            selectedId = itemId,
+            recordHistory = true,
+        )
+    }
+
     fun beginCanvasEdit() {
         val current = mutableState.value
         if (!current.ready || editingLocked()) return
@@ -891,14 +998,24 @@ class MediaTrimViewModel @Inject constructor(
     fun endCanvasEdit() {
         val before = canvasEditSnapshot ?: return
         canvasEditSnapshot = null
-        if (before != mutableState.value.canvasItems) {
+        val current = mutableState.value
+        val changed = before != current.canvasItems
+        if (changed) {
             pushCanvasHistory(before)
-            mutableState.update {
-                it.copy(
-                    canUndoCanvas = canvasUndoStack.isNotEmpty(),
-                    canRedoCanvas = false,
-                )
-            }
+        }
+        // Draft edits only updated state.canvasItems; keep project.canvasItems in sync so GIF
+        // export and single-clip export see the same layers.
+        val updatedProject = current.project
+            ?.copy(canvasItems = current.canvasItems)
+            ?.let { if (isGif()) it.normalizeGifProject() else it }
+        val items = updatedProject?.canvasItems ?: current.canvasItems
+        mutableState.update {
+            it.copy(
+                project = updatedProject ?: it.project,
+                canvasItems = items,
+                canUndoCanvas = canvasUndoStack.isNotEmpty(),
+                canRedoCanvas = if (changed) false else it.canRedoCanvas,
+            )
         }
     }
 
@@ -1402,6 +1519,13 @@ class MediaTrimViewModel @Inject constructor(
             playheadTimelineMs = current.playheadTimelineMs,
         )
     }
+
+    private fun canvasTimeLimitMs(current: MediaTrimEditorState): Long =
+        if (current.source?.kind == MediaKind.GIF) {
+            current.project?.videoContentEndMs()?.coerceAtLeast(1L) ?: current.timelineDurationMs
+        } else {
+            current.timelineDurationMs
+        }
 
     private fun commitCanvasItems(
         items: List<MediaCanvasItem>,

@@ -103,12 +103,10 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupProperties
+import androidx.compose.ui.window.Dialog
 import androidx.media3.transformer.CompositionPlayer
-import androidx.media3.ui.AspectRatioFrameLayout
-import androidx.media3.ui.PlayerView
 import dev.volumen.model.MediaKind
 import java.util.Locale
 import kotlin.math.ceil
@@ -130,6 +128,8 @@ private val NleTertiary = Color(0xFFC7A6DD)
 private const val NLE_FRAME_STEP_MS = 40L
 
 private enum class NleFloatingPanel { SPEED, TRIM }
+
+private enum class NleCanvasCard { DURATION, STYLE }
 
 /** Full-screen, portrait-first NLE shared by video and animated GIF editing. */
 @Composable
@@ -165,9 +165,10 @@ private fun NleEditorContent(
 ) {
     val snackbarHostState = remember { SnackbarHostState() }
     var snappingEnabled by rememberSaveable { mutableStateOf(true) }
-    var pixelsPerMs by rememberSaveable { mutableStateOf(0.055f) }
+    val pixelsPerMs = state.timelineZoom
     var showExportPanel by remember { mutableStateOf(true) }
     var textTarget by remember { mutableStateOf<CanvasTextTarget?>(null) }
+    var canvasCard by remember { mutableStateOf<NleCanvasCard?>(null) }
     var timelineViewportWidthDp by remember { mutableStateOf(0f) }
     var floatingPanel by remember { mutableStateOf<NleFloatingPanel?>(null) }
     var renameTrackId by remember { mutableStateOf<String?>(null) }
@@ -181,9 +182,10 @@ private fun NleEditorContent(
     val fitZoom = zoomRange.min
     val minZoom = zoomRange.min
     val maxZoom = zoomRange.max
-    LaunchedEffect(minZoom, maxZoom) {
-        if (pixelsPerMs !in minZoom..maxZoom) {
-            pixelsPerMs = pixelsPerMs.coerceIn(minZoom, maxZoom)
+    val timelineZoomRangeReady = timelineViewportWidthDp > 0f
+    LaunchedEffect(minZoom, maxZoom, timelineViewportWidthDp) {
+        if (timelineZoomRangeReady && pixelsPerMs !in minZoom..maxZoom) {
+            viewModel.setTimelineZoom(pixelsPerMs.coerceIn(minZoom, maxZoom))
         }
     }
     val importLauncher = rememberLauncherForActivityResult(
@@ -199,6 +201,14 @@ private fun NleEditorContent(
 
     LaunchedEffect(export.phase, export.outputUri, export.error) {
         if (export.phase != MediaTrimPhase.IDLE) showExportPanel = true
+    }
+    LaunchedEffect(state.editorMode, state.selectedCanvasItemId) {
+        if (state.editorMode != NleEditorMode.CANVAS || state.selectedCanvasItemId == null) {
+            canvasCard = null
+        }
+        if (state.editorMode == NleEditorMode.CANVAS) {
+            floatingPanel = null
+        }
     }
     LaunchedEffect(state.notice) {
         state.notice?.let { message ->
@@ -290,8 +300,8 @@ private fun NleEditorContent(
                     zoomMax = maxZoom,
                     showExportPanel = showExportPanel,
                     onSnappingChange = { snappingEnabled = it },
-                    onZoomChange = { pixelsPerMs = it },
-                    onFitZoom = { pixelsPerMs = fitZoom },
+                    onZoomChange = viewModel::setTimelineZoom,
+                    onFitZoom = { viewModel.setTimelineZoom(fitZoom) },
                     onImport = {
                         importLauncher.launch(arrayOf("video/*", "audio/*"))
                     },
@@ -309,6 +319,11 @@ private fun NleEditorContent(
                         }
                     },
                     onTimelineViewportWidthChanged = { timelineViewportWidthDp = it.value },
+                    onCanvasCardChange = { canvasCard = it },
+                    initialCenterMs = viewModel.restoreTimelineCenterMs,
+                    restoreCenter = viewModel.hasRestorableTimelineCenter,
+                    zoomRangeReady = timelineZoomRangeReady,
+                    onCenterChanged = viewModel::rememberTimelineCenter,
                 )
             }
         }
@@ -330,6 +345,52 @@ private fun NleEditorContent(
                 textTarget = null
             },
         )
+    }
+
+    canvasCard?.let { card ->
+        val item = state.selectedCanvasItem
+        if (state.editorMode == NleEditorMode.CANVAS && item != null) {
+            val closeCard: () -> Unit = {
+                viewModel.endCanvasEdit()
+                canvasCard = null
+            }
+            Dialog(onDismissRequest = closeCard) {
+                when (card) {
+                    NleCanvasCard.DURATION -> MediaCanvasItemEditor(
+                        state = state,
+                        enabled = state.ready && !export.running && !state.importing,
+                        onBeginEdit = viewModel::beginCanvasEdit,
+                        onUpdateDraft = viewModel::updateCanvasItemDraft,
+                        onEndEdit = viewModel::endCanvasEdit,
+                        onDelete = viewModel::deleteCanvasItem,
+                        onEditText = { editItem ->
+                            viewModel.pausePreview()
+                            textTarget = CanvasTextTarget(
+                                existingItem = editItem,
+                                position = null,
+                                startMs = editItem.startMs,
+                            )
+                        },
+                        title = "精确调整时长",
+                        onClose = closeCard,
+                        showTextAction = false,
+                        showDeleteAction = false,
+                    )
+                    NleCanvasCard.STYLE -> MediaCanvasStyleCard(
+                        item = item,
+                        enabled = state.ready && !export.running && !state.importing,
+                        onColorChange = { color ->
+                            viewModel.endCanvasEdit()
+                            viewModel.updateCanvasItem(item.copy(color = color))
+                        },
+                        onBeginEdit = viewModel::beginCanvasEdit,
+                        onUpdateDraft = viewModel::updateCanvasItemDraft,
+                        onEndEdit = viewModel::endCanvasEdit,
+                        onClose = closeCard,
+                    )
+                }
+            }
+        }
     }
 
     floatingPanel?.let { panel ->
@@ -410,10 +471,14 @@ private fun NleWorkspace(
     onRequestRenameTrack: (String) -> Unit,
     onRequestDeleteTrack: (String) -> Unit,
     onTimelineViewportWidthChanged: (Dp) -> Unit,
+    onCanvasCardChange: (NleCanvasCard?) -> Unit,
+    initialCenterMs: Long,
+    restoreCenter: Boolean,
+    zoomRangeReady: Boolean,
+    onCenterChanged: (Long) -> Unit,
 ) {
     val context = LocalContext.current
     val mode = state.editorMode
-    val hasInspector = mode == NleEditorMode.CANVAS && state.selectedCanvasItem != null
     val exportVisible = showExportPanel && export.phase != MediaTrimPhase.IDLE
 
     NleResponsiveWorkspace(
@@ -495,57 +560,49 @@ private fun NleWorkspace(
                 enabled = enabled,
                 snappingEnabled = snappingEnabled,
                 pixelsPerMs = pixelsPerMs,
-                onSelectClip = viewModel::toggleClipSelection,
-                onSelectClipGroup = viewModel::selectClip,
-                onSelectTrack = viewModel::selectTrack,
-                onMoveClips = { ids, primary, delta, track ->
-                    viewModel.moveClips(ids, primary, delta, track)
-                },
-                onTrimClipStart = viewModel::trimClipStart,
-                onTrimClipEnd = viewModel::trimClipEnd,
-                onSeek = viewModel::seekToTimelinePosition,
-                onSelectCanvasItem = { itemId ->
-                    viewModel.selectCanvasItem(itemId)
-                    state.canvasItems.firstOrNull { it.id == itemId }?.let { item ->
-                        viewModel.seekToTimelinePosition(item.startMs)
-                    }
-                },
-                onToggleTrackMuted = { trackId ->
-                    viewModel.toggleTrackMuted(trackId)
-                },
-                onToggleTrackHidden = { trackId ->
-                    viewModel.toggleTrackHidden(trackId)
-                },
-                onClearClipSelection = viewModel::clearClipSelection,
-                onDuplicateSelected = viewModel::duplicateSelectedClip,
-                onUnlinkSelected = viewModel::unlinkSelectedClips,
-                onDeleteSelected = viewModel::deleteSelectedClip,
-                onRequestSpeedPanel = onRequestSpeedPanel,
-                onRequestTrimPanel = onRequestTrimPanel,
-                onAddVideoTrack = { viewModel.addTrack(NleTrackType.VIDEO) },
-                onAddAudioTrack = { viewModel.addTrack(NleTrackType.AUDIO) },
-                onRequestRenameTrack = onRequestRenameTrack,
-                onRequestDeleteTrack = onRequestDeleteTrack,
-                onSplitSelected = viewModel::splitSelectedClip,
-                onMoveSelectedClipBy = viewModel::moveSelectedClipBy,
-                onExportSelectedClip = viewModel::exportSelectedClip,
-                onScrubbingChanged = viewModel::onScrubbingChanged,
-                onViewportWidthChanged = onTimelineViewportWidthChanged,
-                compact = compact,
-                modifier = modifier,
-            )
-        },
-        inspector = if (hasInspector) {
-            { compact ->
-                state.selectedCanvasItem?.let { item ->
-                    MediaCanvasItemEditor(
-                        state = state,
-                        enabled = enabled,
-                        onBeginEdit = viewModel::beginCanvasEdit,
-                        onUpdateDraft = viewModel::updateCanvasItemDraft,
-                        onEndEdit = viewModel::endCanvasEdit,
-                        onDelete = viewModel::deleteCanvasItem,
-                        onEditText = { item ->
+                actions = NleTimelineActions(
+                    onSelectClip = viewModel::toggleClipSelection,
+                    onSelectClipGroup = viewModel::selectClip,
+                    onSelectTrack = viewModel::selectTrack,
+                    onMoveClips = { ids, primary, delta, track ->
+                        viewModel.moveClips(ids, primary, delta, track)
+                    },
+                    onTrimClipStart = viewModel::trimClipStart,
+                    onTrimClipEnd = viewModel::trimClipEnd,
+                    onSeek = viewModel::seekToTimelinePosition,
+                    onSelectCanvasItem = viewModel::selectCanvasItem,
+                    onToggleTrackMuted = { trackId ->
+                        viewModel.toggleTrackMuted(trackId)
+                    },
+                    onToggleTrackHidden = { trackId ->
+                        viewModel.toggleTrackHidden(trackId)
+                    },
+                    onClearClipSelection = viewModel::clearClipSelection,
+                    onDuplicateSelected = viewModel::duplicateSelectedClip,
+                    onUnlinkSelected = viewModel::unlinkSelectedClips,
+                    onDeleteSelected = viewModel::deleteSelectedClip,
+                    onRequestSpeedPanel = onRequestSpeedPanel,
+                    onRequestTrimPanel = onRequestTrimPanel,
+                    onAddVideoTrack = { viewModel.addTrack(NleTrackType.VIDEO) },
+                    onAddAudioTrack = { viewModel.addTrack(NleTrackType.AUDIO) },
+                    onRequestRenameTrack = onRequestRenameTrack,
+                    onRequestDeleteTrack = onRequestDeleteTrack,
+                    onSplitSelected = viewModel::splitSelectedClip,
+                    onMoveSelectedClipBy = viewModel::moveSelectedClipBy,
+                    onExportSelectedClip = viewModel::exportSelectedClip,
+                    onMoveCanvasItem = viewModel::moveCanvasItem,
+                    onTrimCanvasItemStart = viewModel::trimCanvasItemStart,
+                    onTrimCanvasItemEnd = viewModel::trimCanvasItemEnd,
+                    onRequestCanvasDurationPanel = { itemId ->
+                        viewModel.selectCanvasItem(itemId)
+                        onCanvasCardChange(NleCanvasCard.DURATION)
+                    },
+                    onRequestCanvasStylePanel = { itemId ->
+                        viewModel.selectCanvasItem(itemId)
+                        onCanvasCardChange(NleCanvasCard.STYLE)
+                    },
+                    onRequestCanvasTextEdit = { itemId ->
+                        state.canvasItems.firstOrNull { it.id == itemId }?.let { item ->
                             viewModel.pausePreview()
                             onRequestTextTarget(
                                 CanvasTextTarget(
@@ -554,14 +611,30 @@ private fun NleWorkspace(
                                     startMs = item.startMs,
                                 ),
                             )
-                        },
-                        compact = compact,
-                    )
-                }
-            }
-        } else {
-            null
+                        }
+                    },
+                    onDeleteCanvasItem = { itemId ->
+                        viewModel.deleteCanvasItem(itemId)
+                        onCanvasCardChange(null)
+                    },
+                ),
+                zoomMin = zoomMin,
+                zoomMax = zoomMax,
+                onZoomChange = onZoomChange,
+                onFitZoom = onFitZoom,
+                restore = NleTimelineRestore(
+                    centerMs = initialCenterMs,
+                    restoreCenter = restoreCenter,
+                    zoomRangeReady = zoomRangeReady,
+                ),
+                onCenterChanged = onCenterChanged,
+                onScrubbingChanged = viewModel::onScrubbingChanged,
+                onViewportWidthChanged = onTimelineViewportWidthChanged,
+                compact = compact,
+                modifier = modifier,
+            )
         },
+        inspector = null,
         exportPanel = if (exportVisible) {
             { compact ->
                 NleExportPanel(
@@ -908,17 +981,9 @@ private fun NlePreview(
             if (state.source?.kind == MediaKind.GIF) {
                 GifTrimPreview(state = state)
             } else {
-                AndroidView(
+                NlePlayerSurface(
+                    player = player,
                     modifier = Modifier.fillMaxSize(),
-                    factory = { context ->
-                        PlayerView(context).apply {
-                            useController = false
-                            resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-                            setShutterBackgroundColor(android.graphics.Color.BLACK)
-                        }
-                    },
-                    update = { view -> view.player = player },
-                    onRelease = { view -> view.player = null },
                 )
             }
             MediaCanvasDrawingLayer(

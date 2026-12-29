@@ -4,16 +4,21 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.click
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipe
 import androidx.compose.ui.unit.dp
 import dev.volumen.android.ui.library.MediaCanvasDrawingLayer
 import dev.volumen.android.ui.library.CanvasPoint
 import dev.volumen.android.ui.library.MediaCanvasItem
+import dev.volumen.android.ui.library.MediaCanvasItemEditor
+import dev.volumen.android.ui.library.MediaCanvasStyleCard
 import dev.volumen.android.ui.library.MediaCanvasTool
 import dev.volumen.android.ui.library.MediaCanvasType
 import dev.volumen.android.ui.library.MediaTrimEditorState
@@ -210,6 +215,87 @@ class MediaCanvasEditorTest {
             val updated = requireNotNull(resized)
             assertTrue(updated.width > layer.width)
             assertTrue(updated.height > layer.height)
+        }
+    }
+
+    @Test
+    fun durationCardExposesACloseButton() {
+        val layer = MediaCanvasItem(
+            id = "rectangle",
+            type = MediaCanvasType.RECTANGLE,
+            startMs = 0,
+            endMs = 1_000,
+            x = 0.2f,
+            y = 0.2f,
+            width = 0.4f,
+            height = 0.4f,
+        )
+        var closed = false
+        val state = MediaTrimEditorState(
+            ready = true,
+            durationMs = 1_000,
+            segments = listOf(TrimSegment("source", 0, 1_000)),
+            width = 320,
+            height = 180,
+            canvasItems = listOf(layer),
+            selectedCanvasItemId = layer.id,
+        )
+        compose.setContent {
+            MaterialTheme {
+                MediaCanvasItemEditor(
+                    state = state,
+                    enabled = true,
+                    onBeginEdit = {},
+                    onUpdateDraft = {},
+                    onEndEdit = {},
+                    onDelete = {},
+                    onEditText = {},
+                    title = "精确调整时长",
+                    onClose = { closed = true },
+                    showTextAction = false,
+                    showDeleteAction = false,
+                )
+            }
+        }
+
+        compose.onNodeWithContentDescription("关闭卡片").performClick()
+        compose.runOnIdle { assertTrue(closed) }
+    }
+
+    @Test
+    fun styleCardReportsColorChangesAndClose() {
+        val layer = MediaCanvasItem(
+            id = "rectangle",
+            type = MediaCanvasType.RECTANGLE,
+            startMs = 0,
+            endMs = 1_000,
+            x = 0.2f,
+            y = 0.2f,
+            width = 0.4f,
+            height = 0.4f,
+        )
+        var chosenColor: Int? = null
+        var closed = false
+        val red = Color(0xFFFF3B30)
+        compose.setContent {
+            MaterialTheme {
+                MediaCanvasStyleCard(
+                    item = layer,
+                    enabled = true,
+                    onColorChange = { chosenColor = it },
+                    onBeginEdit = {},
+                    onUpdateDraft = {},
+                    onEndEdit = {},
+                    onClose = { closed = true },
+                )
+            }
+        }
+
+        compose.onNodeWithTag("nle-canvas-style-color-${red.toArgb()}").performClick()
+        compose.onNodeWithContentDescription("关闭样式卡片").performClick()
+        compose.runOnIdle {
+            assertEquals(red.toArgb(), chosenColor)
+            assertTrue(closed)
         }
     }
 }

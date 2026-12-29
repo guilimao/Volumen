@@ -20,6 +20,7 @@ import dev.volumen.android.ui.library.MediaTrimEditorState
 import dev.volumen.android.ui.library.NleMediaSource
 import dev.volumen.android.ui.library.NleResponsiveWorkspace
 import dev.volumen.android.ui.library.NleTimeline
+import dev.volumen.android.ui.library.NleTimelineActions
 import dev.volumen.android.ui.library.nleProjectForSource
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -124,26 +125,7 @@ class NleWorkspaceLayoutTest {
                                 enabled = true,
                                 snappingEnabled = false,
                                 pixelsPerMs = 0.02f,
-                                onSelectClip = {},
-                                onSelectClipGroup = {},
-                                onSelectTrack = {},
-                                onMoveClips = { _, _, _, _ -> },
-                                onTrimClipStart = { _, _ -> },
-                                onTrimClipEnd = { _, _ -> },
-                                onSeek = {},
-                                onSelectCanvasItem = {},
-                                onToggleTrackMuted = {},
-                                onToggleTrackHidden = {},
-                                onClearClipSelection = {},
-                                onDuplicateSelected = {},
-                                onUnlinkSelected = {},
-                                onDeleteSelected = {},
-                                onRequestSpeedPanel = {},
-                                onRequestTrimPanel = {},
-                                onAddVideoTrack = {},
-                                onAddAudioTrack = {},
-                                onRequestRenameTrack = {},
-                                onRequestDeleteTrack = {},
+                                actions = NleTimelineActions(),
                                 compact = compact,
                                 modifier = modifier,
                             )
