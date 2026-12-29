@@ -14,6 +14,7 @@ import androidx.lifecycle.viewModelScope
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.VideoFrameProcessingException
 import androidx.media3.common.VideoSize
 import androidx.media3.effect.MultipleInputVideoGraph
 import androidx.media3.effect.DefaultGlFrameProcessor
@@ -23,9 +24,12 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import dev.volumen.data.downloads.DownloadRepository
 import dev.volumen.model.DownloadOutput
+import dev.volumen.model.DownloadRequest
+import dev.volumen.model.DownloadStatus
 import dev.volumen.model.DownloadTask
 import dev.volumen.model.MediaKind
 import java.util.UUID
+import java.util.concurrent.TimeoutException
 import javax.inject.Inject
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
@@ -33,6 +37,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -74,6 +79,14 @@ data class MediaTrimEditorState(
     val notice: String? = null,
     val error: String? = null,
     val composition: Composition? = null,
+    val projectId: String? = null,
+    val projectName: String? = null,
+    val projectFileName: String? = null,
+    val projectDirty: Boolean = false,
+    val projectSaving: Boolean = false,
+    val projectCreatedAtEpochMs: Long? = null,
+    val projectSavedAtEpochMs: Long? = null,
+    val exportOptions: NleExportOptions = NleExportOptions(),
 ) {
     val selectedSegment: TrimSegment?
         get() = segments.firstOrNull { it.id == selectedSegmentId }
@@ -128,6 +141,7 @@ class MediaTrimViewModel @Inject constructor(
     @ApplicationContext private val context: Context,
     private val repository: MediaTrimRepository,
     private val downloads: DownloadRepository,
+    private val projectRepository: NleProjectRepository,
 ) : ViewModel() {
     private val mutableState = MutableStateFlow(MediaTrimEditorState())
     val state = mutableState.asStateFlow()
@@ -150,6 +164,12 @@ class MediaTrimViewModel @Inject constructor(
     private val projectRedoStack = ArrayDeque<NleProject>()
     private var timelineViewCenterMs: Long = 0L
     private var timelineViewRestorable: Boolean = false
+    private var scrubbingActive = false
+    private var pendingPreviewRecovery = false
+    private var previewRecoveryAttempts = 0
+    private var previewRecoveryJob: Job? = null
+    private var scrubSeekJob: Job? = null
+    private var pendingScrubSeekMs: Long? = null
 
     val previewPlayer: CompositionPlayer?
         get() = player
@@ -160,9 +180,14 @@ class MediaTrimViewModel @Inject constructor(
     private fun isGif(): Boolean =
         mutableState.value.source?.kind == MediaKind.GIF
 
-    fun load(taskId: String, outputName: String, outputUri: String) {
+    fun load(
+        taskId: String,
+        outputName: String,
+        outputUri: String,
+        projectName: String? = null,
+    ) {
         attached = true
-        val key = "$taskId\n$outputName\n$outputUri"
+        val key = "$taskId\n$outputName\n$outputUri\n${projectName.orEmpty()}"
         if (key == loadedKey) {
             val current = mutableState.value
             if (current.loading || current.ready) {
@@ -179,6 +204,12 @@ class MediaTrimViewModel @Inject constructor(
         importJob?.cancel()
         previewJob?.cancel()
         previewUpdateJob?.cancel()
+        previewRecoveryJob?.cancel()
+        scrubSeekJob?.cancel()
+        pendingScrubSeekMs = null
+        pendingPreviewRecovery = false
+        previewRecoveryAttempts = 0
+        scrubbingActive = false
         releasePlayer()
         canvasUndoStack.clear()
         canvasRedoStack.clear()
@@ -269,6 +300,8 @@ class MediaTrimViewModel @Inject constructor(
                     } else {
                         null
                     },
+                    projectName = projectName?.trim()?.take(60)?.takeIf { it.isNotBlank() }
+                        ?: defaultProjectName(output.name),
                 )
                 // If the dialog was dismissed while loading, keep the ready state but do not
                 // allocate a preview player until load() attaches again.
@@ -285,35 +318,250 @@ class MediaTrimViewModel @Inject constructor(
         }
     }
 
+    /** Loads a saved project from the projects directory in the configured save folder. */
+    fun loadProject(fileName: String) {
+        attached = true
+        val key = "project\n$fileName"
+        if (key == loadedKey) {
+            val current = mutableState.value
+            if (current.loading || current.ready) {
+                if (current.ready && current.source?.kind == MediaKind.VIDEO && player == null) {
+                    current.source?.let(::restoreVideoPreview)
+                }
+                return
+            }
+        }
+        loadedKey = key
+        loadJob?.cancel()
+        importJob?.cancel()
+        previewJob?.cancel()
+        previewUpdateJob?.cancel()
+        previewRecoveryJob?.cancel()
+        scrubSeekJob?.cancel()
+        pendingScrubSeekMs = null
+        pendingPreviewRecovery = false
+        previewRecoveryAttempts = 0
+        scrubbingActive = false
+        releasePlayer()
+        canvasUndoStack.clear()
+        canvasRedoStack.clear()
+        canvasEditSnapshot = null
+        projectUndoStack.clear()
+        projectRedoStack.clear()
+        lastExportRequest = null
+        sourceTask = null
+        timelineViewCenterMs = 0L
+        timelineViewRestorable = false
+        repository.clearResult()
+        mutableState.value = MediaTrimEditorState()
+        loadJob = viewModelScope.launch {
+            try {
+                val loaded = withContext(Dispatchers.IO) {
+                    projectRepository.loadProject(fileName)
+                }
+                if (loadedKey != key) return@launch
+                val document = loaded.document
+                val project = document.project
+                val kind = if (
+                    project.sources.any { it.mime.equals("image/gif", ignoreCase = true) }
+                ) {
+                    MediaKind.GIF
+                } else {
+                    document.mediaKind
+                }
+                val primary = project.sources.firstOrNull { it.hasVideo }
+                    ?: project.sources.firstOrNull()
+                    ?: throw MediaTrimException("项目中没有媒体源")
+                val output = DownloadOutput(primary.name, primary.uri)
+                val source = MediaTrimSource(
+                    output = output,
+                    kind = kind,
+                    durationMs = project.durationMs,
+                    width = project.width,
+                    height = project.height,
+                    fps = null,
+                    hasAudio = project.sources.any { it.hasAudio },
+                )
+                val segments = if (kind == MediaKind.GIF) {
+                    project.toGifSegments()
+                } else {
+                    listOf(TrimSegment("nle", 0L, project.durationMs.coerceAtLeast(1L)))
+                }
+                var composition: Composition? = null
+                var previewError: String? = null
+                if (kind == MediaKind.VIDEO) {
+                    runCatching { buildProjectComposition(project) }
+                        .onSuccess { composition = it }
+                        .onFailure {
+                            previewError = "无法更新预览：${it.message ?: "未知错误"}"
+                        }
+                }
+                sourceTask = projectTask(document, primary, kind)
+                timelineViewCenterMs = document.timelineCenterMs.coerceAtLeast(0L)
+                timelineViewRestorable = true
+                val notice = loaded.missingSourceNames.takeIf { it.isNotEmpty() }?.let { missing ->
+                    "部分媒体文件缺失：${missing.joinToString("、")}"
+                }
+                mutableState.value = MediaTrimEditorState(
+                    loading = false,
+                    ready = true,
+                    source = source,
+                    durationMs = project.durationMs,
+                    segments = segments,
+                    selectedSegmentId = segments.firstOrNull()?.id,
+                    playheadTimelineMs = document.playheadTimelineMs
+                        .coerceIn(0L, project.durationMs),
+                    timelineZoom = document.timelineZoom
+                        .takeIf { it.isFinite() && it > 0f } ?: 0.055f,
+                    width = project.width,
+                    height = project.height,
+                    project = project,
+                    editorMode = document.editorMode,
+                    canvasItems = project.canvasItems,
+                    composition = composition,
+                    notice = notice,
+                    previewError = previewError,
+                    projectId = document.id,
+                    projectName = document.name,
+                    projectFileName = fileName,
+                    projectDirty = false,
+                    projectCreatedAtEpochMs = document.createdAtEpochMs,
+                    projectSavedAtEpochMs = document.updatedAtEpochMs,
+                    exportOptions = document.exportOptions
+                        .normalized(project.width, project.height),
+                )
+                if (kind == MediaKind.VIDEO && attached && composition != null) {
+                    prepareVideo(source)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                if (loadedKey != key) return@launch
+                mutableState.value = mutableState.value.copy(
+                    loading = false,
+                    error = error.message ?: "无法加载剪辑项目",
+                )
+            }
+        }
+    }
+
+    /** Saves the current NLE project into the projects directory of the configured save folder. */
+    fun saveProject(nameOverride: String? = null) {
+        endCanvasEdit()
+        val current = mutableState.value
+        val project = current.project ?: return
+        if (!current.ready || current.projectSaving || current.importing) return
+        val source = current.source ?: return
+        val name = (nameOverride ?: current.projectName ?: defaultProjectName(source.output.name))
+            .trim()
+            .ifBlank { "未命名项目" }
+        val now = System.currentTimeMillis()
+        val document = NleProjectDocument(
+            id = current.projectId ?: UUID.randomUUID().toString(),
+            name = name,
+            createdAtEpochMs = current.projectCreatedAtEpochMs ?: now,
+            updatedAtEpochMs = now,
+            kind = source.kind.name,
+            project = project,
+            exportOptions = current.exportOptions.normalized(project.width, project.height),
+            playheadTimelineMs = current.playheadTimelineMs,
+            timelineZoom = current.timelineZoom,
+            timelineCenterMs = timelineViewCenterMs,
+            editorMode = current.editorMode,
+        )
+        mutableState.update { it.copy(projectSaving = true, notice = null) }
+        val saveKey = loadedKey
+        viewModelScope.launch {
+            try {
+                // Once the user taps save, finish writing even if the editor is dismissed while
+                // the project file (and any imported media copies) is still being persisted.
+                val saved = withContext(NonCancellable + Dispatchers.IO) {
+                    projectRepository.saveProject(document, current.projectFileName)
+                }
+                if (loadedKey != saveKey) return@launch
+                val summary = saved.summary
+                mutableState.update { latest ->
+                    // Edits made while the save was in flight must not be overwritten or marked
+                    // clean; only adopt the persisted project when nothing changed meanwhile.
+                    val unchanged = latest.project == document.project
+                    latest.copy(
+                        // Saving copies imported cache clips into the project directory; keep the
+                        // in-memory project in sync so later saves reuse the persisted sources.
+                        project = if (unchanged) saved.document.project else latest.project,
+                        projectId = summary.id,
+                        projectName = summary.name,
+                        projectFileName = summary.fileName,
+                        projectDirty = if (unchanged) false else latest.projectDirty,
+                        projectSaving = false,
+                        projectCreatedAtEpochMs = summary.createdAtEpochMs,
+                        projectSavedAtEpochMs = summary.updatedAtEpochMs,
+                        exportOptions = summary.exportOptions,
+                        notice = if (unchanged) {
+                            "项目已保存：${summary.name}"
+                        } else {
+                            "项目已保存，但保存期间的编辑尚未写入"
+                        },
+                    )
+                }
+                if (!attached && !repository.state.value.running) {
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        MediaClipImporter.cleanup(context)
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                mutableState.update {
+                    it.copy(
+                        projectSaving = false,
+                        notice = "保存项目失败：${error.message ?: "未知错误"}",
+                    )
+                }
+            }
+        }
+    }
+
+    fun updateExportOptions(options: NleExportOptions) {
+        val current = mutableState.value
+        val project = current.project ?: return
+        if (current.projectSaving || current.importing) return
+        val normalized = options.normalized(project.width, project.height)
+        if (normalized == current.exportOptions) return
+        mutableState.update {
+            it.copy(exportOptions = normalized, projectDirty = true)
+        }
+    }
+
+    private fun projectTask(
+        document: NleProjectDocument,
+        source: NleMediaSource,
+        kind: MediaKind,
+    ): DownloadTask = DownloadTask(
+        id = "project-${document.id}",
+        request = DownloadRequest(
+            url = source.uri,
+            formatSelector = "project",
+            formatLabel = "剪辑项目",
+            title = document.name,
+            mediaKind = kind,
+            engine = "Project",
+        ),
+        status = DownloadStatus.COMPLETED,
+        outputName = source.name,
+        outputUri = source.uri,
+        outputs = listOf(DownloadOutput(source.name, source.uri)),
+        createdAtEpochMs = document.createdAtEpochMs,
+        completedAtEpochMs = document.updatedAtEpochMs,
+    )
+
+    private fun defaultProjectName(fileName: String): String =
+        fileName.substringBeforeLast('.', fileName).trim().take(60).ifBlank { "未命名项目" }
+
     fun selectSegment(segmentId: String) {
         val current = mutableState.value
         if (!current.ready || repository.state.value.running) return
         if (current.segments.none { it.id == segmentId }) return
         mutableState.update { it.copy(selectedSegmentId = segmentId, notice = null) }
-    }
-
-    fun setEditorMode(mode: NleEditorMode) {
-        if (repository.state.value.running) return
-        mutableState.update { current ->
-            if (mode == NleEditorMode.CANVAS) {
-                // Canvas mode isolates the audio/video timeline: clips and tracks must not be
-                // selected or edited until the user returns to edit mode.
-                current.copy(
-                    editorMode = mode,
-                    selectedClipIds = emptySet(),
-                    selectedTrackId = null,
-                    selectedCanvasItemId = null,
-                    selectedSegmentId = null,
-                    notice = null,
-                )
-            } else {
-                current.copy(
-                    editorMode = mode,
-                    selectedCanvasItemId = null,
-                    notice = null,
-                )
-            }
-        }
     }
 
     /** Timeline zoom lives in the ViewModel so rotation keeps the same scale. */
@@ -396,7 +644,33 @@ class MediaTrimViewModel @Inject constructor(
         val current = mutableState.value
         if (current.project?.track(trackId) == null || repository.state.value.running) return
         mutableState.update {
-            it.copy(selectedTrackId = trackId, selectedClipIds = emptySet(), notice = null)
+            it.copy(
+                selectedTrackId = trackId,
+                selectedClipIds = emptySet(),
+                selectedCanvasItemId = null,
+                selectedSegmentId = null,
+                editorMode = NleEditorMode.EDIT,
+                notice = null,
+            )
+        }
+    }
+
+    /** Selecting the canvas track enters canvas mode; no separate mode switch is required. */
+    fun selectCanvasTrack() {
+        if (repository.state.value.running) return
+        mutableState.update { current ->
+            if (current.editorMode == NleEditorMode.CANVAS) {
+                current.copy(notice = null)
+            } else {
+                current.copy(
+                    editorMode = NleEditorMode.CANVAS,
+                    selectedClipIds = emptySet(),
+                    selectedTrackId = null,
+                    selectedCanvasItemId = null,
+                    selectedSegmentId = null,
+                    notice = null,
+                )
+            }
         }
     }
 
@@ -1015,6 +1289,7 @@ class MediaTrimViewModel @Inject constructor(
                 canvasItems = items,
                 canUndoCanvas = canvasUndoStack.isNotEmpty(),
                 canRedoCanvas = if (changed) false else it.canRedoCanvas,
+                projectDirty = it.projectDirty || changed,
             )
         }
     }
@@ -1180,7 +1455,27 @@ class MediaTrimViewModel @Inject constructor(
         if (!current.ready || repository.state.value.running) return
         val position = positionMs.coerceIn(0L, current.timelineDurationMs)
         mutableState.update { it.copy(playheadTimelineMs = position) }
-        player?.seekTo(position)
+        // While the preview player is being rebuilt, only the playhead state matters; the new
+        // player restores the current timeline position when it is created.
+        if (pendingPreviewRecovery) return
+        if (scrubbingActive && playerUsesMultiVideoPipeline) {
+            // The GL FrameProcessor used for multi-video preview can time out when it receives a
+            // seek for every pointer sample. Coalesce scrubbing seeks while keeping the playhead
+            // state immediate, then flush the final position when the gesture ends.
+            pendingScrubSeekMs = position
+            if (scrubSeekJob?.isActive != true) {
+                scrubSeekJob = viewModelScope.launch {
+                    while (isActive) {
+                        delay(MULTI_VIDEO_SCRUB_SEEK_INTERVAL_MS)
+                        val target = pendingScrubSeekMs ?: break
+                        pendingScrubSeekMs = null
+                        player?.seekTo(target)
+                    }
+                }
+            }
+        } else {
+            player?.seekTo(position)
+        }
     }
 
     fun onPreviewPositionChange(position: Float) {
@@ -1188,19 +1483,38 @@ class MediaTrimViewModel @Inject constructor(
     }
 
     fun onScrubbingChanged(scrubbing: Boolean) {
+        scrubbingActive = scrubbing
         if (scrubbing) {
             previewJob?.cancel()
-            player?.pause()
+            scrubSeekJob?.cancel()
+            scrubSeekJob = null
+            pendingScrubSeekMs = null
+            if (!pendingPreviewRecovery) {
+                player?.pause()
+                player?.setScrubbingModeEnabled(true)
+            }
             if (mutableState.value.playing) {
                 mutableState.update { it.copy(playing = false) }
             }
+        } else {
+            scrubSeekJob?.cancel()
+            scrubSeekJob = null
+            val finalSeek = pendingScrubSeekMs
+            pendingScrubSeekMs = null
+            if (pendingPreviewRecovery) {
+                schedulePreviewRecovery()
+                return
+            }
+            player?.setScrubbingModeEnabled(false)
+            if (finalSeek != null) {
+                player?.seekTo(finalSeek)
+            }
         }
-        player?.setScrubbingModeEnabled(scrubbing)
     }
 
     fun previewFromStart() {
         val current = mutableState.value
-        if (!current.ready || repository.state.value.running) return
+        if (!current.ready || repository.state.value.running || pendingPreviewRecovery) return
         seekToTimelinePosition(0)
         if (current.source?.kind == MediaKind.GIF) {
             mutableState.update { it.copy(playing = true) }
@@ -1217,7 +1531,7 @@ class MediaTrimViewModel @Inject constructor(
 
     fun togglePreview() {
         val current = mutableState.value
-        if (!current.ready || repository.state.value.running) return
+        if (!current.ready || repository.state.value.running || pendingPreviewRecovery) return
         if (current.source?.kind == MediaKind.GIF) {
             if (current.playing) {
                 pausePreview()
@@ -1276,6 +1590,8 @@ class MediaTrimViewModel @Inject constructor(
                 segments = project.toGifSegments(),
                 exportKind = MediaTrimExportKind.EDIT,
                 canvasItems = project.canvasItems,
+                projectName = current.projectName,
+                exportOptions = current.exportOptions,
             )
             lastExportRequest = request
             repository.start(task, source.output, request)
@@ -1288,6 +1604,8 @@ class MediaTrimViewModel @Inject constructor(
                 ?: current.segments,
             canvasItems = canvasItems,
             project = project,
+            projectName = current.projectName,
+            exportOptions = current.exportOptions,
         )
         lastExportRequest = request
         repository.start(
@@ -1335,6 +1653,7 @@ class MediaTrimViewModel @Inject constructor(
             ),
             exportKind = MediaTrimExportKind.CLIP,
             canvasItems = canvasItems,
+            exportOptions = current.exportOptions,
         )
         lastExportRequest = request
         repository.start(task, source.output, request)
@@ -1396,6 +1715,12 @@ class MediaTrimViewModel @Inject constructor(
         importJob?.cancel()
         previewJob?.cancel()
         previewUpdateJob?.cancel()
+        previewRecoveryJob?.cancel()
+        scrubSeekJob?.cancel()
+        pendingScrubSeekMs = null
+        pendingPreviewRecovery = false
+        previewRecoveryAttempts = 0
+        scrubbingActive = false
         pausePreview()
         releasePlayer()
         canvasEditSnapshot = null
@@ -1407,6 +1732,12 @@ class MediaTrimViewModel @Inject constructor(
         importJob?.cancel()
         previewJob?.cancel()
         previewUpdateJob?.cancel()
+        previewRecoveryJob?.cancel()
+        scrubSeekJob?.cancel()
+        pendingScrubSeekMs = null
+        pendingPreviewRecovery = false
+        previewRecoveryAttempts = 0
+        scrubbingActive = false
         releasePlayer()
         projectUndoStack.clear()
         projectRedoStack.clear()
@@ -1414,7 +1745,7 @@ class MediaTrimViewModel @Inject constructor(
         canvasRedoStack.clear()
         canvasEditSnapshot = null
         loadedKey = null
-        if (!repository.state.value.running) {
+        if (!repository.state.value.running && !mutableState.value.projectSaving) {
             CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
                 MediaClipImporter.cleanup(context)
             }
@@ -1466,7 +1797,13 @@ class MediaTrimViewModel @Inject constructor(
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (!isCurrentPlayer()) return
                 when (playbackState) {
-                    Player.STATE_READY -> mutableState.update { it.copy(previewReady = true) }
+                    Player.STATE_READY -> {
+                        previewRecoveryAttempts = 0
+                        pendingPreviewRecovery = false
+                        mutableState.update {
+                            it.copy(previewReady = true, previewError = null)
+                        }
+                    }
                     Player.STATE_ENDED -> mutableState.update {
                         it.copy(playing = false, playheadTimelineMs = it.timelineDurationMs)
                     }
@@ -1490,12 +1827,28 @@ class MediaTrimViewModel @Inject constructor(
             override fun onPlayerError(error: PlaybackException) {
                 if (!isCurrentPlayer()) return
                 previewJob?.cancel()
-                mutableState.update {
-                    it.copy(
-                        playing = false,
-                        previewReady = false,
-                        previewError = "无法预览此视频：${error.errorCodeName}",
-                    )
+                previewRecoveryJob?.cancel()
+                val recoverable = isRecoverablePreviewError(error.errorCode, error)
+                if (recoverable && previewRecoveryAttempts < MAX_PREVIEW_RECOVERY_ATTEMPTS) {
+                    // FrameProcessor can time out while scrubbing a multi-video composition. The
+                    // failure is transient; rebuild the player and restore the current timeline
+                    // position instead of leaving the editor stuck on an error.
+                    pendingPreviewRecovery = true
+                    mutableState.update {
+                        it.copy(playing = false, previewReady = false, previewError = null)
+                    }
+                    // Do not release the player from inside its own error callback; the delayed
+                    // recovery rebuilds it on the main queue once the callback has returned.
+                    if (!scrubbingActive) schedulePreviewRecovery()
+                } else {
+                    pendingPreviewRecovery = false
+                    mutableState.update {
+                        it.copy(
+                            playing = false,
+                            previewReady = false,
+                            previewError = "无法预览此视频：${error.errorCodeName}",
+                        )
+                    }
                 }
             }
         })
@@ -1506,6 +1859,47 @@ class MediaTrimViewModel @Inject constructor(
             mutableState.update {
                 it.copy(previewError = "无法预览此视频：${error.message ?: "未知错误"}")
             }
+        }
+    }
+
+    /** Rebuilds the preview player after a transient frame-processing failure. */
+    private fun schedulePreviewRecovery(delayMs: Long = PREVIEW_RECOVERY_DELAY_MS) {
+        previewRecoveryJob?.cancel()
+        previewRecoveryJob = viewModelScope.launch {
+            delay(delayMs)
+            if (!pendingPreviewRecovery) return@launch
+            if (scrubbingActive) {
+                return@launch
+            }
+            val current = mutableState.value
+            val source = current.source ?: return@launch
+            if (source.kind != MediaKind.VIDEO) return@launch
+            pendingPreviewRecovery = false
+            previewRecoveryAttempts++
+            releasePlayer()
+            mutableState.update {
+                it.copy(playing = false, previewReady = false, previewError = null)
+            }
+            restoreVideoPreview(source)
+        }
+    }
+
+    /** Manual recovery action shown next to a persistent preview error. */
+    fun retryPreview() {
+        val current = mutableState.value
+        val source = current.source ?: return
+        if (source.kind != MediaKind.VIDEO) return
+        previewRecoveryJob?.cancel()
+        previewRecoveryAttempts = 0
+        pendingPreviewRecovery = false
+        releasePlayer()
+        mutableState.update {
+            it.copy(playing = false, previewReady = false, previewError = null)
+        }
+        if (scrubbingActive) {
+            pendingPreviewRecovery = true
+        } else {
+            restoreVideoPreview(source)
         }
     }
 
@@ -1561,6 +1955,7 @@ class MediaTrimViewModel @Inject constructor(
                 selectedCanvasItemId = selectedId,
                 canUndoCanvas = canvasUndoStack.isNotEmpty(),
                 canRedoCanvas = if (recordHistory) false else it.canRedoCanvas,
+                projectDirty = true,
                 notice = notice ?: it.notice,
             )
         }
@@ -1601,6 +1996,7 @@ class MediaTrimViewModel @Inject constructor(
                 },
                 canUndoCanvas = canvasUndoStack.isNotEmpty(),
                 canRedoCanvas = canvasRedoStack.isNotEmpty(),
+                projectDirty = true,
             )
         }
     }
@@ -1627,6 +2023,7 @@ class MediaTrimViewModel @Inject constructor(
                 previewReady = false,
                 notice = notice ?: it.notice,
                 previewError = null,
+                projectDirty = true,
             )
         }
         if (source.kind == MediaKind.VIDEO) schedulePreviewUpdate()
@@ -1678,6 +2075,7 @@ class MediaTrimViewModel @Inject constructor(
                 canUndoProject = projectUndoStack.isNotEmpty(),
                 canRedoProject = false,
                 previewError = null,
+                projectDirty = true,
             )
         }
         schedulePreviewUpdate()
@@ -1709,6 +2107,7 @@ class MediaTrimViewModel @Inject constructor(
                 canUndoProject = projectUndoStack.isNotEmpty(),
                 canRedoProject = projectRedoStack.isNotEmpty(),
                 previewError = null,
+                projectDirty = true,
             )
         }
         schedulePreviewUpdate()
@@ -1780,6 +2179,8 @@ class MediaTrimViewModel @Inject constructor(
                     mutableState.value.playheadTimelineMs.coerceIn(0L, mutableState.value.timelineDurationMs),
                 )
                 currentPlayer.prepare()
+                previewRecoveryAttempts = 0
+                pendingPreviewRecovery = false
                 onReady()
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
@@ -1841,5 +2242,28 @@ class MediaTrimViewModel @Inject constructor(
 
     private companion object {
         const val MAX_CANVAS_HISTORY = 50
+        const val MAX_PREVIEW_RECOVERY_ATTEMPTS = 2
+        const val PREVIEW_RECOVERY_DELAY_MS = 150L
+        const val MULTI_VIDEO_SCRUB_SEEK_INTERVAL_MS = 40L
     }
+}
+
+/**
+ * Frame-processor timeouts are transient in Media3's GL preview pipeline (especially while
+ * scrubbing multi-video compositions), so the editor rebuilds the player instead of surfacing a
+ * dead-end error. Permanent failures (missing files, unsupported codecs) are not auto-retried.
+ */
+internal fun isRecoverablePreviewError(errorCode: Int, cause: Throwable?): Boolean {
+    if (
+        errorCode == PlaybackException.ERROR_CODE_VIDEO_FRAME_PROCESSING_FAILED ||
+        errorCode == PlaybackException.ERROR_CODE_VIDEO_FRAME_PROCESSOR_INIT_FAILED
+    ) {
+        return true
+    }
+    var current = cause
+    while (current != null) {
+        if (current is TimeoutException || current is VideoFrameProcessingException) return true
+        current = current.cause
+    }
+    return false
 }

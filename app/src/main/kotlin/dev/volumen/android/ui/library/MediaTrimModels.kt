@@ -44,6 +44,8 @@ data class MediaTrimRequest(
     val exportKind: MediaTrimExportKind = MediaTrimExportKind.EDIT,
     val canvasItems: List<MediaCanvasItem> = emptyList(),
     val project: NleProject? = null,
+    val projectName: String? = null,
+    val exportOptions: NleExportOptions = NleExportOptions(),
 ) {
     init {
         require(segments.isNotEmpty()) { "A trim export needs at least one segment" }

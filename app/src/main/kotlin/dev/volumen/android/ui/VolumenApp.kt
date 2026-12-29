@@ -56,17 +56,22 @@ import dev.volumen.model.MediaKind
 
 private const val DOWNLOAD_ROUTE = "download"
 private const val EDITOR_ROUTE =
-    "editor?taskId={taskId}&outputName={outputName}&outputUri={outputUri}&mediaKind={mediaKind}"
+    "editor?taskId={taskId}&outputName={outputName}&outputUri={outputUri}&mediaKind={mediaKind}" +
+        "&projectFile={projectFile}&projectName={projectName}"
 
 private fun editorRoute(
-    taskId: String,
-    outputName: String,
-    outputUri: String,
-    kind: MediaKind,
+    taskId: String = "",
+    outputName: String = "",
+    outputUri: String = "",
+    kind: MediaKind = MediaKind.VIDEO,
+    projectFileName: String? = null,
+    projectName: String? = null,
 ): String = "editor?taskId=${Uri.encode(taskId)}" +
     "&outputName=${Uri.encode(outputName)}" +
     "&outputUri=${Uri.encode(outputUri)}" +
-    "&mediaKind=${Uri.encode(kind.name)}"
+    "&mediaKind=${Uri.encode(kind.name)}" +
+    "&projectFile=${Uri.encode(projectFileName.orEmpty())}" +
+    "&projectName=${Uri.encode(projectName.orEmpty())}"
 
 private data class Destination(
     val route: String,
@@ -246,9 +251,22 @@ private fun VolumenNavHost(
                 ) { entry ->
                     LibraryScreen(
                         initialTaskId = entry.arguments?.getString("taskId"),
-                        onOpenEditor = { taskId, outputName, outputUri, kind ->
+                        onOpenEditor = { taskId, outputName, outputUri, kind, projectName ->
                             navController.navigate(
-                                editorRoute(taskId, outputName, outputUri, kind),
+                                editorRoute(
+                                    taskId = taskId,
+                                    outputName = outputName,
+                                    outputUri = outputUri,
+                                    kind = kind,
+                                    projectName = projectName,
+                                ),
+                            ) {
+                                launchSingleTop = true
+                            }
+                        },
+                        onOpenProject = { fileName ->
+                            navController.navigate(
+                                editorRoute(projectFileName = fileName),
                             ) {
                                 launchSingleTop = true
                             }
@@ -258,7 +276,10 @@ private fun VolumenNavHost(
                 composable(
                     route = EDITOR_ROUTE,
                     arguments = listOf(
-                        navArgument("taskId") { type = NavType.StringType },
+                        navArgument("taskId") {
+                            type = NavType.StringType
+                            defaultValue = ""
+                        },
                         navArgument("outputName") {
                             type = NavType.StringType
                             defaultValue = ""
@@ -271,6 +292,14 @@ private fun VolumenNavHost(
                             type = NavType.StringType
                             defaultValue = MediaKind.VIDEO.name
                         },
+                        navArgument("projectFile") {
+                            type = NavType.StringType
+                            defaultValue = ""
+                        },
+                        navArgument("projectName") {
+                            type = NavType.StringType
+                            defaultValue = ""
+                        },
                     ),
                 ) { entry ->
                     val arguments = entry.arguments
@@ -282,11 +311,19 @@ private fun VolumenNavHost(
                             runCatching { MediaKind.valueOf(name) }.getOrNull()
                         }
                         ?: MediaKind.VIDEO
+                    val projectFile = arguments?.getString("projectFile")
+                        .orEmpty()
+                        .takeIf { it.isNotBlank() }
+                    val projectName = arguments?.getString("projectName")
+                        .orEmpty()
+                        .takeIf { it.isNotBlank() }
                     MediaTrimEditorRoute(
                         taskId = taskId,
                         outputName = outputName,
                         outputUri = outputUri,
                         mediaKind = kind,
+                        projectFileName = projectFile,
+                        projectName = projectName,
                         onDismiss = { navController.popBackStack() },
                     )
                 }

@@ -6,6 +6,8 @@
 package dev.volumen.android.ui.library
 
 import android.net.Uri
+import android.os.Build
+import android.util.Rational
 import androidx.media3.common.C
 import androidx.media3.common.Effect
 import androidx.media3.common.MediaItem
@@ -18,10 +20,12 @@ import androidx.media3.common.audio.SpeedProvider
 import androidx.media3.common.util.Size
 import androidx.media3.effect.OverlayEffect
 import androidx.media3.effect.Presentation
+import androidx.media3.effect.FrameDropEffect
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.EditedMediaItem
 import androidx.media3.transformer.EditedMediaItemSequence
 import androidx.media3.transformer.Effects
+import androidx.media3.transformer.VideoFrameAggregationParameters
 
 internal object NleCompositionBuilder {
     fun build(
@@ -29,6 +33,7 @@ internal object NleCompositionBuilder {
         sourceUris: Map<String, Uri>,
         canvasItems: List<MediaCanvasItem> = project.canvasItems,
         maximumFrameRate: Int = 60,
+        frameRate: Int? = null,
     ): Composition {
         project.strictTrackIssue()?.let { issue ->
             require(false) { issue }
@@ -139,6 +144,16 @@ internal object NleCompositionBuilder {
         val compositionBuilder = Composition.Builder(sequences)
             .setHdrMode(Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL)
         compositionCompositorSettings?.let(compositionBuilder::setVideoCompositorSettings)
+        if (frameRate != null && frameRate > 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            // Frame aggregation retimes the pipeline to a constant target rate: faster sources are
+            // dropped and slower sources reuse frames. FrameDropEffect's integer stride cannot
+            // express rates like 30 -> 24 fps, so it is only a fallback for API < 29.
+            compositionBuilder.setVideoFrameAggregationParameters(
+                VideoFrameAggregationParameters.Builder()
+                    .setFrameRate(Rational(frameRate, 1))
+                    .build(),
+            )
+        }
         val compositionVideoEffects = buildList<Effect> {
             if (project.width > 0 && project.height > 0) {
                 add(
@@ -151,6 +166,9 @@ internal object NleCompositionBuilder {
             }
             if (canvasItems.isNotEmpty()) {
                 add(OverlayEffect(listOf(MediaCanvasOverlay(canvasItems))))
+            }
+            if (frameRate != null && frameRate > 0 && Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                add(FrameDropEffect.createDefaultFrameDropEffect(frameRate.toFloat()))
             }
         }
         if (compositionVideoEffects.isNotEmpty()) {

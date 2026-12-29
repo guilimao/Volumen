@@ -32,6 +32,7 @@ data class MediaScanState(
     val progress: MediaScanProgress = MediaScanProgress(),
     val lastResult: MediaScanSummary? = null,
     val error: String? = null,
+    val lastScannedAtMs: Long? = null,
 )
 
 object MediaLibraryPermissions {

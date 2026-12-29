@@ -1,6 +1,7 @@
 package dev.volumen.android.ui.library
 
 import kotlin.math.roundToLong
+import kotlinx.serialization.Serializable
 
 internal const val NLE_MIN_CLIP_SPEED = 0.25f
 internal const val NLE_MAX_CLIP_SPEED = 4f
@@ -123,10 +124,13 @@ internal fun nleZoomRange(
     return NleZoomRange(min = minOf(fit, max).coerceAtLeast(0.00001f), max = max)
 }
 
+@Serializable
 enum class NleTrackType { VIDEO, AUDIO }
 
+@Serializable
 enum class NleEditorMode { EDIT, CANVAS }
 
+@Serializable
 data class NleMediaSource(
     val id: String,
     val name: String,
@@ -140,6 +144,7 @@ data class NleMediaSource(
     val channelCount: Int = 0,
 )
 
+@Serializable
 data class NleTrack(
     val id: String,
     val type: NleTrackType,
@@ -149,6 +154,7 @@ data class NleTrack(
 )
 
 /** A source interval placed on the output timeline. Ranges are start-inclusive/end-exclusive. */
+@Serializable
 data class NleClip(
     val id: String,
     val sourceId: String,
@@ -185,6 +191,7 @@ data class NleClip(
         get() = timelineStartMs + outputDurationMs
 }
 
+@Serializable
 data class NleProject(
     val sources: List<NleMediaSource>,
     val tracks: List<NleTrack>,

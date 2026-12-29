@@ -1,6 +1,9 @@
 package dev.volumen.android.ui.library
 
+import kotlinx.serialization.Serializable
+
 /** A point in normalized canvas coordinates, where (0, 0) is the top-left corner. */
+@Serializable
 data class CanvasPoint(val x: Float, val y: Float) {
     init {
         require(x.isFinite() && x in 0f..1f) { "CanvasPoint.x must be finite and in 0..1" }
@@ -8,6 +11,7 @@ data class CanvasPoint(val x: Float, val y: Float) {
     }
 }
 
+@Serializable
 enum class MediaCanvasType { STROKE, RECTANGLE, ELLIPSE, TEXT }
 
 enum class MediaCanvasTool { SELECT, PEN, TEXT, RECTANGLE, ELLIPSE, ERASER }
@@ -16,6 +20,7 @@ enum class MediaCanvasTool { SELECT, PEN, TEXT, RECTANGLE, ELLIPSE, ERASER }
  * A timed canvas layer. Times are absolute positions on the edited output timeline.
  * Shape geometry and stroke points are stored in normalized canvas coordinates.
  */
+@Serializable
 data class MediaCanvasItem(
     val id: String,
     val type: MediaCanvasType,

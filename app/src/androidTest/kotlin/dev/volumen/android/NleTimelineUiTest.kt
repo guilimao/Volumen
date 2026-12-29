@@ -292,6 +292,60 @@ class NleTimelineUiTest {
     }
 
     @Test
+    fun timelineWheelPansFromAnyPointOnTheBar() {
+        var centerMs = -1L
+        setTimeline(
+            pixelsPerMs = 0.2f,
+            onCenterChanged = { centerMs = it },
+        )
+        compose.waitForIdle()
+        val initialCenter = centerMs
+        assertTrue("Expected a scrollable timeline, center was $initialCenter", initialCenter > 0L)
+
+        compose.onNodeWithTag("nle-timeline-wheel").performTouchInput {
+            swipe(
+                start = Offset(width * 0.2f, center.y),
+                end = Offset(width * 0.2f - 120f, center.y),
+                durationMillis = 300,
+            )
+        }
+        compose.waitForIdle()
+
+        compose.runOnIdle {
+            assertTrue(
+                "Wheel drag should advance the timeline: $initialCenter -> $centerMs",
+                centerMs > initialCenter + 100L,
+            )
+        }
+    }
+
+    @Test
+    fun canvasHeaderClickRequestsCanvasMode() {
+        var requested = false
+        setCanvasTimeline(
+            canvasItems = listOf(canvasItem("rect", MediaCanvasType.RECTANGLE, 1_000L, 4_000L)),
+            onSelectCanvasTrack = { requested = true },
+        )
+
+        compose.onNodeWithTag("nle-canvas-track-0").performTouchInput { click() }
+
+        compose.runOnIdle { assertTrue(requested) }
+    }
+
+    @Test
+    fun videoTrackHeaderStaysSelectableInCanvasMode() {
+        var selectedTrack: String? = null
+        setCanvasTimeline(
+            canvasItems = listOf(canvasItem("rect", MediaCanvasType.RECTANGLE, 1_000L, 4_000L)),
+            onSelectTrack = { selectedTrack = it },
+        )
+
+        compose.onNodeWithTag("nle-track-track-video").performTouchInput { click() }
+
+        compose.runOnIdle { assertEquals("track-video", selectedTrack) }
+    }
+
+    @Test
     fun canvasModeShowsZoomControlsAndIsolatesClips() {
         var clipSelected: String? = null
         var canvasSelected: String? = null
@@ -507,6 +561,8 @@ class NleTimelineUiTest {
         onRequestCanvasDurationPanel: (String) -> Unit = {},
         onRequestCanvasStylePanel: (String) -> Unit = {},
         onRequestCanvasTextEdit: (String) -> Unit = {},
+        onSelectTrack: (String) -> Unit = {},
+        onSelectCanvasTrack: () -> Unit = {},
     ) {
         val source = NleMediaSource(
             id = "source",
@@ -539,6 +595,8 @@ class NleTimelineUiTest {
                         pixelsPerMs = 0.02f,
                         actions = NleTimelineActions(
                             onSelectClip = onSelectClip,
+                            onSelectTrack = onSelectTrack,
+                            onSelectCanvasTrack = onSelectCanvasTrack,
                             onSeek = onSeek,
                             onSelectCanvasItem = onSelectCanvasItem,
                             onMoveCanvasItem = onMoveCanvasItem,

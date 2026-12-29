@@ -23,10 +23,13 @@ import dagger.hilt.android.EntryPointAccessors
 import dev.volumen.android.ui.library.MediaCanvasItem
 import dev.volumen.android.ui.library.MediaCanvasType
 import dev.volumen.android.ui.library.NleClip
+import dev.volumen.android.ui.library.NleExportOptions
+import dev.volumen.android.ui.library.NleGifLoopMode
 import dev.volumen.android.ui.library.NleMediaSource
 import dev.volumen.android.ui.library.NleProject
 import dev.volumen.android.ui.library.NleTrack
 import dev.volumen.android.ui.library.NleTrackType
+import dev.volumen.android.ui.library.NleVideoCodec
 import dev.volumen.android.ui.library.MediaTrimEntryPoint
 import dev.volumen.android.ui.library.MediaTrimExportKind
 import dev.volumen.android.ui.library.MediaTrimExportState
@@ -427,6 +430,260 @@ class MediaTrimFlowTest {
     }
 
     @Test
+    fun exportsNleProjectWithCustomResolutionFrameRateAndCodec() = runBlocking {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        val entryPoint = EntryPointAccessors.fromApplication(context, MediaTrimEntryPoint::class.java)
+        val input = copyAsset(context, "sample.mp4")
+        val task = fixtureTask(input, MediaKind.VIDEO)
+        val output = task.outputs.single()
+        val source = NleMediaSource(
+            id = "sample",
+            name = input.name,
+            uri = output.uri,
+            mime = "video/mp4",
+            durationMs = 1_000,
+            width = 64,
+            height = 64,
+            hasVideo = true,
+            hasAudio = false,
+        )
+        // The sample is 10 fps. Exporting at 24 fps must retime the pipeline to a constant 24 fps
+        // (reusing frames for the slower source) instead of leaving the 10 fps rate untouched.
+        val project = NleProject(
+            sources = listOf(source),
+            tracks = listOf(NleTrack("video", NleTrackType.VIDEO, "Video")),
+            clips = listOf(NleClip("clip", "sample", "video", 0, 0, 1_000)),
+            width = 64,
+            height = 64,
+        )
+        val scenario = ActivityScenario.launch(MainActivity::class.java)
+        try {
+            val h264 = startAndAwait(
+                instrumentation = instrumentation,
+                repository = entryPoint.mediaTrimRepository(),
+                task = task,
+                output = output,
+                request = MediaTrimRequest(
+                    segments = listOf(TrimSegment("nle", 0, 1_000)),
+                    project = project,
+                    projectName = "自定义导出",
+                    exportOptions = NleExportOptions(
+                        width = 32,
+                        height = 32,
+                        frameRate = 24,
+                        videoCodec = NleVideoCodec.H264,
+                        videoBitrateKbps = 1_000,
+                        audioBitrateKbps = 128,
+                    ),
+                ),
+            )
+            assertEquals(h264.error, MediaTrimPhase.COMPLETED, h264.phase)
+            assertTrue(
+                "Project name should drive the output file name: ${h264.outputName}",
+                requireNotNull(h264.outputName).startsWith("自定义导出_edit_"),
+            )
+            val h264Uri = Uri.parse(requireNotNull(h264.outputUri))
+            try {
+                val info = inspectVideoTrack(context, h264Uri)
+                assertEquals("video/avc", info.mime)
+                assertEquals(32, info.width)
+                assertEquals(32, info.height)
+                assertTrue("Unexpected container frame rate: ${info.frameRate}", info.frameRate in 23..25)
+                assertTrue(
+                    "Expected ~24 fps from timestamps, got ${info.averageFps}",
+                    info.averageFps in 23.0..25.0,
+                )
+                assertTrue(
+                    "Expected the 1s clip retimed to ~24 fps, got ${info.frameCount} frames",
+                    info.frameCount in 20..25,
+                )
+            } finally {
+                context.contentResolver.delete(h264Uri, null, null)
+                h264.completedTaskId?.let { entryPoint.downloadRepository().delete(it) }
+            }
+
+            val hevc = startAndAwait(
+                instrumentation = instrumentation,
+                repository = entryPoint.mediaTrimRepository(),
+                task = task,
+                output = output,
+                request = MediaTrimRequest(
+                    segments = listOf(TrimSegment("nle", 0, 1_000)),
+                    project = project,
+                    exportOptions = NleExportOptions(
+                        width = 48,
+                        height = 48,
+                        frameRate = 24,
+                        videoCodec = NleVideoCodec.HEVC,
+                        videoBitrateKbps = 800,
+                        audioBitrateKbps = 128,
+                    ),
+                ),
+            )
+            assertEquals(hevc.error, MediaTrimPhase.COMPLETED, hevc.phase)
+            val hevcUri = Uri.parse(requireNotNull(hevc.outputUri))
+            try {
+                val info = inspectVideoTrack(context, hevcUri)
+                assertEquals("video/hevc", info.mime)
+                assertEquals(48, info.width)
+                assertEquals(48, info.height)
+                assertTrue(
+                    "Expected ~24 fps for HEVC, got ${info.averageFps}",
+                    info.averageFps in 23.0..25.0,
+                )
+            } finally {
+                context.contentResolver.delete(hevcUri, null, null)
+                hevc.completedTaskId?.let { entryPoint.downloadRepository().delete(it) }
+            }
+        } finally {
+            scenario.close()
+            input.delete()
+        }
+    }
+
+    @Test
+    fun exportsGifWithCustomSizeColorsAndLoopCount() = runBlocking {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        val entryPoint = EntryPointAccessors.fromApplication(context, MediaTrimEntryPoint::class.java)
+        val input = copyAsset(context, "test.gif")
+        val task = fixtureTask(input, MediaKind.GIF)
+        val output = task.outputs.single()
+        val scenario = ActivityScenario.launch(MainActivity::class.java)
+        try {
+            val result = startAndAwait(
+                instrumentation = instrumentation,
+                repository = entryPoint.mediaTrimRepository(),
+                task = task,
+                output = output,
+                request = MediaTrimRequest(
+                    segments = listOf(TrimSegment("gif", 0, 400)),
+                    exportOptions = NleExportOptions(
+                        gifMaxWidth = 16,
+                        gifMaxHeight = 16,
+                        gifColors = 16,
+                        gifLoopMode = NleGifLoopMode.CUSTOM,
+                        gifLoopCount = 3,
+                    ),
+                ),
+            )
+            assertEquals(result.error, MediaTrimPhase.COMPLETED, result.phase)
+            val uri = Uri.parse(requireNotNull(result.outputUri))
+            try {
+                val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    ?: error("无法读取自定义参数的 GIF")
+                val drawable = GifDrawable(bytes)
+                try {
+                    assertEquals(16, drawable.intrinsicWidth)
+                    assertEquals(16, drawable.intrinsicHeight)
+                    assertTrue("Expected animated GIF output", drawable.numberOfFrames >= 2)
+                    assertEquals(3, drawable.loopCount)
+                } finally {
+                    drawable.recycle()
+                }
+            } finally {
+                context.contentResolver.delete(uri, null, null)
+                result.completedTaskId?.let { entryPoint.downloadRepository().delete(it) }
+            }
+        } finally {
+            scenario.close()
+            input.delete()
+        }
+    }
+
+    @Test
+    fun exportsMultiTrackProjectWithCustomFrameRateAndCanvas() = runBlocking {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        val entryPoint = EntryPointAccessors.fromApplication(context, MediaTrimEntryPoint::class.java)
+        val input = copyAsset(context, "sample.mp4")
+        val task = fixtureTask(input, MediaKind.VIDEO)
+        val output = task.outputs.single()
+        val source = NleMediaSource(
+            id = "sample",
+            name = input.name,
+            uri = output.uri,
+            mime = "video/mp4",
+            durationMs = 1_000,
+            width = 64,
+            height = 64,
+            hasVideo = true,
+            hasAudio = false,
+        )
+        val project = NleProject(
+            sources = listOf(source),
+            tracks = listOf(
+                NleTrack("overlay", NleTrackType.VIDEO, "Video 2"),
+                NleTrack("background", NleTrackType.VIDEO, "Video 1"),
+            ),
+            clips = listOf(
+                NleClip("base-clip", "sample", "background", 0, 0, 400),
+                NleClip("overlay-clip", "sample", "overlay", 100, 200, 400),
+            ),
+            canvasItems = listOf(
+                MediaCanvasItem(
+                    id = "frame-overlay",
+                    type = MediaCanvasType.RECTANGLE,
+                    startMs = 0,
+                    endMs = 400,
+                    color = Color.MAGENTA,
+                    strokeWidth = 0.08f,
+                    x = 0.1f,
+                    y = 0.1f,
+                    width = 0.8f,
+                    height = 0.8f,
+                ),
+            ),
+            width = 64,
+            height = 64,
+        )
+        val scenario = ActivityScenario.launch(MainActivity::class.java)
+        try {
+            val result = startAndAwait(
+                instrumentation = instrumentation,
+                repository = entryPoint.mediaTrimRepository(),
+                task = task,
+                output = output,
+                request = MediaTrimRequest(
+                    segments = listOf(TrimSegment("nle", 0, 400)),
+                    project = project,
+                    exportOptions = NleExportOptions(
+                        width = 32,
+                        height = 32,
+                        frameRate = 24,
+                    ),
+                ),
+            )
+            assertEquals(result.error, MediaTrimPhase.COMPLETED, result.phase)
+            val uri = Uri.parse(requireNotNull(result.outputUri))
+            try {
+                val info = inspectVideoTrack(context, uri)
+                assertEquals(32, info.width)
+                assertEquals(32, info.height)
+                assertTrue(
+                    "Expected ~24 fps for the multi-track export, got ${info.averageFps}",
+                    info.averageFps in 23.0..25.0,
+                )
+                val retriever = MediaMetadataRetriever()
+                try {
+                    retriever.setDataSource(context, uri)
+                    val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLong()
+                    assertTrue("Unexpected multi-track duration: $durationMs", durationMs != null && durationMs in 350..500)
+                } finally {
+                    retriever.release()
+                }
+            } finally {
+                context.contentResolver.delete(uri, null, null)
+                result.completedTaskId?.let { entryPoint.downloadRepository().delete(it) }
+            }
+        } finally {
+            scenario.close()
+            input.delete()
+        }
+    }
+
+    @Test
     fun burnsTimedCanvasLayersIntoGifAtLayerBoundaries() = runBlocking {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
@@ -550,6 +807,59 @@ class MediaTrimFlowTest {
         val longName = mediaTrimOutputFileName("${"汉".repeat(200)}.mp4", "mp4", MediaTrimExportKind.EDIT, emptySet())
         assertTrue(longName.toByteArray(Charsets.UTF_8).size <= 255)
         assertFalse(longName.endsWith("\uFFFD"))
+    }
+
+    private data class VideoTrackInfo(
+        val mime: String,
+        val width: Int,
+        val height: Int,
+        val frameRate: Int,
+        val frameCount: Int,
+        val averageFps: Double,
+    )
+
+    private fun inspectVideoTrack(context: Context, uri: Uri): VideoTrackInfo {
+        val extractor = MediaExtractor()
+        try {
+            extractor.setDataSource(context, uri, null)
+            for (index in 0 until extractor.trackCount) {
+                val format = extractor.getTrackFormat(index)
+                val mime = format.getString(MediaFormat.KEY_MIME).orEmpty()
+                if (!mime.startsWith("video/")) continue
+                extractor.selectTrack(index)
+                var frameCount = 0
+                var firstSampleTimeUs = -1L
+                var lastSampleTimeUs = -1L
+                val buffer = java.nio.ByteBuffer.allocate(2 * 1024 * 1024)
+                while (extractor.readSampleData(buffer, 0) >= 0) {
+                    val sampleTimeUs = extractor.sampleTime
+                    if (firstSampleTimeUs < 0) firstSampleTimeUs = sampleTimeUs
+                    lastSampleTimeUs = sampleTimeUs
+                    frameCount++
+                    extractor.advance()
+                }
+                val averageFps = if (frameCount > 1 && lastSampleTimeUs > firstSampleTimeUs) {
+                    (frameCount - 1) * 1_000_000.0 / (lastSampleTimeUs - firstSampleTimeUs)
+                } else {
+                    0.0
+                }
+                return VideoTrackInfo(
+                    mime = mime,
+                    width = format.getInteger(MediaFormat.KEY_WIDTH),
+                    height = format.getInteger(MediaFormat.KEY_HEIGHT),
+                    frameRate = if (format.containsKey(MediaFormat.KEY_FRAME_RATE)) {
+                        format.getInteger(MediaFormat.KEY_FRAME_RATE)
+                    } else {
+                        0
+                    },
+                    frameCount = frameCount,
+                    averageFps = averageFps,
+                )
+            }
+        } finally {
+            extractor.release()
+        }
+        error("No video track found in $uri")
     }
 
     private suspend fun startAndAwait(

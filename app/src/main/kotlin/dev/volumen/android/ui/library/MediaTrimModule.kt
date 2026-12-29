@@ -32,6 +32,7 @@ object MediaTrimModule {
 interface MediaTrimEntryPoint {
     fun mediaTrimRepository(): MediaTrimRepository
     fun downloadRepository(): DownloadRepository
+    fun projectRepository(): NleProjectRepository
 }
 
 @EntryPoint

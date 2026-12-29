@@ -132,6 +132,8 @@ fun MediaTrimEditorRoute(
     outputName: String,
     outputUri: String,
     mediaKind: MediaKind,
+    projectFileName: String? = null,
+    projectName: String? = null,
     onDismiss: () -> Unit,
     viewModel: MediaTrimViewModel = hiltViewModel(),
 ) {
@@ -142,8 +144,12 @@ fun MediaTrimEditorRoute(
     var textTarget by remember { mutableStateOf<CanvasTextTarget?>(null) }
     val speedTarget = state.segments.firstOrNull { it.id == speedTargetId }
 
-    LaunchedEffect(taskId, outputName, outputUri) {
-        viewModel.load(taskId, outputName, outputUri)
+    LaunchedEffect(taskId, outputName, outputUri, projectFileName, projectName) {
+        if (!projectFileName.isNullOrBlank()) {
+            viewModel.loadProject(projectFileName)
+        } else {
+            viewModel.load(taskId, outputName, outputUri, projectName)
+        }
     }
 
     val closeEditor: () -> Unit = {

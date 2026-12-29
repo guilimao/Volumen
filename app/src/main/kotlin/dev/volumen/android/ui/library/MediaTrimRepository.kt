@@ -6,6 +6,7 @@
 package dev.volumen.android.ui.library
 
 import android.content.Context
+import android.media.MediaCodecList
 import android.media.metrics.LogSessionId
 import android.media.MediaExtractor
 import android.media.MediaFormat
@@ -22,6 +23,8 @@ import androidx.media3.common.audio.SpeedProvider
 import androidx.media3.common.Effect
 import androidx.media3.common.Format
 import androidx.media3.effect.OverlayEffect
+import androidx.media3.effect.DefaultGlFrameProcessor
+import androidx.media3.transformer.AudioEncoderSettings
 import androidx.media3.transformer.Codec
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.DefaultEncoderFactory
@@ -32,9 +35,11 @@ import androidx.media3.transformer.ExportException
 import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
+import androidx.media3.transformer.VideoEncoderSettings
 import dagger.hilt.android.qualifiers.ApplicationContext
 import dev.volumen.converter.ConversionCancellation
 import dev.volumen.converter.ConversionException
+import dev.volumen.converter.AnimationLoopMode
 import dev.volumen.converter.GifOptions
 import dev.volumen.converter.MediaConverter
 import dev.volumen.data.downloads.DownloadRepository
@@ -379,9 +384,10 @@ class MediaTrimRepository(
             currentCoroutineContext().ensureActive()
             val outputDirectory = File(workDirectory, "output").apply { mkdirs() }
             val extension = if (kind == MediaKind.GIF) "gif" else "mp4"
+            val outputBaseName = request.projectName?.takeIf { it.isNotBlank() } ?: source.name
             val outputName = withContext(Dispatchers.IO) {
                 mediaTrimOutputFileName(
-                    originalName = source.name,
+                    originalName = outputBaseName,
                     extension = extension,
                     exportKind = request.exportKind,
                     existingNames = existingDownloadNames() + reservedExportNames,
@@ -393,6 +399,7 @@ class MediaTrimRepository(
                     project = request.project,
                     workDirectory = workDirectory,
                     outputName = outputName,
+                    options = request.exportOptions,
                 )
                 kind == MediaKind.GIF -> exportGif(
                     active = active,
@@ -402,6 +409,7 @@ class MediaTrimRepository(
                     segments = request.segments,
                     canvasItems = request.canvasItems,
                     outputName = outputName,
+                    options = request.exportOptions,
                 )
                 kind == MediaKind.VIDEO -> exportVideo(
                     active = active,
@@ -431,7 +439,7 @@ class MediaTrimRepository(
             val created = downloads.enqueue(
                 DownloadRequest(
                     url = source.uri,
-                    title = "${task.request.title} · " +
+                    title = "${request.projectName?.takeIf { it.isNotBlank() } ?: task.request.title} · " +
                         if (request.exportKind == MediaTrimExportKind.CLIP) "片段" else "剪辑",
                     formatSelector = "media3-trim",
                     formatLabel = if (request.project != null) {
@@ -513,6 +521,7 @@ class MediaTrimRepository(
         project: NleProject,
         workDirectory: File,
         outputName: String,
+        options: NleExportOptions,
     ): File {
         val outputDirectory = File(workDirectory, "output").apply { mkdirs() }
         val output = File(outputDirectory, outputName)
@@ -534,17 +543,33 @@ class MediaTrimRepository(
             }.toMap()
         }
         currentCoroutineContext().ensureActive()
+        val normalizedOptions = options.normalized(project.width, project.height)
+        if (normalizedOptions.videoCodec == NleVideoCodec.HEVC && !isHevcEncoderAvailable()) {
+            throw MediaTrimException("当前设备不支持 H.265 编码，请改用 H.264")
+        }
+        val targetWidth = normalizedOptions.width.takeIf { it > 0 } ?: project.width
+        val targetHeight = normalizedOptions.height.takeIf { it > 0 } ?: project.height
+        val compositionProject = if (
+            targetWidth != project.width || targetHeight != project.height
+        ) {
+            project.copy(width = targetWidth, height = targetHeight)
+        } else {
+            project
+        }
         val composition = NleCompositionBuilder.build(
-            project = project,
+            project = compositionProject,
             sourceUris = sourceUris,
             canvasItems = project.canvasItems,
+            maximumFrameRate = normalizedOptions.frameRate.takeIf { it > 0 } ?: 60,
+            frameRate = normalizedOptions.frameRate.takeIf { it > 0 },
         )
         exportWithTransformer(
             active = active,
             composition = composition,
             output = output,
-            targetWidth = project.width,
-            targetHeight = project.height,
+            targetWidth = targetWidth,
+            targetHeight = targetHeight,
+            options = normalizedOptions,
         )
         if (!output.isFile || output.length() <= 0) throw MediaTrimException("Media3 未生成有效输出")
         return output
@@ -557,6 +582,7 @@ class MediaTrimRepository(
         segments: List<TrimSegment>,
         canvasItems: List<MediaCanvasItem>,
         outputName: String,
+        options: NleExportOptions,
     ): File {
         mutableState.value = mutableState.value.copy(
             phase = MediaTrimPhase.EXPORTING,
@@ -582,6 +608,15 @@ class MediaTrimRepository(
                     frameDurationsMillis = extracted.frames.map { it.durationMillis },
                     outputFileName = outputName,
                     fallbackFps = extracted.averageFps,
+                    maxWidth = options.gifMaxWidth.takeIf { it > 0 },
+                    maxHeight = options.gifMaxHeight.takeIf { it > 0 },
+                    colors = options.gifColors.coerceIn(2, 256),
+                    loopMode = when (options.gifLoopMode) {
+                        NleGifLoopMode.INFINITE -> AnimationLoopMode.INFINITE
+                        NleGifLoopMode.ONCE -> AnimationLoopMode.ONCE
+                        NleGifLoopMode.CUSTOM -> AnimationLoopMode.CUSTOM
+                    },
+                    loopCount = options.gifLoopCount.coerceIn(1, 100),
                 ),
                 cancellation = active.conversionCancellation,
                 onProgress = { publishConversionProgress(active, it) },
@@ -600,6 +635,7 @@ class MediaTrimRepository(
         output: File,
         targetWidth: Int = 0,
         targetHeight: Int = 0,
+        options: NleExportOptions = NleExportOptions(),
     ): ExportResult = coroutineScope {
         val progressJob = launch(Dispatchers.Main.immediate) {
             val holder = ProgressHolder()
@@ -634,16 +670,45 @@ class MediaTrimRepository(
             suspendCancellableCoroutine { continuation ->
                 val transformerBuilder = Transformer.Builder(context)
                 if (targetWidth > 0 && targetHeight > 0) {
-                    // Project exports are H.264 MP4 like the single-track editor export. Keeping
-                    // the codec explicit avoids HEVC fallbacks that can silently change the size.
-                    transformerBuilder.setVideoMimeType("video/avc")
+                    // Project exports always write MP4. The codec is explicit so encoder fallbacks
+                    // cannot silently change the output; bitrates follow the user's export options.
+                    transformerBuilder.setVideoMimeType(
+                        when (options.videoCodec) {
+                            NleVideoCodec.H264 -> "video/avc"
+                            NleVideoCodec.HEVC -> "video/hevc"
+                        },
+                    )
+                    val delegateBuilder = DefaultEncoderFactory.Builder(context)
+                    if (options.videoBitrateKbps > 0) {
+                        delegateBuilder.setRequestedVideoEncoderSettings(
+                            VideoEncoderSettings.Builder()
+                                .setBitrate(options.videoBitrateKbps * 1_000)
+                                .build(),
+                        )
+                    }
+                    if (options.audioBitrateKbps > 0) {
+                        delegateBuilder.setRequestedAudioEncoderSettings(
+                            AudioEncoderSettings.Builder()
+                                .setBitrate(options.audioBitrateKbps * 1_000)
+                                .build(),
+                        )
+                    }
                     transformerBuilder.setEncoderFactory(
                         ProjectSizeEncoderFactory(
-                            delegate = DefaultEncoderFactory.Builder(context).build(),
+                            delegate = delegateBuilder.build(),
                             width = targetWidth,
                             height = targetHeight,
                         ),
                     )
+                    if (options.frameRate > 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        // Frame-rate retiming (drop/reuse frames to a constant target rate) is
+                        // applied by the FrameProcessor export pipeline through
+                        // Composition.videoFrameAggregationParameters; without an explicit
+                        // FrameProcessor factory the legacy VideoSampleExporter ignores it.
+                        transformerBuilder.setFrameProcessorFactory(
+                            DefaultGlFrameProcessor.Factory.Builder(context).build(),
+                        )
+                    }
                 }
                 val transformer = transformerBuilder
                     .addListener(object : Transformer.Listener {
@@ -678,6 +743,12 @@ class MediaTrimRepository(
             active.transformer = null
         }
     }
+
+    private fun isHevcEncoderAvailable(): Boolean = runCatching {
+        MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { info ->
+            info.isEncoder && info.supportedTypes.any { it.equals("video/hevc", ignoreCase = true) }
+        }
+    }.getOrDefault(false)
 
     private fun publishConversionProgress(
         active: ActiveTrim,

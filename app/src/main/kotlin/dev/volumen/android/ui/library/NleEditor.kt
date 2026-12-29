@@ -43,7 +43,6 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Redo
 import androidx.compose.material.icons.automirrored.filled.Undo
-import androidx.compose.material.icons.filled.Brush
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.Delete
@@ -51,10 +50,10 @@ import androidx.compose.material.icons.filled.FileUpload
 import androidx.compose.material.icons.filled.FitScreen
 import androidx.compose.material.icons.filled.GridOff
 import androidx.compose.material.icons.filled.GridOn
-import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Replay
+import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.ZoomIn
@@ -65,13 +64,13 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SnackbarHost
@@ -98,6 +97,8 @@ import androidx.compose.material3.ColorScheme
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
@@ -169,6 +170,8 @@ private fun NleEditorContent(
     var showExportPanel by remember { mutableStateOf(true) }
     var textTarget by remember { mutableStateOf<CanvasTextTarget?>(null) }
     var canvasCard by remember { mutableStateOf<NleCanvasCard?>(null) }
+    var showSaveDialog by rememberSaveable { mutableStateOf(false) }
+    var showExportOptions by rememberSaveable { mutableStateOf(false) }
     var timelineViewportWidthDp by remember { mutableStateOf(0f) }
     var floatingPanel by remember { mutableStateOf<NleFloatingPanel?>(null) }
     var renameTrackId by remember { mutableStateOf<String?>(null) }
@@ -292,7 +295,14 @@ private fun NleEditorContent(
                     onBack = dismissEditor,
                     onUndo = viewModel::undoProject,
                     onRedo = viewModel::redoProject,
-                    onExport = viewModel::export,
+                    onExport = { showExportOptions = true },
+                    onSave = {
+                        if (state.projectFileName == null) {
+                            showSaveDialog = true
+                        } else {
+                            viewModel.saveProject()
+                        }
+                    },
                     enabled = state.ready && !export.running && !state.importing,
                     snappingEnabled = snappingEnabled,
                     pixelsPerMs = pixelsPerMs,
@@ -343,6 +353,34 @@ private fun NleEditorContent(
                     viewModel.updateCanvasItem(item)
                 }
                 textTarget = null
+            },
+        )
+    }
+
+    if (showSaveDialog) {
+        NleSaveProjectDialog(
+            initialName = state.projectName
+                ?: state.source?.output?.name?.substringBeforeLast('.', "")?.ifBlank { "未命名项目" }
+                ?: "未命名项目",
+            enabled = state.ready && !state.projectSaving,
+            onDismiss = { showSaveDialog = false },
+            onConfirm = { name ->
+                showSaveDialog = false
+                viewModel.saveProject(name)
+            },
+        )
+    }
+
+    if (showExportOptions) {
+        NleExportOptionsDialog(
+            state = state,
+            options = state.exportOptions,
+            enabled = state.ready && !export.running && !state.importing,
+            onDismiss = { showExportOptions = false },
+            onConfirm = { options ->
+                showExportOptions = false
+                viewModel.updateExportOptions(options)
+                viewModel.export()
             },
         )
     }
@@ -454,6 +492,7 @@ private fun NleWorkspace(
     onUndo: () -> Unit,
     onRedo: () -> Unit,
     onExport: () -> Unit,
+    onSave: () -> Unit,
     enabled: Boolean,
     snappingEnabled: Boolean,
     pixelsPerMs: Float,
@@ -510,13 +549,11 @@ private fun NleWorkspace(
                 onUndo = onUndo,
                 onRedo = onRedo,
                 onExport = onExport,
+                onSave = onSave,
             )
         },
         transport = {
             NlePlaybackControls(state = state, enabled = enabled, viewModel = viewModel)
-        },
-        modeTabs = {
-            NleModeTabs(mode = mode, enabled = enabled, onModeChange = viewModel::setEditorMode)
         },
         toolbar = { compact, maxHeight ->
             if (mode == NleEditorMode.CANVAS) {
@@ -564,6 +601,7 @@ private fun NleWorkspace(
                     onSelectClip = viewModel::toggleClipSelection,
                     onSelectClipGroup = viewModel::selectClip,
                     onSelectTrack = viewModel::selectTrack,
+                    onSelectCanvasTrack = viewModel::selectCanvasTrack,
                     onMoveClips = { ids, primary, delta, track ->
                         viewModel.moveClips(ids, primary, delta, track)
                     },
@@ -667,6 +705,7 @@ private fun NleActionStrip(
     onUndo: () -> Unit,
     onRedo: () -> Unit,
     onExport: () -> Unit,
+    onSave: () -> Unit,
 ) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -677,7 +716,7 @@ private fun NleActionStrip(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp),
         ) {
             val availableWidth = maxWidth
-            val showTitle = availableWidth >= 300.dp
+            val showTitle = availableWidth >= 320.dp
             val showExportLabel = availableWidth >= 260.dp
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -687,11 +726,13 @@ private fun NleActionStrip(
                     Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
                 }
                 if (showTitle) {
-                    Text(
-                        text = state.source?.output?.name?.ifBlank { "未命名项目" }.orEmpty()
+                    val title = state.projectName?.takeIf { it.isNotBlank() }
+                        ?: state.source?.output?.name?.ifBlank { "未命名项目" }.orEmpty()
                             .ifBlank {
                                 if (state.source?.kind == MediaKind.GIF) "GIF 剪辑" else "多轨剪辑"
-                            },
+                            }
+                    Text(
+                        text = title + if (state.projectDirty) " *" else "",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
@@ -712,6 +753,22 @@ private fun NleActionStrip(
                     enabled = state.canRedoProject && !export.running && !state.importing,
                 ) {
                     Icon(Icons.AutoMirrored.Filled.Redo, contentDescription = "重做项目编辑")
+                }
+                IconButton(
+                    onClick = onSave,
+                    enabled = state.ready && !state.loading && !state.projectSaving &&
+                        !export.running && !state.importing && state.project != null,
+                    modifier = Modifier.testTag("nle-save-project"),
+                ) {
+                    if (state.projectSaving) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = NlePrimary,
+                        )
+                    } else {
+                        Icon(Icons.Default.Save, contentDescription = "保存项目")
+                    }
                 }
                 Button(
                     onClick = onExport,
@@ -752,7 +809,6 @@ internal fun NleResponsiveWorkspace(
     preview: @Composable (Modifier) -> Unit,
     actions: @Composable () -> Unit,
     transport: @Composable () -> Unit,
-    modeTabs: @Composable () -> Unit,
     toolbar: @Composable (compact: Boolean, maxHeight: Dp) -> Unit,
     timeline: @Composable (modifier: Modifier, compact: Boolean) -> Unit,
     inspector: (@Composable (compact: Boolean) -> Unit)? = null,
@@ -807,7 +863,6 @@ internal fun NleResponsiveWorkspace(
                 )
                 actions()
                 transport()
-                modeTabs()
                 toolbar(true, 64.dp)
                 timeline(Modifier.fillMaxWidth().height(200.dp), true)
                 if (contextContent != null) {
@@ -836,7 +891,6 @@ internal fun NleResponsiveWorkspace(
                     preview(Modifier.fillMaxWidth().weight(1f).testTag("nle-preview-pane"))
                     actions()
                     transport()
-                    modeTabs()
                 }
                 NlePreviewResizeHandle(
                     horizontal = false,
@@ -901,7 +955,6 @@ internal fun NleResponsiveWorkspace(
                 )
                 actions()
                 transport()
-                modeTabs()
                 toolbar(compact, toolbarMax)
                 timeline(Modifier.fillMaxWidth().weight(1f), compact)
                 if (contextContent != null) {
@@ -1032,13 +1085,24 @@ private fun NlePreview(
                     contentColor = MaterialTheme.colorScheme.onErrorContainer,
                     shape = RoundedCornerShape(8.dp),
                 ) {
-                    Text(
-                        message,
-                        modifier = Modifier.padding(8.dp),
-                        style = MaterialTheme.typography.labelSmall,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(start = 8.dp, end = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            message,
+                            modifier = Modifier.weight(1f).padding(vertical = 8.dp),
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        TextButton(
+                            onClick = viewModel::retryPreview,
+                            modifier = Modifier.testTag("nle-preview-retry"),
+                        ) {
+                            Text("重试", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
                 }
             }
         }
@@ -1132,52 +1196,6 @@ private fun NleTransportButton(
     ) {
         Box(modifier = Modifier.size(40.dp), contentAlignment = Alignment.Center) {
             content()
-        }
-    }
-}
-
-@Composable
-private fun NleModeTabs(
-    mode: NleEditorMode,
-    enabled: Boolean,
-    onModeChange: (NleEditorMode) -> Unit,
-) {
-    val modes = listOf(NleEditorMode.EDIT, NleEditorMode.CANVAS)
-    val labels = mapOf(
-        NleEditorMode.EDIT to "剪辑",
-        NleEditorMode.CANVAS to "画布",
-    )
-    val icons = mapOf(
-        NleEditorMode.EDIT to Icons.Default.Movie,
-        NleEditorMode.CANVAS to Icons.Default.Brush,
-    )
-    PrimaryTabRow(
-        selectedTabIndex = modes.indexOf(mode).coerceAtLeast(0),
-        containerColor = NleSurface,
-        contentColor = NlePrimary,
-    ) {
-        modes.forEach { item ->
-            Tab(
-                selected = mode == item,
-                onClick = { onModeChange(item) },
-                enabled = enabled,
-                modifier = Modifier
-                    .heightIn(min = 44.dp)
-                    .testTag(
-                        when (item) {
-                            NleEditorMode.EDIT -> "nle-mode-edit"
-                            NleEditorMode.CANVAS -> "nle-mode-canvas"
-                        },
-                    ),
-                text = { Text(labels.getValue(item), style = MaterialTheme.typography.labelLarge) },
-                icon = {
-                    Icon(
-                        icons.getValue(item),
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp),
-                    )
-                },
-            )
         }
     }
 }
@@ -1763,6 +1781,378 @@ private fun CompactNleExportPanel(
             }
         }
     }
+}
+
+@Composable
+private fun NleSaveProjectDialog(
+    initialName: String,
+    enabled: Boolean,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit,
+) {
+    var name by remember(initialName) { mutableStateOf(initialName) }
+    val trimmed = name.trim()
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("保存项目") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "项目会保存到保存文件夹的 Projects 目录中，之后可在媒体库的“剪辑项目”中打开。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { if (it.length <= 60) name = it },
+                    label = { Text("项目名称") },
+                    singleLine = true,
+                    enabled = enabled,
+                    modifier = Modifier.fillMaxWidth().testTag("nle-project-name-field"),
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirm(trimmed) },
+                enabled = enabled && trimmed.isNotBlank(),
+                modifier = Modifier.testTag("nle-save-project-confirm"),
+            ) {
+                Text("保存")
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+    )
+}
+
+@Composable
+private fun NleExportOptionsDialog(
+    state: MediaTrimEditorState,
+    options: NleExportOptions,
+    enabled: Boolean,
+    onDismiss: () -> Unit,
+    onConfirm: (NleExportOptions) -> Unit,
+) {
+    val isGif = state.source?.kind == MediaKind.GIF
+    val projectWidth = state.project?.width?.takeIf { it > 0 } ?: state.width.takeIf { it > 0 } ?: 1280
+    val projectHeight = state.project?.height?.takeIf { it > 0 } ?: state.height.takeIf { it > 0 } ?: 720
+    var widthText by remember(options, isGif, projectWidth) {
+        mutableStateOf(
+            if (isGif) {
+                options.gifMaxWidth.toString()
+            } else {
+                (options.width.takeIf { it > 0 } ?: projectWidth).toString()
+            },
+        )
+    }
+    var heightText by remember(options, isGif, projectHeight) {
+        mutableStateOf(
+            if (isGif) {
+                options.gifMaxHeight.toString()
+            } else {
+                (options.height.takeIf { it > 0 } ?: projectHeight).toString()
+            },
+        )
+    }
+    var frameRateText by remember(options) { mutableStateOf(options.frameRate.toString()) }
+    var videoBitrateText by remember(options) {
+        mutableStateOf(options.videoBitrateKbps.toString())
+    }
+    var audioBitrateText by remember(options) {
+        mutableStateOf(options.audioBitrateKbps.toString())
+    }
+    var gifColorsText by remember(options) { mutableStateOf(options.gifColors.toString()) }
+    var gifLoopMode by remember(options) { mutableStateOf(options.gifLoopMode) }
+    var gifLoopCountText by remember(options) { mutableStateOf(options.gifLoopCount.toString()) }
+    var codec by remember(options) { mutableStateOf(options.videoCodec) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        modifier = Modifier.testTag("nle-export-options-dialog"),
+        title = { Text("导出设置") },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth().heightIn(max = 480.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (isGif) {
+                    Text("GIF 导出参数", style = MaterialTheme.typography.labelLarge, color = NlePrimary)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = widthText,
+                            onValueChange = { widthText = it.filter(Char::isDigit).take(5) },
+                            label = { Text("最大宽度 (0=原尺寸)") },
+                            singleLine = true,
+                            enabled = enabled,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.weight(1f).testTag("nle-export-gif-width"),
+                        )
+                        OutlinedTextField(
+                            value = heightText,
+                            onValueChange = { heightText = it.filter(Char::isDigit).take(5) },
+                            label = { Text("最大高度 (0=原尺寸)") },
+                            singleLine = true,
+                            enabled = enabled,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.weight(1f).testTag("nle-export-gif-height"),
+                        )
+                    }
+                    OutlinedTextField(
+                        value = gifColorsText,
+                        onValueChange = { gifColorsText = it.filter(Char::isDigit).take(3) },
+                        label = { Text("颜色数 (2–256)") },
+                        singleLine = true,
+                        enabled = enabled,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.fillMaxWidth().testTag("nle-export-gif-colors"),
+                    )
+                    Text("循环方式", style = MaterialTheme.typography.labelMedium)
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        NleExportChoiceChip(
+                            label = "无限循环",
+                            selected = gifLoopMode == NleGifLoopMode.INFINITE,
+                            enabled = enabled,
+                            onClick = { gifLoopMode = NleGifLoopMode.INFINITE },
+                        )
+                        NleExportChoiceChip(
+                            label = "播放一次",
+                            selected = gifLoopMode == NleGifLoopMode.ONCE,
+                            enabled = enabled,
+                            onClick = { gifLoopMode = NleGifLoopMode.ONCE },
+                        )
+                        NleExportChoiceChip(
+                            label = "自定义次数",
+                            selected = gifLoopMode == NleGifLoopMode.CUSTOM,
+                            enabled = enabled,
+                            onClick = { gifLoopMode = NleGifLoopMode.CUSTOM },
+                        )
+                    }
+                    if (gifLoopMode == NleGifLoopMode.CUSTOM) {
+                        OutlinedTextField(
+                            value = gifLoopCountText,
+                            onValueChange = { gifLoopCountText = it.filter(Char::isDigit).take(3) },
+                            label = { Text("循环次数 (1–100)") },
+                            singleLine = true,
+                            enabled = enabled,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.fillMaxWidth().testTag("nle-export-gif-loop-count"),
+                        )
+                    }
+                } else {
+                    Text("视频导出参数", style = MaterialTheme.typography.labelLarge, color = NlePrimary)
+                    Text("分辨率", style = MaterialTheme.typography.labelMedium)
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        listOf(
+                            "项目尺寸" to (projectWidth to projectHeight),
+                            "1080p" to (1920 to 1080),
+                            "720p" to (1280 to 720),
+                            "480p" to (854 to 480),
+                        ).forEach { (label, size) ->
+                            NleExportChoiceChip(
+                                label = label,
+                                selected = widthText == size.first.toString() &&
+                                    heightText == size.second.toString(),
+                                enabled = enabled,
+                                onClick = {
+                                    widthText = size.first.toString()
+                                    heightText = size.second.toString()
+                                },
+                            )
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = widthText,
+                            onValueChange = { widthText = it.filter(Char::isDigit).take(5) },
+                            label = { Text("宽度") },
+                            singleLine = true,
+                            enabled = enabled,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.weight(1f).testTag("nle-export-width"),
+                        )
+                        OutlinedTextField(
+                            value = heightText,
+                            onValueChange = { heightText = it.filter(Char::isDigit).take(5) },
+                            label = { Text("高度") },
+                            singleLine = true,
+                            enabled = enabled,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.weight(1f).testTag("nle-export-height"),
+                        )
+                    }
+                    Text("帧率", style = MaterialTheme.typography.labelMedium)
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        listOf(0 to "自动", 24 to "24", 30 to "30", 60 to "60").forEach { (fps, label) ->
+                            NleExportChoiceChip(
+                                label = label,
+                                selected = frameRateText == fps.toString(),
+                                enabled = enabled,
+                                onClick = { frameRateText = fps.toString() },
+                            )
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = frameRateText,
+                            onValueChange = { frameRateText = it.filter(Char::isDigit).take(3) },
+                            label = { Text("帧率 (0=自动)") },
+                            singleLine = true,
+                            enabled = enabled,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.weight(1f).testTag("nle-export-fps"),
+                        )
+                        OutlinedTextField(
+                            value = audioBitrateText,
+                            onValueChange = { audioBitrateText = it.filter(Char::isDigit).take(4) },
+                            label = { Text("音频码率 kbps") },
+                            singleLine = true,
+                            enabled = enabled,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.weight(1f).testTag("nle-export-audio-bitrate"),
+                        )
+                    }
+                    Text("视频编码", style = MaterialTheme.typography.labelMedium)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        NleExportChoiceChip(
+                            label = "H.264",
+                            selected = codec == NleVideoCodec.H264,
+                            enabled = enabled,
+                            onClick = { codec = NleVideoCodec.H264 },
+                        )
+                        NleExportChoiceChip(
+                            label = "H.265 / HEVC",
+                            selected = codec == NleVideoCodec.HEVC,
+                            enabled = enabled,
+                            onClick = { codec = NleVideoCodec.HEVC },
+                        )
+                    }
+                    OutlinedTextField(
+                        value = videoBitrateText,
+                        onValueChange = { videoBitrateText = it.filter(Char::isDigit).take(6) },
+                        label = { Text("视频码率 kbps (0=自动)") },
+                        singleLine = true,
+                        enabled = enabled,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.fillMaxWidth().testTag("nle-export-video-bitrate"),
+                    )
+                    Text(
+                        "输出为 MP4；H.265 需要设备编码器支持。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                error?.let { message ->
+                    Text(
+                        message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val width = widthText.toIntOrNull()
+                    val height = heightText.toIntOrNull()
+                    if (width == null || height == null) {
+                        error = "请输入有效的尺寸"
+                        return@Button
+                    }
+                    if (isGif) {
+                        val colors = gifColorsText.toIntOrNull()
+                        val loopCount = gifLoopCountText.toIntOrNull()
+                        if (width !in 0..4096 || height !in 0..4096 || (width in 1..31) || (height in 1..31)) {
+                            error = "GIF 最大宽高应为 0（原尺寸）或 32–4096"
+                            return@Button
+                        }
+                        if (colors == null || colors !in 2..256) {
+                            error = "颜色数应在 2–256 之间"
+                            return@Button
+                        }
+                        if (gifLoopMode == NleGifLoopMode.CUSTOM &&
+                            (loopCount == null || loopCount !in 1..100)
+                        ) {
+                            error = "循环次数应在 1–100 之间"
+                            return@Button
+                        }
+                        onConfirm(
+                            options.copy(
+                                gifMaxWidth = width,
+                                gifMaxHeight = height,
+                                gifColors = colors,
+                                gifLoopMode = gifLoopMode,
+                                gifLoopCount = loopCount ?: options.gifLoopCount,
+                            ).normalized(projectWidth, projectHeight),
+                        )
+                    } else {
+                        val fps = frameRateText.toIntOrNull()
+                        val videoBitrate = videoBitrateText.toIntOrNull()
+                        val audioBitrate = audioBitrateText.toIntOrNull()
+                        if (width !in 16..7680 || height !in 16..7680) {
+                            error = "分辨率应在 16–7680 之间"
+                            return@Button
+                        }
+                        if (fps == null || (fps != 0 && fps !in 12..120)) {
+                            error = "帧率应为 0（自动）或 12–120"
+                            return@Button
+                        }
+                        if (videoBitrate == null ||
+                            (videoBitrate != 0 && videoBitrate !in 500..100_000)
+                        ) {
+                            error = "视频码率应为 0（自动）或 500–100000 kbps"
+                            return@Button
+                        }
+                        if (audioBitrate == null || audioBitrate !in 64..512) {
+                            error = "音频码率应在 64–512 kbps 之间"
+                            return@Button
+                        }
+                        onConfirm(
+                            options.copy(
+                                width = width,
+                                height = height,
+                                frameRate = fps,
+                                videoCodec = codec,
+                                videoBitrateKbps = videoBitrate,
+                                audioBitrateKbps = audioBitrate,
+                            ).normalized(projectWidth, projectHeight),
+                        )
+                    }
+                },
+                enabled = enabled,
+                modifier = Modifier.testTag("nle-export-confirm"),
+            ) {
+                Text("开始导出")
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+    )
+}
+
+@Composable
+private fun NleExportChoiceChip(
+    label: String,
+    selected: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    FilterChip(
+        selected = selected,
+        onClick = onClick,
+        enabled = enabled,
+        label = { Text(label, style = MaterialTheme.typography.labelSmall) },
+    )
 }
 
 @Composable

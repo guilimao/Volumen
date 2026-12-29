@@ -11,6 +11,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitHorizontalTouchSlopOrCancellation
 import androidx.compose.foundation.gestures.awaitTouchSlopOrCancellation
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.drag
 import androidx.compose.foundation.gestures.horizontalDrag
 import androidx.compose.foundation.gestures.scrollBy
@@ -33,6 +34,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Brush
+import androidx.compose.material.icons.filled.DragHandle
 import androidx.compose.material.icons.filled.FitScreen
 import androidx.compose.material.icons.filled.ZoomIn
 import androidx.compose.material3.DropdownMenu
@@ -97,6 +99,7 @@ private const val NLE_TIMELINE_COMPACT_TRACK_HEIGHT_DP = 48
 private const val NLE_TIMELINE_COMPACT_CLIP_HEIGHT_DP = 40
 private const val NLE_TIMELINE_COMPACT_CANVAS_ITEM_HEIGHT_DP = 36
 private const val NLE_CANVAS_ROW_KEY = "__nle_canvas_layer__"
+private const val NLE_WHEEL_SCROLL_FACTOR = 1.6f
 
 private val NleVideoClipColor = Color(0xFF65452F)
 private val NleAudioClipColor = Color(0xFF28504A)
@@ -177,6 +180,7 @@ internal data class NleTimelineActions(
     val onSelectClip: (String) -> Unit = {},
     val onSelectClipGroup: (String) -> Unit = {},
     val onSelectTrack: (String) -> Unit = {},
+    val onSelectCanvasTrack: () -> Unit = {},
     val onMoveClips: (Set<String>, String, Long, String?) -> Unit = { _, _, _, _ -> },
     val onTrimClipStart: (String, Long) -> Unit = { _, _ -> },
     val onTrimClipEnd: (String, Long) -> Unit = { _, _ -> },
@@ -416,7 +420,8 @@ internal fun NleTimeline(
             if (width > 0) {
                 val pointerX = session.downContentX +
                     session.pointerDeltaPx -
-                    scrollOffsetState.value
+                    scrollOffsetState.value +
+                    session.scrollDeltaPx
                 val leftDistance = pointerX
                 val rightDistance = width - pointerX
                 val step = when {
@@ -451,7 +456,8 @@ internal fun NleTimeline(
             if (width > 0) {
                 val pointerX = session.downContentX +
                     session.pointerDeltaPx -
-                    scrollOffsetState.value
+                    scrollOffsetState.value +
+                    session.scrollDeltaPx
                 val leftDistance = pointerX
                 val rightDistance = width - pointerX
                 val step = when {
@@ -705,6 +711,17 @@ internal fun NleTimeline(
             )
         }
 
+        NleTimelineWheel(
+            enabled = enabled,
+            scrollOffsetPx = scrollOffsetPx,
+            maxScrollPx = maxScrollPx,
+            compact = compact,
+            onScrollBy = { delta ->
+                scrollOffsetState.value = (scrollOffsetState.value + delta)
+                    .coerceIn(0f, maxScrollPx)
+            },
+        )
+
         Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
             Row(modifier = Modifier.fillMaxSize().verticalScroll(verticalScrollState)) {
                 Column(
@@ -730,7 +747,8 @@ internal fun NleTimeline(
                                 laneCount = row.canvasLaneCount,
                                 selected = row.canvasItems.any { it.id == state.selectedCanvasItemId },
                                 emphasized = state.editorMode == NleEditorMode.CANVAS,
-                                enabled = canvasEnabled,
+                                enabled = enabled,
+                                onSelect = actions.onSelectCanvasTrack,
                                 modifier = Modifier
                                     .height(trackHeight)
                                     .testTag("nle-canvas-track-${row.canvasLaneIndex}"),
@@ -741,7 +759,7 @@ internal fun NleTimeline(
                                 track = track,
                                 selected = state.selectedTrackId == track.id,
                                 emphasized = false,
-                                enabled = clipEnabled,
+                                enabled = enabled,
                                 onSelect = { actions.onSelectTrack(track.id) },
                                 onLongPress = { actions.onSelectTrack(track.id) },
                                 menuActions = buildList {
@@ -1071,11 +1089,13 @@ internal fun NleTimeline(
                         val isItemDragging = dragSession != null || canvasDragSession != null
                         val dragGuideX = when {
                             dragSession != null -> (
-                                dragSession.downContentX + dragSession.pointerDeltaPx -
+                                dragSession.downContentX + dragSession.pointerDeltaPx +
+                                    dragSession.scrollDeltaPx -
                                     scrollOffsetPx
                                 )
                             canvasDragSession != null -> (
-                                canvasDragSession.downContentX + canvasDragSession.pointerDeltaPx -
+                                canvasDragSession.downContentX + canvasDragSession.pointerDeltaPx +
+                                    canvasDragSession.scrollDeltaPx -
                                     scrollOffsetPx
                                 )
                             else -> null
@@ -1214,7 +1234,8 @@ private fun NleDragGhost(
     dragTargetTrackId: String?,
 ) {
     val density = LocalDensity.current
-    val pointerX = session.downContentX + session.pointerDeltaPx - scrollOffsetPx
+    val pointerX = session.downContentX + session.pointerDeltaPx +
+        session.scrollDeltaPx - scrollOffsetPx
     val pointerY = session.pointerContentY - verticalScrollPx
     val minGhostWidthPx = with(density) { 72.dp.toPx() }
     val maxGhostWidthPx = (viewportWidthPx * 0.72f)
@@ -1374,6 +1395,81 @@ private fun nleClipMenuActions(
             onClick = actions.onDeleteSelected,
         ),
     )
+}
+
+@Composable
+private fun NleTimelineWheel(
+    enabled: Boolean,
+    scrollOffsetPx: Float,
+    maxScrollPx: Float,
+    compact: Boolean,
+    onScrollBy: (Float) -> Unit,
+) {
+    val density = LocalDensity.current
+    val canScroll = enabled && maxScrollPx > 0.5f
+    val currentOnScrollBy by rememberUpdatedState(onScrollBy)
+    val wheelShape = RoundedCornerShape(16.dp)
+    val tickColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(if (compact) 28.dp else 32.dp)
+            .clip(wheelShape)
+            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+            .border(
+                1.dp,
+                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.8f),
+                wheelShape,
+            )
+            .alpha(if (canScroll) 1f else 0.55f)
+            .pointerInput(enabled, maxScrollPx) {
+                if (!enabled || maxScrollPx <= 0f) return@pointerInput
+                detectDragGestures { change, dragAmount ->
+                    change.consume()
+                    // Any point on the bar can start a drag; dragging left advances the timeline.
+                    currentOnScrollBy(-dragAmount.x * NLE_WHEEL_SCROLL_FACTOR)
+                }
+            }
+            .testTag("nle-timeline-wheel")
+            .semantics { contentDescription = "时间轴滚轮" },
+        contentAlignment = Alignment.Center,
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val gap = with(density) { 10.dp.toPx() }
+            val tickHeight = size.height * 0.38f
+            val shift = (scrollOffsetPx * 0.06f) % gap
+            var x = -gap + shift
+            while (x < size.width + gap) {
+                drawLine(
+                    color = tickColor,
+                    start = Offset(x, size.height / 2f - tickHeight / 2f),
+                    end = Offset(x, size.height / 2f + tickHeight / 2f),
+                    strokeWidth = 1.dp.toPx(),
+                )
+                x += gap
+            }
+        }
+        Row(
+            modifier = Modifier
+                .clip(RoundedCornerShape(12.dp))
+                .background(MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.94f))
+                .padding(horizontal = 10.dp, vertical = 3.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                Icons.Default.DragHandle,
+                contentDescription = null,
+                modifier = Modifier.size(16.dp),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                if (canScroll) "滑动时间轴" else "时间轴已适配",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
 }
 
 @Composable
@@ -1585,12 +1681,14 @@ private fun NleCanvasTrackHeader(
     selected: Boolean,
     emphasized: Boolean,
     enabled: Boolean,
+    onSelect: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Row(
         modifier = modifier
             .fillMaxWidth()
             .alpha(if (enabled) 1f else 0.55f)
+            .clickable(enabled = enabled, onClick = onSelect)
             .background(
                 if (emphasized) MaterialTheme.colorScheme.primaryContainer
                 else MaterialTheme.colorScheme.surfaceContainerHigh,

@@ -113,9 +113,6 @@ class NleWorkspaceLayoutTest {
                         transport = {
                             Box(Modifier.fillMaxWidth().height(40.dp).testTag("test-transport"))
                         },
-                        modeTabs = {
-                            Box(Modifier.fillMaxWidth().height(40.dp).testTag("test-tabs"))
-                        },
                         toolbar = { _, _ ->
                             Box(Modifier.fillMaxWidth().height(40.dp).testTag("test-toolbar"))
                         },
@@ -160,9 +157,6 @@ class NleWorkspaceLayoutTest {
                         },
                         transport = {
                             Box(Modifier.fillMaxWidth().height(40.dp).testTag("test-transport"))
-                        },
-                        modeTabs = {
-                            Box(Modifier.fillMaxWidth().height(40.dp).testTag("test-tabs"))
                         },
                         toolbar = { _, _ ->
                             Box(Modifier.fillMaxWidth().height(40.dp).testTag("test-toolbar"))
