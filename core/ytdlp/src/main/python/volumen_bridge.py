@@ -749,6 +749,595 @@ def _progress_hook(task_id, token):
     return hook
 
 
+_PARALLEL_CANCELLED = "__VOLUMEN_CANCELLED__"
+_PARALLEL_ABORT = "__VOLUMEN_PARALLEL_ABORT__"
+# A cancellation token also represents a pause: DownloadService keeps the staging directory so
+# the task can resume, and deletes it when the task is really cancelled. Keep yt-dlp's resumable
+# .part/.ytdl artifacts on pause; merge temporaries are still removed.
+_KEEP_RESUMABLE_ON_CANCEL = True
+
+
+class _ParallelFallback(Exception):
+    """The parallel path cannot be used; the serial yt-dlp downloader should take over."""
+
+    def __init__(self, reason, quiet=False):
+        Exception.__init__(self, reason)
+        self.reason = reason
+        self.quiet = quiet
+
+
+class _ParallelAbort(RuntimeError):
+    """Raised from a stream hook once its sibling stream has failed."""
+
+
+def _is_cancelled_error(error, token=None):
+    return (token is not None and _cancelled(token)) or _PARALLEL_CANCELLED in str(error)
+
+
+def _selector_uses_merge(selector):
+    """Return True when a format selector combines streams with a top-level '+' operator."""
+    if not isinstance(selector, str):
+        return False
+    depth = 0
+    for char in selector:
+        if char == "[":
+            depth += 1
+        elif char == "]" and depth:
+            depth -= 1
+        elif char == "+" and depth == 0:
+            return True
+    return False
+
+
+def _parallel_download_eligible(options):
+    """Only merged video+audio selectors can overlap; every other path stays unchanged."""
+    if not options.get("ffmpeg_path"):
+        return False
+    if options.get("extract_audio_m4a"):
+        return False
+    if options.get("engine") == "gallery-dl":
+        return False
+    if (options.get("media_kind") or "VIDEO") != "VIDEO":
+        return False
+    return _selector_uses_merge(options.get("format_selector"))
+
+
+def _safe_stream_format_id(format_id):
+    return isinstance(format_id, str) and bool(format_id) and not any(
+        value in format_id for value in ("/", "\\", "\x00")
+    )
+
+
+def _stream_part_path(final_path, format_id, extension):
+    """Mirror yt-dlp's requested-formats part naming: <base>.f<format_id>.<merged_ext>."""
+    base, real_extension = os.path.splitext(final_path)
+    if real_extension[1:].lower() == extension.lower():
+        return f"{base}.f{format_id}{real_extension}"
+    return f"{base}.f{format_id}.{extension}"
+
+
+def _part_artifact_paths(part_path):
+    directory, name = os.path.split(part_path)
+    paths = {part_path, part_path + ".part", part_path + ".ytdl"}
+    try:
+        entries = os.listdir(directory)
+    except OSError:
+        entries = []
+    for entry in entries:
+        if entry == name or entry.startswith(name + "."):
+            paths.add(os.path.join(directory, entry))
+    return paths
+
+
+def _merge_artifact_paths(final_path):
+    base, extension = os.path.splitext(final_path)
+    return {final_path, f"{base}.temp{extension}"}
+
+
+def _cleanup_parallel_artifacts(part_paths, final_path=None, remove_parts=True, remove_final=False):
+    """Delete temporary parallel files; returns the paths that were removed."""
+    removed = []
+    if remove_parts:
+        for part_path in part_paths:
+            for path in _part_artifact_paths(part_path):
+                try:
+                    os.remove(path)
+                    removed.append(path)
+                except OSError:
+                    pass
+    if final_path:
+        for path in _merge_artifact_paths(final_path):
+            if path == final_path and not remove_final:
+                continue
+            try:
+                os.remove(path)
+                removed.append(path)
+            except OSError:
+                pass
+    return removed
+
+
+def _cleanup_cancelled_parallel(part_paths, final_path=None, tracker=None):
+    if not _KEEP_RESUMABLE_ON_CANCEL:
+        _cleanup_parallel_artifacts(part_paths, final_path, remove_parts=True, remove_final=False)
+        return
+    # Keep yt-dlp's .part/.ytdl/fragment resume state and any completed stream part. A stream
+    # that did not finish should not leave a direct-write target file behind, because resume
+    # would otherwise treat that partial file as already downloaded.
+    for index, part_path in enumerate(part_paths):
+        if tracker is not None and tracker.finished(index):
+            continue
+        try:
+            os.remove(part_path)
+        except OSError:
+            pass
+    _cleanup_parallel_artifacts(part_paths, final_path, remove_parts=False, remove_final=False)
+
+
+def _share_cookiejar(worker, source):
+    """The extractor may have received cookies that the stream downloaders also need."""
+    try:
+        cookiejar = source.cookiejar
+    except Exception:
+        return
+    try:
+        worker.cookiejar = cookiejar
+    except Exception:
+        pass
+
+
+def _ffmpeg_merger(yt_dlp, ydl):
+    postprocessor = getattr(yt_dlp, "postprocessor", None)
+    merger_class = getattr(postprocessor, "FFmpegMergerPP", None)
+    if merger_class is None:
+        from yt_dlp.postprocessor import FFmpegMergerPP as merger_class
+    return merger_class(ydl)
+
+
+def _existing_size(path):
+    for candidate in (path, path + ".part"):
+        try:
+            if os.path.isfile(candidate):
+                return os.path.getsize(candidate)
+        except OSError:
+            pass
+    return 0
+
+
+class _ParallelProgress:
+    """Combines both stream progress hooks into a single monotonic task progress stream."""
+
+    def __init__(self, task_id, token, formats, part_paths):
+        self.task_id = task_id
+        self.token = token
+        self.part_paths = list(part_paths)
+        self._lock = threading.Lock()
+        self._abort = threading.Event()
+        self._cancelled = False
+        self._failure = None
+        self._states = []
+        for format_info, part_path in zip(formats, part_paths):
+            total = _int(format_info.get("filesize") or format_info.get("filesize_approx"))
+            downloaded = _existing_size(part_path)
+            if total is not None and downloaded > total:
+                total = downloaded
+            self._states.append({
+                "downloaded": downloaded,
+                "total": total,
+                "speed": None,
+                "eta": None,
+                "fragment_index": None,
+                "fragment_count": None,
+                "finished": False,
+            })
+
+    def hook(self, index):
+        def callback(data):
+            self._on_progress(index, data)
+        return callback
+
+    def _finished_size(self, index, data):
+        for candidate in (data.get("filename"), self.part_paths[index]):
+            if not isinstance(candidate, str) or not candidate:
+                continue
+            try:
+                if os.path.isfile(candidate):
+                    return os.path.getsize(candidate)
+            except OSError:
+                pass
+        return None
+
+    def _on_progress(self, index, data):
+        if _cancelled(self.token) or self._cancelled:
+            self.cancel()
+            raise RuntimeError(_PARALLEL_CANCELLED)
+        if self._abort.is_set():
+            raise _ParallelAbort(_PARALLEL_ABORT)
+        if not isinstance(data, dict):
+            return
+        status = data.get("status")
+        if status not in ("downloading", "finished"):
+            return
+        with self._lock:
+            state = self._states[index]
+            if status == "finished":
+                downloaded = _int(data.get("downloaded_bytes"))
+                file_size = self._finished_size(index, data)
+                if file_size is not None and (downloaded is None or file_size > downloaded):
+                    downloaded = file_size
+                if downloaded is None:
+                    downloaded = state["downloaded"]
+                state["downloaded"] = max(downloaded, 0)
+                state["total"] = state["downloaded"]
+                state["finished"] = True
+                state["speed"] = 0.0
+                state["eta"] = 0.0
+            else:
+                downloaded = _int(data.get("downloaded_bytes"))
+                if downloaded is not None:
+                    state["downloaded"] = max(downloaded, 0)
+                total = _number(data.get("total_bytes"))
+                if total is None:
+                    total = _number(data.get("total_bytes_estimate"))
+                if total is not None:
+                    state["total"] = max(total, state["downloaded"])
+                state["speed"] = _number(data.get("speed"))
+                state["eta"] = _number(data.get("eta"))
+                state["fragment_index"] = _int(data.get("fragment_index"))
+                state["fragment_count"] = _int(data.get("fragment_count"))
+            _emit(self._combined_locked())
+
+    def _combined_locked(self):
+        downloaded = sum(state["downloaded"] for state in self._states)
+        totals = [state["total"] for state in self._states]
+        if all(total is not None for total in totals):
+            total = sum(totals)
+            if total < downloaded:
+                total = downloaded
+        else:
+            total = None
+        active = [state for state in self._states if not state["finished"]]
+        if active:
+            speeds = [state["speed"] for state in active if state["speed"] is not None]
+            speed = sum(speeds) if speeds else None
+        else:
+            speed = 0.0
+        if total is not None and speed:
+            eta = max(0.0, (total - downloaded) / speed)
+        elif total is not None and not active:
+            eta = 0.0
+        else:
+            eta = None
+        if all(
+            state["fragment_index"] is not None and state["fragment_count"] is not None
+            for state in self._states
+        ):
+            fragment_index = sum(state["fragment_index"] for state in self._states)
+            fragment_count = sum(state["fragment_count"] for state in self._states)
+        else:
+            fragment_index = None
+            fragment_count = None
+        return {
+            "type": "progress",
+            "task_id": self.task_id,
+            "downloaded_bytes": int(downloaded),
+            "total_bytes": int(total) if total is not None else None,
+            "speed": _number(speed),
+            "eta": int(round(eta)) if eta is not None else None,
+            "fragment_index": fragment_index,
+            "fragment_count": fragment_count,
+        }
+
+    def fail(self, error):
+        with self._lock:
+            if self._failure is None:
+                self._failure = error
+        self._abort.set()
+
+    def finished(self, index):
+        with self._lock:
+            if not 0 <= index < len(self._states):
+                return False
+            return self._states[index]["finished"]
+
+    def cancel(self):
+        with self._lock:
+            self._cancelled = True
+        self._abort.set()
+
+    @property
+    def cancelled(self):
+        with self._lock:
+            return self._cancelled
+
+    @property
+    def aborted(self):
+        return self._abort.is_set()
+
+    @property
+    def failure(self):
+        with self._lock:
+            return self._failure
+
+
+def _run_parallel_streams(yt_dlp, options, opts, info, formats, part_paths, source_ydl, tracker, token):
+    """Download each resolved format with its own YoutubeDL instance and share one progress tracker."""
+
+    def run_stream(index, format_info):
+        part_path = part_paths[index]
+        if tracker.aborted:
+            return ("aborted", None)
+        try:
+            _check_cancelled(token)
+        except Exception as error:
+            tracker.cancel()
+            return ("cancelled", error)
+        stream_info = dict(info)
+        stream_info.pop("requested_formats", None)
+        stream_info.pop("requested_downloads", None)
+        stream_info.update(format_info)
+        stream_info["filepath"] = part_path
+        worker_opts = dict(opts)
+        worker_opts.pop("format", None)
+        worker_opts.pop("postprocessors", None)
+        worker_opts["progress_hooks"] = [tracker.hook(index)]
+        worker_opts["noprogress"] = True
+        try:
+            with yt_dlp.YoutubeDL(worker_opts) as worker:
+                _share_cookiejar(worker, source_ydl)
+                if _cancelled(token):
+                    tracker.cancel()
+                    return ("cancelled", None)
+                if tracker.aborted:
+                    return ("aborted", None)
+                result = worker.dl(part_path, stream_info)
+        except BaseException as error:
+            if _is_cancelled_error(error, token):
+                tracker.cancel()
+                return ("cancelled", error)
+            if isinstance(error, _ParallelAbort) or tracker.aborted:
+                return ("aborted", error)
+            tracker.fail(error)
+            return ("failed", error)
+        if _cancelled(token) or tracker.cancelled:
+            return ("cancelled", None)
+        success = bool(result[0]) if isinstance(result, tuple) and result else bool(result)
+        if not success:
+            error = RuntimeError(f"yt-dlp did not finish format {format_info.get('format_id')}")
+            tracker.fail(error)
+            return ("failed", error)
+        if not os.path.isfile(part_path):
+            error = RuntimeError(f"format {format_info.get('format_id')} produced no media file")
+            tracker.fail(error)
+            return ("failed", error)
+        return ("ok", part_path)
+
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(formats)))
+    try:
+        futures = [
+            executor.submit(run_stream, index, format_info)
+            for index, format_info in enumerate(formats)
+        ]
+        results = []
+        for future in futures:
+            try:
+                results.append(future.result())
+            except BaseException as error:
+                tracker.fail(error)
+                results.append(("failed", error))
+        return results
+    finally:
+        executor.shutdown(wait=True)
+
+
+def _parallel_merge_info(info, formats, part_paths, final_path, merged_extension, merger):
+    merge_info = dict(info)
+    merge_info.pop("requested_downloads", None)
+    requested_formats = []
+    for format_info, part_path in zip(formats, part_paths):
+        copied = dict(format_info)
+        copied["filepath"] = part_path
+        requested_formats.append(copied)
+    merge_info["requested_formats"] = requested_formats
+    merge_info["__files_to_merge"] = list(part_paths)
+    merge_info["filepath"] = final_path
+    merge_info["_filename"] = final_path
+    merge_info["ext"] = merged_extension
+    merge_info["__finaldir"] = os.path.dirname(final_path)
+    merge_info["__real_download"] = True
+    merge_info["__postprocessors"] = [merger]
+    return merge_info
+
+
+def _download_parallel(yt_dlp, options, opts, token):
+    """Download a merged selector's streams concurrently and hand them to yt-dlp's merger.
+
+    Returns the same JSON payload as the serial path. Any recoverable problem raises
+    _ParallelFallback after cleaning the temporary parallel files so the caller can run the
+    unchanged serial downloader. Cancellation raises RuntimeError("__VOLUMEN_CANCELLED__").
+    """
+
+    task_id = options["task_id"]
+    part_paths = []
+    final_path = None
+    downloads_started = False
+    tracker = None
+    try:
+        extract_opts = dict(opts)
+        extract_opts.pop("progress_hooks", None)
+        with yt_dlp.YoutubeDL(extract_opts) as ydl:
+            try:
+                info = ydl.extract_info(options["url"], download=False)
+            except Exception as error:
+                if _is_cancelled_error(error, token):
+                    raise RuntimeError(_PARALLEL_CANCELLED) from None
+                raise _ParallelFallback(f"extraction failed: {error}", quiet=True) from error
+            if _cancelled(token):
+                raise RuntimeError(_PARALLEL_CANCELLED)
+            if not isinstance(info, dict):
+                raise _ParallelFallback("extractor returned no media info", quiet=True)
+            requested_formats = info.get("requested_formats") or []
+            if len(requested_formats) < 2:
+                raise _ParallelFallback("selector resolved to a single format", quiet=True)
+            for format_info in requested_formats:
+                if (
+                    not isinstance(format_info, dict)
+                    or not _safe_stream_format_id(format_info.get("format_id"))
+                    or not isinstance(format_info.get("url"), str)
+                    or not format_info.get("url")
+                ):
+                    raise _ParallelFallback("resolved formats are incomplete", quiet=True)
+            try:
+                final_path = ydl.prepare_filename(info)
+            except Exception as error:
+                raise _ParallelFallback(f"could not resolve output filename: {error}", quiet=True) from error
+            if not isinstance(final_path, str) or not final_path:
+                raise _ParallelFallback("could not resolve output filename", quiet=True)
+            final_path = os.path.abspath(final_path)
+            merged_extension = str(info.get("ext") or "")
+            if not merged_extension:
+                raise _ParallelFallback("merged output extension is unknown", quiet=True)
+            if os.path.exists(final_path):
+                raise _ParallelFallback("final file already exists", quiet=True)
+            part_paths = [
+                _stream_part_path(final_path, format_info["format_id"], merged_extension)
+                for format_info in requested_formats
+            ]
+            if len(set(part_paths)) != len(part_paths):
+                raise _ParallelFallback("resolved formats share an output filename", quiet=True)
+            try:
+                merger = _ffmpeg_merger(yt_dlp, ydl)
+            except Exception as error:
+                raise _ParallelFallback(f"ffmpeg merger is unavailable: {error}", quiet=True) from error
+            if not getattr(merger, "available", True):
+                raise _ParallelFallback("ffmpeg is not available for merging", quiet=True)
+            if not callable(getattr(ydl, "post_process", None)):
+                raise _ParallelFallback("yt-dlp post-processing is unavailable", quiet=True)
+            tracker = _ParallelProgress(task_id, token, requested_formats, part_paths)
+            downloads_started = True
+            results = _run_parallel_streams(
+                yt_dlp, options, opts, info, requested_formats, part_paths, ydl, tracker, token,
+            )
+            if _cancelled(token) or tracker.cancelled or any(result[0] == "cancelled" for result in results):
+                _cleanup_cancelled_parallel(part_paths, final_path, tracker)
+                raise RuntimeError(_PARALLEL_CANCELLED)
+            failed = [result for result in results if result[0] in ("failed", "aborted")]
+            if failed:
+                error = tracker.failure
+                if error is None:
+                    error = (
+                        failed[0][1]
+                        if failed[0][1] is not None
+                        else RuntimeError("parallel download failed")
+                    )
+                raise _ParallelFallback(f"parallel download failed: {error}", quiet=False)
+            for index, part_path in enumerate(part_paths):
+                try:
+                    size = os.path.getsize(part_path)
+                except OSError:
+                    size = 0
+                if size <= 0:
+                    raise _ParallelFallback(
+                        f"format {requested_formats[index].get('format_id')} produced no media file",
+                        quiet=False,
+                    )
+            if _cancelled(token):
+                _cleanup_cancelled_parallel(part_paths, final_path, tracker)
+                raise RuntimeError(_PARALLEL_CANCELLED)
+            merge_info = _parallel_merge_info(
+                info, requested_formats, part_paths, final_path, merged_extension, merger,
+            )
+            try:
+                postprocessed = ydl.post_process(final_path, merge_info)
+            except Exception as error:
+                if _is_cancelled_error(error, token):
+                    # A failed post-processing step may have left a partial final file; never
+                    # keep it, but preserve the resumable stream parts for a paused task.
+                    _cleanup_parallel_artifacts(
+                        part_paths, final_path, remove_parts=not _KEEP_RESUMABLE_ON_CANCEL,
+                        remove_final=True,
+                    )
+                    raise RuntimeError(_PARALLEL_CANCELLED) from None
+                _cleanup_parallel_artifacts(part_paths, final_path, remove_parts=True, remove_final=True)
+                raise _ParallelFallback(f"merging failed: {error}", quiet=False) from error
+            output_path = final_path
+            if isinstance(postprocessed, dict):
+                output_path = postprocessed.get("filepath") or postprocessed.get("_filename") or final_path
+            output_path = os.path.abspath(output_path)
+            if not os.path.isfile(output_path):
+                _cleanup_parallel_artifacts(part_paths, final_path, remove_parts=True, remove_final=True)
+                raise _ParallelFallback("merged media file was not produced", quiet=False)
+            _cleanup_parallel_artifacts(part_paths, final_path, remove_parts=True, remove_final=False)
+            if _cancelled(token):
+                _cleanup_cancelled_parallel(part_paths, final_path, tracker)
+                raise RuntimeError(_PARALLEL_CANCELLED)
+            final_size = os.path.getsize(output_path)
+            _emit({
+                "type": "progress",
+                "task_id": task_id,
+                "downloaded_bytes": int(final_size),
+                "total_bytes": int(final_size),
+                "speed": None,
+                "eta": None,
+                "fragment_index": None,
+                "fragment_count": None,
+            })
+            _emit({"type": "finished", "task_id": task_id, "downloaded_bytes": int(final_size)})
+            return json.dumps({
+                "file_path": output_path,
+                "runtime_version": yt_dlp.version.__version__,
+            }, ensure_ascii=False)
+    except _ParallelFallback:
+        if downloads_started:
+            cancelled = (token is not None and _cancelled(token)) or (
+                tracker is not None and tracker.cancelled
+            )
+            if cancelled:
+                _cleanup_cancelled_parallel(part_paths, final_path, tracker)
+            else:
+                _cleanup_parallel_artifacts(part_paths, final_path, remove_parts=True, remove_final=False)
+        raise
+    except RuntimeError as error:
+        if _is_cancelled_error(error, token):
+            if downloads_started:
+                _cleanup_cancelled_parallel(part_paths, final_path, tracker)
+            raise RuntimeError(_PARALLEL_CANCELLED) from None
+        if downloads_started:
+            _cleanup_parallel_artifacts(part_paths, final_path, remove_parts=True, remove_final=False)
+        raise
+    except Exception as error:
+        if _is_cancelled_error(error, token):
+            if downloads_started:
+                _cleanup_cancelled_parallel(part_paths, final_path, tracker)
+            raise RuntimeError(_PARALLEL_CANCELLED) from None
+        if downloads_started:
+            _cleanup_parallel_artifacts(part_paths, final_path, remove_parts=True, remove_final=False)
+        raise _ParallelFallback(f"parallel download failed: {error}", quiet=False) from error
+
+
+def _download_serial(yt_dlp, options, opts, token):
+    task_id = options["task_id"]
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(options["url"], download=True)
+        requested = info.get("requested_downloads") or []
+        file_path = None
+        if requested:
+            file_path = requested[0].get("filepath") or requested[0].get("_filename")
+        file_path = file_path or info.get("_filename")
+        if not file_path or not os.path.isfile(file_path):
+            raise RuntimeError("yt-dlp did not produce a media file")
+        return json.dumps({
+            "file_path": os.path.abspath(file_path),
+            "runtime_version": yt_dlp.version.__version__,
+        }, ensure_ascii=False)
+    except Exception as error:
+        if _cancelled(token) or _PARALLEL_CANCELLED in str(error):
+            raise RuntimeError(_PARALLEL_CANCELLED) from None
+        _emit({"type": "log", "task_id": task_id, "level": "error", "message": str(error)[:4000]})
+        raise
+
+
 def download(options_json, token):
     options = json.loads(options_json)
     _check_cancelled(token)
@@ -787,25 +1376,28 @@ def _download_locked(options, token):
         postprocessors.append({"key": "FFmpegMetadata"})
     if postprocessors:
         opts["postprocessors"] = postprocessors
-    try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(options["url"], download=True)
-        requested = info.get("requested_downloads") or []
-        file_path = None
-        if requested:
-            file_path = requested[0].get("filepath") or requested[0].get("_filename")
-        file_path = file_path or info.get("_filename")
-        if not file_path or not os.path.isfile(file_path):
-            raise RuntimeError("yt-dlp did not produce a media file")
-        return json.dumps({
-            "file_path": os.path.abspath(file_path),
-            "runtime_version": yt_dlp.version.__version__,
-        }, ensure_ascii=False)
-    except Exception as error:
-        if _cancelled(token) or "__VOLUMEN_CANCELLED__" in str(error):
-            raise RuntimeError("__VOLUMEN_CANCELLED__") from None
-        _emit({"type": "log", "task_id": task_id, "level": "error", "message": str(error)[:4000]})
-        raise
+    if _parallel_download_eligible(options):
+        try:
+            return _download_parallel(yt_dlp, options, opts, token)
+        except Exception as error:
+            if _is_cancelled_error(error, token):
+                raise RuntimeError(_PARALLEL_CANCELLED) from None
+            if isinstance(error, _ParallelFallback):
+                if not error.quiet:
+                    _emit({
+                        "type": "log",
+                        "task_id": task_id,
+                        "level": "warning",
+                        "message": f"并行下载回退到串行路径：{error.reason}"[:4000],
+                    })
+            else:
+                _emit({
+                    "type": "log",
+                    "task_id": task_id,
+                    "level": "warning",
+                    "message": f"并行下载异常，回退到串行路径：{error}"[:4000],
+                })
+    return _download_serial(yt_dlp, options, opts, token)
 
 
 def download_media(options_json, token):
