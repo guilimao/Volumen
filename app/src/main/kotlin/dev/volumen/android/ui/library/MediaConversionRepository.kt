@@ -168,111 +168,153 @@ class MediaConversionRepository @Inject constructor(
         var createdTaskId: String? = null
         try {
             checkCancelled(token)
-            val inputs = if (action == ConversionAction.MAKE_GIF && outputs.size > 1) {
-                copyInputs(outputs, workDir, token)
+            // A single GIF is read straight from its source (local file or content URI), so large
+            // animated GIFs are never copied into the conversion cache.
+            val singleOutput = outputs.singleOrNull()
+            val directGifSource = if (action == ConversionAction.MAKE_GIF && singleOutput != null) {
+                GifSource.from(context, singleOutput)?.takeIf { source ->
+                    try {
+                        readGifHeader(source) != null
+                    } catch (error: SecurityException) {
+                        throw error
+                    } catch (_: Exception) {
+                        false
+                    }
+                }
             } else {
-                listOf(copyInput(outputs.single(), workDir, token = token))
+                null
+            }
+            val inputs = when {
+                directGifSource != null -> emptyList()
+                action == ConversionAction.MAKE_GIF && outputs.size > 1 -> copyInputs(outputs, workDir, token)
+                else -> listOf(
+                    copyInput(
+                        output = outputs.single(),
+                        workDir = workDir,
+                        token = token,
+                        onProgress = { copiedBytes, totalBytes ->
+                            publishCopyProgress(token, "正在准备媒体…", copiedBytes, totalBytes)
+                        },
+                    ),
+                )
             }
             currentCoroutineContext().ensureActive()
             checkCancelled(token)
-            val input = inputs.first()
-            val kind = detectKind(input, outputs.first())
+            val input = inputs.firstOrNull()
             val outputDir = File(workDir, "output").apply { mkdirs() }
-            val result = when (action) {
-                ConversionAction.COMPRESS -> when (kind) {
-                    MediaKind.IMAGE -> converter.compress(
-                        input,
-                        outputDir,
-                        ImageCompressOptions(
-                            outputFormat = parseImageFormat(config.format),
-                            quality = config.qualityPreset,
-                        ),
-                        token,
-                        onProgress = { publishProgress(token, it) },
-                    )
-                    MediaKind.VIDEO -> converter.compress(
-                        input,
-                        outputDir,
-                        VideoCompressOptions(
-                            outputFormat = parseVideoFormat(config.format),
-                            quality = config.qualityPreset,
-                        ),
-                        token,
-                        onProgress = { publishProgress(token, it) },
-                    )
-                    MediaKind.AUDIO -> converter.adjustAudio(
-                        input,
+            val result = if (directGifSource != null) {
+                // FFmpeg only decodes the first frame of GIF inputs, so animated GIFs are decoded
+                // frame-by-frame and re-encoded from timestamped PNGs.
+                makeGifFromAnimatedGif(
+                    source = directGifSource,
+                    outputDirectory = outputDir,
+                    workDir = workDir,
+                    options = config.toGifOptions(),
+                    token = token,
+                    materializeFallback = {
+                        materializeGifFallback(
+                            source = directGifSource,
+                            output = requireNotNull(singleOutput),
+                            workDir = workDir,
+                            token = token,
+                        )
+                    },
+                )
+            } else {
+                val inputFile = requireNotNull(input)
+                val kind = detectKind(inputFile, outputs.first())
+                when (action) {
+                    ConversionAction.COMPRESS -> when (kind) {
+                        MediaKind.IMAGE -> converter.compress(
+                            inputFile,
+                            outputDir,
+                            ImageCompressOptions(
+                                outputFormat = parseImageFormat(config.format),
+                                quality = config.qualityPreset,
+                            ),
+                            token,
+                            onProgress = { publishProgress(token, it) },
+                        )
+                        MediaKind.VIDEO -> converter.compress(
+                            inputFile,
+                            outputDir,
+                            VideoCompressOptions(
+                                outputFormat = parseVideoFormat(config.format),
+                                quality = config.qualityPreset,
+                            ),
+                            token,
+                            onProgress = { publishProgress(token, it) },
+                        )
+                        MediaKind.AUDIO -> converter.adjustAudio(
+                            inputFile,
+                            outputDir,
+                            AudioAdjustOptions(
+                                outputFormat = parseAudioFormat(config.format),
+                                bitrateKbps = 96,
+                            ),
+                            token,
+                            onProgress = { publishProgress(token, it) },
+                        )
+                        else -> error("不支持的媒体类型")
+                    }
+                    ConversionAction.TRANSCODE -> when (kind) {
+                        MediaKind.IMAGE -> converter.transcode(
+                            inputFile,
+                            outputDir,
+                            ImageTranscodeOptions(parseImageFormat(config.format), quality = 90),
+                            token,
+                            onProgress = { publishProgress(token, it) },
+                        )
+                        MediaKind.VIDEO -> converter.transcode(
+                            inputFile,
+                            outputDir,
+                            VideoTranscodeOptions(parseVideoFormat(config.format), quality = 90),
+                            token,
+                            onProgress = { publishProgress(token, it) },
+                        )
+                        MediaKind.AUDIO -> converter.adjustAudio(
+                            inputFile,
+                            outputDir,
+                            AudioAdjustOptions(outputFormat = parseAudioFormat(config.format)),
+                            token,
+                            onProgress = { publishProgress(token, it) },
+                        )
+                        else -> error("不支持的媒体类型")
+                    }
+                    ConversionAction.MAKE_GIF -> {
+                        val options = config.toGifOptions()
+                        if (inputs.size > 1) {
+                            validateImageSequence(inputs, token)
+                            converter.makeGif(
+                                inputs,
+                                outputDir,
+                                options,
+                                token,
+                                onProgress = { publishProgress(token, it) },
+                            )
+                        } else {
+                            converter.makeGif(
+                                inputFile,
+                                outputDir,
+                                options,
+                                token,
+                                onProgress = { publishProgress(token, it) },
+                            )
+                        }
+                    }
+                    ConversionAction.ADJUST_AUDIO -> converter.adjustAudio(
+                        inputFile,
                         outputDir,
                         AudioAdjustOptions(
+                            volume = config.audioVolume,
+                            fadeInMillis = config.fadeSeconds * 1_000L,
+                            fadeOutMillis = config.fadeSeconds * 1_000L,
                             outputFormat = parseAudioFormat(config.format),
-                            bitrateKbps = 96,
                         ),
                         token,
                         onProgress = { publishProgress(token, it) },
                     )
-                    else -> error("不支持的媒体类型")
                 }
-                ConversionAction.TRANSCODE -> when (kind) {
-                    MediaKind.IMAGE -> converter.transcode(
-                        input,
-                        outputDir,
-                        ImageTranscodeOptions(parseImageFormat(config.format), quality = 90),
-                        token,
-                        onProgress = { publishProgress(token, it) },
-                    )
-                    MediaKind.VIDEO -> converter.transcode(
-                        input,
-                        outputDir,
-                        VideoTranscodeOptions(parseVideoFormat(config.format), quality = 90),
-                        token,
-                        onProgress = { publishProgress(token, it) },
-                    )
-                    MediaKind.AUDIO -> converter.adjustAudio(
-                        input,
-                        outputDir,
-                        AudioAdjustOptions(outputFormat = parseAudioFormat(config.format)),
-                        token,
-                        onProgress = { publishProgress(token, it) },
-                    )
-                    else -> error("不支持的媒体类型")
-                }
-                ConversionAction.MAKE_GIF -> {
-                    val options = config.toGifOptions()
-                    if (inputs.size > 1) {
-                        validateImageSequence(inputs, token)
-                        converter.makeGif(
-                            inputs,
-                            outputDir,
-                            options,
-                            token,
-                            onProgress = { publishProgress(token, it) },
-                        )
-                    } else if (isGifFile(input)) {
-                        // FFmpeg only decodes the first frame of GIF inputs, so animated GIFs are
-                        // decoded frame-by-frame and re-encoded from timestamped PNGs.
-                        makeGifFromAnimatedGif(input, outputDir, workDir, options, token)
-                    } else {
-                        converter.makeGif(
-                            input,
-                            outputDir,
-                            options,
-                            token,
-                            onProgress = { publishProgress(token, it) },
-                        )
-                    }
-                }
-                ConversionAction.ADJUST_AUDIO -> converter.adjustAudio(
-                    input,
-                    outputDir,
-                    AudioAdjustOptions(
-                        volume = config.audioVolume,
-                        fadeInMillis = config.fadeSeconds * 1_000L,
-                        fadeOutMillis = config.fadeSeconds * 1_000L,
-                        outputFormat = parseAudioFormat(config.format),
-                    ),
-                    token,
-                    onProgress = { publishProgress(token, it) },
-                )
             }
             currentCoroutineContext().ensureActive()
             checkCancelled(token)
@@ -313,16 +355,18 @@ class MediaConversionRepository @Inject constructor(
             throw cancelled
         } catch (error: ConversionException) {
             withContext(NonCancellable) { rollback(publishedUri, createdTaskId) }
-            val message = conversionErrorMessage(error)
+            val message = if (token.isCancelled) "转换已取消" else conversionErrorMessage(error)
             if (cancellation.get() === token) {
                 mutableState.value = ConversionUiState(error = message)
             }
             throw IllegalStateException(message, error)
         } catch (error: Throwable) {
             withContext(NonCancellable) { rollback(publishedUri, createdTaskId) }
-            val message = when (error) {
-                is OutOfMemoryError -> "内存不足，转换失败"
-                is MediaTrimException -> error.message ?: "转换失败"
+            val message = when {
+                token.isCancelled -> "转换已取消"
+                error is OutOfMemoryError -> "内存不足，转换失败"
+                error is MediaTrimException -> error.message ?: "转换失败"
+                error is SecurityException -> "没有读取或保存媒体的权限"
                 else -> error.message ?: "转换失败"
             }
             if (cancellation.get() === token) {
@@ -350,6 +394,15 @@ class MediaConversionRepository @Inject constructor(
         val cancellationHandle = currentCoroutineContext().job.invokeOnCompletion { token.cancel() }
         var workDir: File? = null
         try {
+            // GIF sources are inspected through GifDrawable directly; never copy them to the cache.
+            val gifSource = GifSource.from(context, output)
+            if (gifSource != null &&
+                runCatching { readGifHeader(gifSource) != null }.getOrDefault(false)
+            ) {
+                // A valid GIF header means this is a GIF; never fall back to copying the whole
+                // file into the cache just because the optional metadata probe failed.
+                return@withContext runCatching { gifSourceMetadata(gifSource) }.getOrNull()
+            }
             val uri = Uri.parse(output.uri)
             val file = if (uri.scheme == "file") {
                 val source = uri.path?.let(::File)
@@ -370,6 +423,21 @@ class MediaConversionRepository @Inject constructor(
             cancellationHandle.dispose()
             workDir?.let { directory -> runCatching { directory.deleteRecursively() } }
         }
+    }
+
+    private fun gifSourceMetadata(source: GifSource): MediaMetadata? {
+        val info = inspectGif(source) ?: return null
+        if (info.header.width <= 0 || info.header.height <= 0) return null
+        val durationSeconds = info.durationMs / 1_000.0
+        val fps = if (info.durationMs > 0L) info.frameCount * 1_000.0 / info.durationMs else null
+        return MediaMetadata(
+            width = info.header.width,
+            height = info.header.height,
+            fps = fps?.takeIf { it.isFinite() && it > 0.0 },
+            durationSeconds = durationSeconds.takeIf { it.isFinite() && it >= 0.0 },
+            // GIF sources always go through the animated path, matching the FFmpeg probe.
+            isStillImage = false,
+        )
     }
 
     private fun checkCancelled(token: ConversionCancellation) {
@@ -399,18 +467,61 @@ class MediaConversionRepository @Inject constructor(
         }
     }
 
+    /** Reports cache-copy progress through the existing progress/status fields. */
+    private fun publishCopyProgress(
+        token: ConversionCancellation,
+        label: String,
+        copiedBytes: Long,
+        totalBytes: Long?,
+        baseFraction: Float = 0f,
+        spanFraction: Float = 1f,
+    ) {
+        if (cancellation.get() !== token) return
+        val fileFraction = totalBytes?.takeIf { it > 0L }?.let { total ->
+            (copiedBytes.toDouble() / total.toDouble()).coerceIn(0.0, 1.0).toFloat()
+        }
+        val fraction = fileFraction?.let { (baseFraction + it * spanFraction).coerceIn(0f, 1f) }
+        val status = if (fileFraction != null) {
+            "$label ${(fileFraction * 100).toInt()}%"
+        } else {
+            "$label ${formatByteCount(copiedBytes)}"
+        }
+        mutableState.update { current ->
+            if (cancellation.get() !== token || !current.running) {
+                current
+            } else {
+                current.copy(progress = fraction, status = status)
+            }
+        }
+    }
+
+    private fun formatByteCount(bytes: Long): String {
+        val safeBytes = bytes.coerceAtLeast(0L)
+        val megabytes = safeBytes / (1024.0 * 1024.0)
+        return if (megabytes >= 1.0) {
+            String.format(Locale.ROOT, "%.1f MB", megabytes)
+        } else {
+            "${safeBytes / 1024L} KB"
+        }
+    }
+
     private suspend fun makeGifFromAnimatedGif(
-        input: File,
+        source: GifSource,
         outputDirectory: File,
         workDir: File,
         options: GifOptions,
         token: ConversionCancellation,
+        materializeFallback: suspend () -> File,
     ): dev.volumen.converter.ConversionResult {
-        val info = inspectGif(input)
-        if (info == null || info.frameCount <= 1 || info.durationMs <= 0L) {
+        publishStatus(token, "正在读取 GIF 信息…")
+        val info = inspectGif(source)
+        if (info == null || info.durationMs <= 0L) {
+            // Files the native decoder rejects keep the old FFmpeg behavior; only this fallback
+            // materializes a local copy when the source is a content URI.
+            val fallbackInput = materializeFallback()
             return withContext(Dispatchers.IO) {
                 converter.makeGif(
-                    input,
+                    fallbackInput,
                     outputDirectory,
                     options,
                     token,
@@ -422,7 +533,7 @@ class MediaConversionRepository @Inject constructor(
         publishStatus(token, "正在解码 GIF 动画帧…")
         val framesDirectory = File(workDir, "gif-frames").apply { mkdirs() }
         val extracted = GifFrameExporter.extract(
-            input = input,
+            input = source,
             outputDirectory = framesDirectory,
             segments = listOf(TrimSegment("all", 0L, info.durationMs)),
             canvasItems = emptyList(),
@@ -449,6 +560,23 @@ class MediaConversionRepository @Inject constructor(
         }
     }
 
+    private suspend fun materializeGifFallback(
+        source: GifSource,
+        output: DownloadOutput,
+        workDir: File,
+        token: ConversionCancellation,
+    ): File = when (source) {
+        is GifSource.LocalFile -> source.file
+        is GifSource.ContentUri -> copyInput(
+            output = output,
+            workDir = workDir,
+            token = token,
+            onProgress = { copiedBytes, totalBytes ->
+                publishCopyProgress(token, "正在准备媒体…", copiedBytes, totalBytes)
+            },
+        )
+    }
+
     private suspend fun copyInputs(
         outputs: List<DownloadOutput>,
         workDir: File,
@@ -463,8 +591,26 @@ class MediaConversionRepository @Inject constructor(
         return outputs.mapIndexed { index, output ->
             currentCoroutineContext().ensureActive()
             checkCancelled(token)
-            publishStatus(token, "正在准备第 ${index + 1}/${outputs.size} 张图片…")
-            copyInput(output, workDir, "input-${String.format(Locale.ROOT, "%04d", index)}", token)
+            val label = "正在准备第 ${index + 1}/${outputs.size} 张图片…"
+            publishStatus(token, label)
+            val baseFraction = index.toFloat() / outputs.size
+            val spanFraction = 1f / outputs.size
+            copyInput(
+                output = output,
+                workDir = workDir,
+                baseName = "input-${String.format(Locale.ROOT, "%04d", index)}",
+                token = token,
+                onProgress = { copiedBytes, totalBytes ->
+                    publishCopyProgress(
+                        token = token,
+                        label = label,
+                        copiedBytes = copiedBytes,
+                        totalBytes = totalBytes,
+                        baseFraction = baseFraction,
+                        spanFraction = spanFraction,
+                    )
+                },
+            )
         }
     }
 
@@ -496,6 +642,7 @@ class MediaConversionRepository @Inject constructor(
         workDir: File,
         baseName: String? = null,
         token: ConversionCancellation? = null,
+        onProgress: (copiedBytes: Long, totalBytes: Long?) -> Unit = { _, _ -> },
     ): File {
         currentCoroutineContext().ensureActive()
         token?.let(::checkCancelled)
@@ -522,7 +669,9 @@ class MediaConversionRepository @Inject constructor(
                         )
                     }
                     ensureSpace(workDir, length, token)
-                    source.inputStream().use { input -> copyStream(input, destination, token) }
+                    source.inputStream().use { input ->
+                        copyStream(input, destination, token, length, onProgress)
+                    }
                 }
                 "content" -> {
                     val knownSize = queryContentSize(uri)
@@ -535,7 +684,9 @@ class MediaConversionRepository @Inject constructor(
                     ensureSpace(workDir, knownSize ?: 0L, token)
                     val input = context.contentResolver.openInputStream(uri)
                         ?: throw ConversionException(ConversionException.Kind.INVALID_INPUT, "无法读取源文件")
-                    input.use { stream -> copyStream(stream, destination, token) }
+                    input.use { stream ->
+                        copyStream(stream, destination, token, knownSize, onProgress)
+                    }
                 }
                 else -> throw ConversionException(
                     ConversionException.Kind.INVALID_INPUT,
@@ -547,6 +698,9 @@ class MediaConversionRepository @Inject constructor(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
+            if (token?.isCancelled == true) {
+                throw ConversionException(ConversionException.Kind.CANCELLED, "转换已取消", error)
+            }
             throw ConversionException(
                 ConversionException.Kind.IO_ERROR,
                 "无法读取源文件：${error.message ?: "未知错误"}",
@@ -563,24 +717,53 @@ class MediaConversionRepository @Inject constructor(
         input: InputStream,
         destination: File,
         token: ConversionCancellation?,
+        totalBytes: Long? = null,
+        onProgress: (copiedBytes: Long, totalBytes: Long?) -> Unit = { _, _ -> },
     ) {
-        var totalBytes = 0L
-        destination.outputStream().use { output ->
-            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-            while (true) {
-                currentCoroutineContext().ensureActive()
-                token?.let(::checkCancelled)
-                val read = input.read(buffer)
-                if (read < 0) break
-                totalBytes += read
-                if (totalBytes > MAX_COPY_BYTES) {
-                    throw ConversionException(
-                        ConversionException.Kind.INVALID_INPUT,
-                        "源文件过大，无法转换",
-                    )
-                }
-                output.write(buffer, 0, read)
+        var copiedBytes = 0L
+        var lastReportedBytes = 0L
+        var lastReportedAt = 0L
+        fun report(force: Boolean = false) {
+            val now = System.nanoTime()
+            if (force ||
+                copiedBytes - lastReportedBytes >= COPY_PROGRESS_BYTES ||
+                now - lastReportedAt >= COPY_PROGRESS_INTERVAL_NANOS
+            ) {
+                lastReportedBytes = copiedBytes
+                lastReportedAt = now
+                runCatching { onProgress(copiedBytes, totalBytes) }
             }
+        }
+        try {
+            report(force = true)
+            destination.outputStream().use { output ->
+                val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    token?.let(::checkCancelled)
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    copiedBytes += read
+                    if (copiedBytes > MAX_COPY_BYTES) {
+                        throw ConversionException(
+                            ConversionException.Kind.INVALID_INPUT,
+                            "源文件过大，无法转换",
+                        )
+                    }
+                    output.write(buffer, 0, read)
+                    report()
+                }
+            }
+            report(force = true)
+        } catch (error: ConversionException) {
+            throw error
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            if (token?.isCancelled == true) {
+                throw ConversionException(ConversionException.Kind.CANCELLED, "转换已取消", error)
+            }
+            throw error
         }
     }
 
@@ -613,10 +796,6 @@ class MediaConversionRepository @Inject constructor(
             }
         }.getOrNull()
     }
-
-    private fun isGifFile(input: File): Boolean = runCatching {
-        ImageSniffer.detect(input) == dev.volumen.data.images.ImageFormat.GIF
-    }.getOrDefault(false)
 
     private fun detectKind(input: File, output: DownloadOutput): MediaKind {
         if (ImageSniffer.detect(input) != null) return MediaKind.IMAGE
@@ -670,6 +849,8 @@ class MediaConversionRepository @Inject constructor(
         const val MIN_FREE_BYTES = 32L * 1024 * 1024
         const val MAX_CONVERSION_GIF_FRAMES = 1_200
         const val MAX_CONVERSION_GIF_PIXELS = 512L * 1024 * 1024
+        const val COPY_PROGRESS_BYTES = 512L * 1024
+        const val COPY_PROGRESS_INTERVAL_NANOS = 100_000_000L
 
         val AUDIO_EXTENSIONS = setOf("m4a", "mp3", "aac", "opus", "ogg", "flac", "wav", "mka", "weba")
         val IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "apng", "webp", "bmp", "heic", "heif", "gif")

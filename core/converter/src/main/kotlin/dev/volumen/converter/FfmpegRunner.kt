@@ -7,14 +7,17 @@ import java.nio.file.Files
 import java.util.ArrayDeque
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 internal class FfmpegRunner(private val executable: File) {
     suspend fun run(
@@ -80,28 +83,43 @@ internal class FfmpegRunner(private val executable: File) {
         val startedAt = System.nanoTime()
         val parser = FfmpegProgressParser(totalDurationMillis)
         var completed = false
+        val terminating = AtomicBoolean(false)
+        val stderrText = CompletableDeferred<String>()
         var stdoutJob: Job? = null
         var stderrJob: Job? = null
         try {
-            val stderrText = CompletableDeferred<String>()
             stdoutJob = launch {
-                process.inputStream.bufferedReader(Charsets.UTF_8).useLines { lines ->
-                    lines.forEach { line ->
-                        currentCoroutineContext().ensureActive()
-                        parser.parse(line)?.let { progress -> runCatching { onProgress(progress) } }
+                try {
+                    process.inputStream.bufferedReader(Charsets.UTF_8).useLines { lines ->
+                        lines.forEach { line ->
+                            currentCoroutineContext().ensureActive()
+                            parser.parse(line)?.let { progress ->
+                                runCatching { onProgress(progress) }
+                            }
+                        }
                     }
+                } catch (error: IOException) {
+                    // Closing a pipe while the reader is blocked surfaces as an IOException such as
+                    // "read interrupted by close() on another thread". Cancellation, timeout and a
+                    // destroyed process are expected endings, not conversion failures.
+                    if (shouldPropagateReadError(process, terminating, cancellation)) throw error
                 }
             }
             stderrJob = launch {
                 val tail = ArrayDeque<String>()
-                process.errorStream.bufferedReader(Charsets.UTF_8).useLines { lines ->
-                    lines.forEach { line ->
-                        parser.updateTotalDurationFromStderr(line)
-                        tail.addLast(line)
-                        if (tail.size > MAX_STDERR_LINES) tail.removeFirst()
+                try {
+                    process.errorStream.bufferedReader(Charsets.UTF_8).useLines { lines ->
+                        lines.forEach { line ->
+                            parser.updateTotalDurationFromStderr(line)
+                            tail.addLast(line)
+                            if (tail.size > MAX_STDERR_LINES) tail.removeFirst()
+                        }
                     }
+                } catch (error: IOException) {
+                    if (shouldPropagateReadError(process, terminating, cancellation)) throw error
+                } finally {
+                    stderrText.complete(tail.joinToString("\n"))
                 }
-                stderrText.complete(tail.joinToString("\n"))
             }
 
             while (process.isAlive) {
@@ -176,18 +194,47 @@ internal class FfmpegRunner(private val executable: File) {
                 elapsedMillis = (System.nanoTime() - startedAt) / 1_000_000,
             )
         } finally {
-            if (process.isAlive) {
-                process.destroyForcibly()
-                runCatching { process.waitFor(1, TimeUnit.SECONDS) }
+            withContext(NonCancellable) {
+                terminating.set(true)
+                // Stop FFmpeg first: exiting closes the child's pipe ends, so the stdout/stderr
+                // readers reach EOF naturally instead of racing a close() from another thread.
+                if (process.isAlive) {
+                    process.destroyForcibly()
+                    runCatching {
+                        process.waitFor(PROCESS_EXIT_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS)
+                    }
+                }
+                // Cancel and wait for the reader coroutines before closing the process streams.
+                stdoutJob?.cancel()
+                stderrJob?.cancel()
+                awaitReaders(stdoutJob, stderrJob, READER_DRAIN_TIMEOUT_MILLIS)
+                // If a descendant kept the pipes open, unblock the readers by closing the streams
+                // only now, then let them observe the expected IOException and finish.
+                runCatching { process.inputStream.close() }
+                runCatching { process.errorStream.close() }
+                runCatching { process.outputStream.close() }
+                awaitReaders(stdoutJob, stderrJob, READER_CLOSE_TIMEOUT_MILLIS)
+                if (!stderrText.isCompleted) stderrText.complete("")
+                if (!completed) {
+                    runCatching { temporaryOutput.delete() }
+                }
             }
-            runCatching { process.inputStream.close() }
-            runCatching { process.errorStream.close() }
-            runCatching { process.outputStream.close() }
-            stdoutJob?.cancel()
-            stderrJob?.cancel()
-            if (!completed) {
-                runCatching { temporaryOutput.delete() }
-            }
+        }
+    }
+
+    private fun shouldPropagateReadError(
+        process: Process,
+        terminating: AtomicBoolean,
+        cancellation: ConversionCancellation?,
+    ): Boolean = !terminating.get() && process.isAlive && cancellation?.isCancelled != true
+
+    private suspend fun awaitReaders(stdoutJob: Job?, stderrJob: Job?, timeoutMillis: Long) {
+        // `isActive` is already false for a cancelled job that is still blocked in a read, so wait
+        // for completion rather than activity.
+        val jobs = listOfNotNull(stdoutJob, stderrJob).filter { !it.isCompleted }
+        if (jobs.isEmpty()) return
+        withTimeoutOrNull(timeoutMillis) {
+            jobs.forEach { it.join() }
         }
     }
 
@@ -234,5 +281,8 @@ internal class FfmpegRunner(private val executable: File) {
         const val POLL_INTERVAL_MILLIS = 50L
         const val MAX_STDERR_LINES = 200
         const val MAX_FILE_NAME_BYTES = 255
+        const val PROCESS_EXIT_TIMEOUT_MILLIS = 1_000L
+        const val READER_DRAIN_TIMEOUT_MILLIS = 1_500L
+        const val READER_CLOSE_TIMEOUT_MILLIS = 500L
     }
 }

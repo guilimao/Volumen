@@ -13,7 +13,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
-import pl.droidsonroids.gif.GifDrawable
 
 internal data class GifTrimFrame(
     val file: File,
@@ -62,11 +61,16 @@ internal fun gifFrameOutputRange(
 }
 
 /** Reads bytes 6..9 (little-endian logical screen width/height) without constructing GifDrawable. */
-internal fun readGifHeader(input: File): GifHeader? {
-    if (!input.isFile) return null
+internal fun readGifHeader(input: File): GifHeader? = readGifHeader(GifSource.LocalFile(input))
+
+/**
+ * Reads the logical screen size directly from the source stream. Works for local files and content
+ * URIs without copying the GIF into the cache.
+ */
+internal fun readGifHeader(input: GifSource): GifHeader? {
     val header = ByteArray(10)
-    val count = runCatching {
-        input.inputStream().use { stream ->
+    val count = try {
+        input.openInputStream()?.use { stream ->
             var total = 0
             while (total < header.size) {
                 val read = stream.read(header, total, header.size - total)
@@ -74,8 +78,12 @@ internal fun readGifHeader(input: File): GifHeader? {
                 total += read
             }
             total
-        }
-    }.getOrDefault(0)
+        } ?: 0
+    } catch (error: SecurityException) {
+        throw error
+    } catch (_: IOException) {
+        0
+    }
     if (count < header.size) return null
     val signature = String(header, 0, 6, Charsets.US_ASCII)
     if (signature != "GIF87a" && signature != "GIF89a") return null
@@ -88,7 +96,9 @@ internal fun readGifHeader(input: File): GifHeader? {
  * Rejects malformed headers and oversized logical screens before GifDrawable allocates a frame,
  * avoiding native OOM crashes on hostile GIF dimensions.
  */
-internal fun validateGifHeader(input: File): GifHeader {
+internal fun validateGifHeader(input: File): GifHeader = validateGifHeader(GifSource.LocalFile(input))
+
+internal fun validateGifHeader(input: GifSource): GifHeader {
     val header = readGifHeader(input) ?: throw MediaTrimException("无法解码 GIF 动画：文件无效")
     if (header.width <= 0 || header.height <= 0) {
         throw MediaTrimException("无法读取 GIF 尺寸")
@@ -100,18 +110,22 @@ internal fun validateGifHeader(input: File): GifHeader {
 }
 
 /**
- * Inspects frame count and duration for animated-GIF conversion. Returns null when the file cannot
- * be decoded by GifDrawable so callers can fall back to the FFmpeg path; oversized dimensions and
- * oversized files throw a user-facing MediaTrimException before any decoder allocation.
+ * Inspects frame count, dimensions and duration for animated-GIF conversion. Returns null when the
+ * source cannot be decoded by GifDrawable so callers can fall back to the FFmpeg path; oversized
+ * dimensions and oversized files throw a user-facing MediaTrimException before any decoder
+ * allocation. Content URIs are opened directly through the provider.
  */
-internal fun inspectGif(input: File): GifSourceInfo? {
-    if (!input.isFile) return null
-    if (input.length() > GifFrameExporter.MAX_INPUT_BYTES) {
+internal fun inspectGif(input: File): GifSourceInfo? = inspectGif(GifSource.LocalFile(input))
+
+internal fun inspectGif(input: GifSource): GifSourceInfo? {
+    if (!input.exists()) return null
+    val sizeBytes = input.sizeBytes()
+    if (sizeBytes != null && sizeBytes > GifFrameExporter.MAX_INPUT_BYTES) {
         throw MediaTrimException("GIF 文件过大，请先压缩后再试")
     }
     val header = validateGifHeader(input)
     val drawable = try {
-        GifDrawable(input)
+        input.openDrawable()
     } catch (_: IOException) {
         return null
     } catch (_: UnsatisfiedLinkError) {
@@ -122,16 +136,31 @@ internal fun inspectGif(input: File): GifSourceInfo? {
         return null
     }
     try {
+        // Providers may not report a size up front; the decoder knows the source length after open.
+        val sourceBytes = runCatching { drawable.inputSourceByteCount }.getOrDefault(0L)
+        if (sourceBytes > GifFrameExporter.MAX_INPUT_BYTES) {
+            throw MediaTrimException("GIF 文件过大，请先压缩后再试")
+        }
         val frameCount = drawable.numberOfFrames
         if (frameCount <= 0) return null
         if (frameCount > GifFrameExporter.MAX_SOURCE_FRAMES) {
             throw MediaTrimException("GIF 帧数过多，请先压缩后再剪辑")
         }
+        val width = drawable.intrinsicWidth.takeIf { it > 0 } ?: header.width
+        val height = drawable.intrinsicHeight.takeIf { it > 0 } ?: header.height
+        if (width <= 0 || height <= 0) throw MediaTrimException("无法读取 GIF 尺寸")
+        if (width.toLong() * height.toLong() > GifFrameExporter.MAX_FRAME_PIXELS) {
+            throw MediaTrimException("GIF 单帧分辨率过大，请先压缩后再试")
+        }
         var durationMs = 0L
         for (index in 0 until frameCount) {
             durationMs += drawable.getFrameDuration(index).toLong().takeIf { it > 0 } ?: 100L
         }
-        return GifSourceInfo(header = header, frameCount = frameCount, durationMs = durationMs)
+        return GifSourceInfo(
+            header = GifHeader(width, height),
+            frameCount = frameCount,
+            durationMs = durationMs,
+        )
     } catch (error: MediaTrimException) {
         throw error
     } catch (_: IllegalArgumentException) {
@@ -166,6 +195,26 @@ internal object GifFrameExporter {
         cancellation: ConversionCancellation?,
         maxSelectedFrames: Int = MAX_SELECTED_FRAMES,
         maxTotalPixels: Long = MAX_TOTAL_PIXELS,
+    ): GifTrimFrames = extract(
+        input = GifSource.LocalFile(input),
+        outputDirectory = outputDirectory,
+        segments = segments,
+        canvasItems = canvasItems,
+        fallbackFps = fallbackFps,
+        cancellation = cancellation,
+        maxSelectedFrames = maxSelectedFrames,
+        maxTotalPixels = maxTotalPixels,
+    )
+
+    suspend fun extract(
+        input: GifSource,
+        outputDirectory: File,
+        segments: List<TrimSegment>,
+        canvasItems: List<MediaCanvasItem> = emptyList(),
+        fallbackFps: Int,
+        cancellation: ConversionCancellation?,
+        maxSelectedFrames: Int = MAX_SELECTED_FRAMES,
+        maxTotalPixels: Long = MAX_TOTAL_PIXELS,
     ): GifTrimFrames {
         require(segments.isNotEmpty()) { "Invalid empty GIF edit" }
         return extractFrames(
@@ -188,7 +237,7 @@ internal object GifFrameExporter {
         fallbackFps: Int,
         cancellation: ConversionCancellation?,
     ): GifTrimFrames = extract(
-        input = input,
+        input = GifSource.LocalFile(input),
         outputDirectory = outputDirectory,
         segments = listOf(TrimSegment("legacy", startPositionMs, endPositionMs)),
         fallbackFps = fallbackFps,
@@ -196,7 +245,7 @@ internal object GifFrameExporter {
     )
 
     private suspend fun extractFrames(
-        input: File,
+        input: GifSource,
         outputDirectory: File,
         segments: List<TrimSegment>,
         canvasItems: List<MediaCanvasItem>,
@@ -208,14 +257,17 @@ internal object GifFrameExporter {
         if (!outputDirectory.exists() && !outputDirectory.mkdirs()) {
             throw MediaTrimException("无法创建 GIF 帧目录")
         }
-        if (input.length() > MAX_INPUT_BYTES) {
+        val sizeBytes = input.sizeBytes()
+        if (sizeBytes != null && sizeBytes > MAX_INPUT_BYTES) {
             throw MediaTrimException("GIF 文件过大，请先压缩后再试")
         }
         validateGifHeader(input)
         val drawable = try {
-            GifDrawable(input)
+            input.openDrawable()
         } catch (error: IOException) {
             throw MediaTrimException("无法解码 GIF 动画：${error.message ?: "文件无效"}")
+        } catch (error: SecurityException) {
+            throw MediaTrimException("没有读取 GIF 文件的权限")
         } catch (error: UnsatisfiedLinkError) {
             throw MediaTrimException("当前设备无法加载 GIF 解码器")
         } catch (error: IllegalArgumentException) {
@@ -224,6 +276,12 @@ internal object GifFrameExporter {
             throw MediaTrimException("GIF 过大，内存不足，请先压缩后再试")
         }
         try {
+            // Content providers may not expose a size; reject oversized sources after the decoder
+            // reports the real source length.
+            val sourceBytes = runCatching { drawable.inputSourceByteCount }.getOrDefault(0L)
+            if (sourceBytes > MAX_INPUT_BYTES) {
+                throw MediaTrimException("GIF 文件过大，请先压缩后再试")
+            }
             val frameCount = drawable.numberOfFrames
             if (frameCount <= 0) throw MediaTrimException("GIF 中没有可用的动画帧")
             if (frameCount > MAX_SOURCE_FRAMES) {
