@@ -622,7 +622,7 @@ class NleReverseRenderer @Inject constructor(
                 val channel = randomAccess.channel
                 while (true) {
                     currentCoroutineContext().ensureActive()
-                    val pendingSize = extractor.sampleSize
+                    val pendingSize = extractor.sampleSizeIfAvailable()
                     if (pendingSize > buffer.capacity()) {
                         if (pendingSize > MAX_SAMPLE_BYTES) {
                             throw NleReverseException("视频帧过大（$pendingSize 字节），无法倒放")
@@ -630,16 +630,20 @@ class NleReverseRenderer @Inject constructor(
                         buffer = ByteBuffer.allocateDirect(pendingSize.toInt())
                             .order(java.nio.ByteOrder.nativeOrder())
                     }
-                    var size = extractor.readSampleData(buffer, 0)
+                    var read = readSampleDataGrowing(extractor, buffer, MAX_SAMPLE_BYTES)
+                    buffer = read.buffer
+                    var size = read.size
                     if (size < 0) {
-                        val retrySize = extractor.sampleSize
+                        val retrySize = extractor.sampleSizeIfAvailable()
                         if (retrySize > buffer.capacity()) {
                             if (retrySize > MAX_SAMPLE_BYTES) {
                                 throw NleReverseException("视频帧过大（$retrySize 字节），无法倒放")
                             }
                             buffer = ByteBuffer.allocateDirect(retrySize.toInt())
                                 .order(java.nio.ByteOrder.nativeOrder())
-                            size = extractor.readSampleData(buffer, 0)
+                            read = readSampleDataGrowing(extractor, buffer, MAX_SAMPLE_BYTES)
+                            buffer = read.buffer
+                            size = read.size
                         }
                     }
                     if (size < 0) break
@@ -1034,7 +1038,7 @@ class NleReverseRenderer @Inject constructor(
             var progressAtNs = 0L
             while (true) {
                 currentCoroutineContext().ensureActive()
-                val pendingSize = extractor.sampleSize
+                val pendingSize = extractor.sampleSizeIfAvailable()
                 if (pendingSize > sampleBuffer.capacity()) {
                     if (pendingSize > MAX_SAMPLE_BYTES) {
                         throw NleReverseException("音频数据块过大（$pendingSize 字节）")
@@ -1042,7 +1046,9 @@ class NleReverseRenderer @Inject constructor(
                     sampleBuffer = ByteBuffer.allocateDirect(pendingSize.toInt())
                         .order(ByteOrder.nativeOrder())
                 }
-                val size = extractor.readSampleData(sampleBuffer, 0)
+                val read = readSampleDataGrowing(extractor, sampleBuffer, MAX_SAMPLE_BYTES)
+                sampleBuffer = read.buffer
+                val size = read.size
                 if (size < 0) break
                 val ptsUs = extractor.sampleTime
                 if (ptsUs < 0L) break
@@ -1923,6 +1929,45 @@ private fun frameCountBefore(ptsUs: Long, endUs: Long, sampleRate: Int): Long {
     val numerator = (endUs - ptsUs) * sampleRate.toLong()
     return (numerator + 999_999L) / 1_000_000L
 }
+
+private data class ExtractorSampleRead(
+    val size: Int,
+    val buffer: ByteBuffer,
+)
+
+/**
+ * Reads one sample, growing the direct buffer if the extractor rejects it as too small.
+ *
+ * `MediaExtractor.getSampleSize()` only exists on API 28+, while the app supports API 26. On older
+ * devices the initial buffer may be too small for a large encoded frame, so retry with a doubled
+ * buffer instead of relying on the API-28 accessor.
+ */
+private fun readSampleDataGrowing(
+    extractor: MediaExtractor,
+    initialBuffer: ByteBuffer,
+    maxBytes: Long,
+): ExtractorSampleRead {
+    var buffer = initialBuffer
+    while (true) {
+        try {
+            return ExtractorSampleRead(extractor.readSampleData(buffer, 0), buffer)
+        } catch (error: IllegalArgumentException) {
+            if (buffer.capacity().toLong() >= maxBytes) {
+                throw NleReverseException("媒体样本过大，无法倒放", error)
+            }
+            val nextCapacity = (buffer.capacity().toLong() * 2L)
+                .coerceAtMost(maxBytes)
+                .toInt()
+                .coerceAtLeast(buffer.capacity() + 1)
+            buffer = ByteBuffer.allocateDirect(nextCapacity)
+                .order(ByteOrder.nativeOrder())
+        }
+    }
+}
+
+/** `getSampleSize()` is API 28+; older devices rely on [readSampleDataGrowing] instead. */
+private fun MediaExtractor.sampleSizeIfAvailable(): Long =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) sampleSize else -1L
 
 private fun initialSampleBufferSize(format: MediaFormat): Int {
     val declared = format.intOrNull(MediaFormat.KEY_MAX_INPUT_SIZE) ?: 0

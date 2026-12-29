@@ -5,6 +5,7 @@
 
 package dev.volumen.android.ui.library
 
+import android.annotation.SuppressLint
 import androidx.media3.common.C
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.audio.AudioProcessor.AudioFormat
@@ -49,6 +50,10 @@ private const val REVERSE_OUTPUT_CHUNK_BYTES = 64 * 1024
  * to an M4A file instead. The class is kept as a unit-tested reference implementation; do not add it
  * to a Transformer/Composition audio effects list.
  */
+// BaseAudioProcessor's internal output/ended state cannot express "buffer everything, emit after
+// EOS", so getOutput()/isEnded() are implemented from scratch; the class is a reference/test
+// implementation and is deliberately not used inside Transformer's AudioGraph.
+@SuppressLint("MissingSuperCall")
 internal class ReversingAudioProcessor(
     private val maxBufferedBytes: Long = NLE_MAX_REVERSE_AUDIO_BYTES,
 ) : BaseAudioProcessor() {
