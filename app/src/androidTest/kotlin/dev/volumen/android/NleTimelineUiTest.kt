@@ -6,6 +6,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalDensity
@@ -18,6 +19,7 @@ import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.pinch
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipe
@@ -135,11 +137,15 @@ class NleTimelineUiTest {
             snappingEnabled = true,
             pixelsPerMs = pixelsPerMs,
             playheadMs = 9_000L,
+            // Start away from timeline start 0: the clip's own 3000/13000 edges are the only
+            // candidates near the pointer (0 and the playhead are both far away).
+            clips = listOf(nleClip("clip-source", 3_000L, 10_000L)),
+            selectedClipIds = setOf("clip-source"),
             onMoveClips = { _, _, deltaMs, _ -> movedDeltaMs = deltaMs },
         )
         val density = compose.density.density
         // 6.5 dp is past the drag-start slop (5.2 dp) but inside the 8 dp snap radius. The
-        // clip's own edges at 0/10000 are the only nearby edges, and they must not capture it.
+        // clip's own edges must not capture it.
         val dragPx = 6.5f * density
         compose.onNodeWithTag("nle-clip-clip-source").performTouchInput {
             down(center)
@@ -299,7 +305,7 @@ class NleTimelineUiTest {
 
         compose.onNodeWithText("已选 1 项").assertExists()
         compose.onNodeWithText("复制").assertExists()
-        compose.onNodeWithText("精确裁剪…").assertExists()
+        compose.onNodeWithText("时长调整…").assertExists()
     }
 
     @Test
@@ -865,15 +871,471 @@ class NleTimelineUiTest {
         }
     }
 
+    @Test
+    fun draggingClipMovesTheRealBlockWithTheFingerAndShowsNoGhost() {
+        var movedDeltaMs = Long.MIN_VALUE
+        setTimeline(
+            pixelsPerMs = 0.2f,
+            useUnitDensity = true,
+            snappingEnabled = false,
+            clips = listOf(
+                nleClip(
+                    "clip-source",
+                    startMs = 1_000L,
+                    durationMs = 2_000L,
+                    keyframes = listOf(NleClipKeyframe(500L, NleTransform())),
+                ),
+            ),
+            selectedClipIds = setOf("clip-source"),
+            onMoveClips = { _, _, deltaMs, _ -> movedDeltaMs = deltaMs },
+        )
+        compose.waitForIdle()
+        val contentLeft = compose.onNodeWithTag("nle-timeline-pinch").getUnclippedBoundsInRoot().left
+        val before = compose.onNodeWithTag("nle-clip-clip-source").getUnclippedBoundsInRoot()
+
+        compose.onNodeWithTag("nle-clip-clip-source").performTouchInput {
+            down(center)
+            moveBy(Offset(100f, 0f))
+        }
+        compose.waitForIdle()
+
+        compose.onNodeWithTag("nle-drag-ghost").assertDoesNotExist()
+        val during = compose.onNodeWithTag("nle-clip-clip-source").getUnclippedBoundsInRoot()
+        // The real clip block follows the finger 1:1; there is no clamped proxy overlay.
+        val shift = (during.left - before.left).value
+        assertTrue("Clip block should follow the pointer by 100 px, shifted $shift", abs(shift - 100f) <= 3f)
+        assertTrue("Dragged block should stay in the content viewport", during.left >= contentLeft)
+        // The dragged block keeps normal rendering: trim handles, keyframe markers and length text.
+        compose.onNodeWithTag("nle-clip-trim-start-clip-source").assertExists()
+        compose.onNodeWithTag("nle-clip-trim-end-clip-source").assertExists()
+        compose.onNodeWithTag("nle-clip-keyframes-clip-source").assertExists()
+        compose.onNodeWithText("00:02.0 · 1×").assertExists()
+
+        compose.onNodeWithTag("nle-clip-clip-source").performTouchInput { up() }
+        compose.waitForIdle()
+        compose.runOnIdle { assertEquals(500L, movedDeltaMs) }
+    }
+
+    @Test
+    fun crossTrackDragHighlightsTargetTrackAndDropsOnThatTrack() {
+        var movedTargetTrack: String? = null
+        var movedDeltaMs = Long.MIN_VALUE
+        setTimeline(
+            twoVideoTracks = true,
+            snappingEnabled = false,
+            onMoveClips = { _, _, deltaMs, target ->
+                movedDeltaMs = deltaMs
+                movedTargetTrack = target
+            },
+        )
+        compose.waitForIdle()
+        compose.onNodeWithTag("nle-clip-clip-source").performTouchInput {
+            down(center)
+            moveBy(Offset(0f, 200f))
+        }
+        compose.waitForIdle()
+
+        compose.onNodeWithTag("nle-drag-ghost").assertDoesNotExist()
+        // The target row is highlighted while the real block stays on its source row.
+        compose.onNodeWithTag("nle-track-drop-target").assertExists()
+        compose.onNodeWithTag("nle-clip-clip-source").assertExists()
+        compose.onNodeWithTag("nle-track-row-track-video").assertExists()
+        compose.onNodeWithTag("nle-track-row-track-video-2").assertDoesNotExist()
+
+        compose.onNodeWithTag("nle-clip-clip-source").performTouchInput { up() }
+        compose.waitForIdle()
+
+        compose.onNodeWithTag("nle-track-drop-target").assertDoesNotExist()
+        compose.onNodeWithTag("nle-track-row-track-video-2").assertExists()
+        compose.runOnIdle {
+            assertEquals("track-video-2", movedTargetTrack)
+            assertEquals(0L, movedDeltaMs)
+        }
+    }
+
+    @Test
+    fun draggingClipShowsSnapGuideAtSnappedTarget() {
+        var movedDeltaMs = Long.MIN_VALUE
+        setTimeline(
+            pixelsPerMs = 0.02f,
+            useUnitDensity = true,
+            snappingEnabled = true,
+            clips = listOf(
+                nleClip("clip-a", 0L, 4_000L),
+                nleClip("clip-b", 7_000L, 3_000L),
+            ),
+            selectedClipIds = setOf("clip-b"),
+            onMoveClips = { _, _, deltaMs, _ -> movedDeltaMs = deltaMs },
+        )
+        compose.waitForIdle()
+        val contentLeft = compose.onNodeWithTag("nle-timeline-pinch").getUnclippedBoundsInRoot().left
+        compose.onNodeWithTag("nle-clip-clip-b").performTouchInput {
+            down(center)
+            // Raw start 4050 -> 50 ms from clip-a's end, well inside the 400 ms snap radius.
+            moveBy(Offset((4_050L - 7_000L) * 0.02f, 0f))
+        }
+        compose.waitForIdle()
+        compose.onNodeWithTag("nle-drag-guide").assertExists()
+        val duringLeft = (
+            compose.onNodeWithTag("nle-clip-clip-b").getUnclippedBoundsInRoot().left -
+                contentLeft
+            ).value
+        assertTrue(
+            "Snapped block should align with clip-a's end at 80 px, got $duringLeft",
+            abs(duringLeft - 80f) <= 2f,
+        )
+        compose.onNodeWithTag("nle-clip-clip-b").performTouchInput { up() }
+        compose.waitForIdle()
+        compose.runOnIdle { assertEquals(-3_000L, movedDeltaMs) }
+    }
+
+    @Test
+    fun playheadDragSnapsToClipEndpointAndShowsGuide() {
+        var soughtMs = -1L
+        setTimeline(
+            playheadMs = 1_000L,
+            pixelsPerMs = 0.2f,
+            useUnitDensity = true,
+            snappingEnabled = true,
+            clips = listOf(
+                nleClip("clip-a", 0L, 4_000L),
+                nleClip("clip-b", 7_000L, 3_000L),
+            ),
+            onSeek = { soughtMs = it },
+        )
+        compose.waitForIdle()
+        compose.onNodeWithTag("nle-playhead-handle").performTouchInput {
+            down(center)
+            // Raw playhead 4020 -> 20 ms from clip-a's end, inside the 40 ms snap radius.
+            moveBy(Offset(604f, 0f))
+        }
+        compose.waitForIdle()
+        compose.onNodeWithTag("nle-drag-guide").assertExists()
+        compose.runOnIdle { assertEquals(4_000L, soughtMs) }
+
+        compose.onNodeWithTag("nle-playhead-handle").performTouchInput { up() }
+        compose.waitForIdle()
+        compose.onNodeWithTag("nle-drag-guide").assertDoesNotExist()
+        compose.runOnIdle { assertEquals(4_000L, soughtMs) }
+    }
+
+    @Test
+    fun trimmingClipStartSnapsToPreviousClipEnd() {
+        var trimmedStartMs = -1L
+        setTimeline(
+            pixelsPerMs = 0.05f,
+            useUnitDensity = true,
+            snappingEnabled = true,
+            clips = listOf(
+                nleClip("clip-a", 0L, 4_000L),
+                nleClip("clip-b", 7_000L, 3_000L),
+            ),
+            selectedClipIds = setOf("clip-b"),
+            onTrimClipStart = { _, startMs -> trimmedStartMs = startMs },
+        )
+        compose.waitForIdle()
+        compose.onNodeWithTag("nle-clip-trim-start-clip-b").performTouchInput {
+            down(center)
+            // Raw start 4050 -> 50 ms from clip-a's end, inside the 160 ms snap radius.
+            moveBy(Offset((4_050L - 7_000L) * 0.05f, 0f))
+        }
+        compose.waitForIdle()
+        compose.onNodeWithTag("nle-clip-trim-start-clip-b").performTouchInput { up() }
+        compose.waitForIdle()
+        compose.runOnIdle { assertEquals(4_000L, trimmedStartMs) }
+    }
+
+    @Test
+    fun playheadDragSnapsToTimelineStart() {
+        var soughtMs = -1L
+        setTimeline(
+            playheadMs = 1_000L,
+            pixelsPerMs = 0.2f,
+            useUnitDensity = true,
+            snappingEnabled = true,
+            onSeek = { soughtMs = it },
+        )
+        compose.waitForIdle()
+        compose.onNodeWithTag("nle-playhead-handle").performTouchInput {
+            down(center)
+            // Raw playhead 20 -> 20 ms from timeline start 0.
+            moveBy(Offset(-196f, 0f))
+        }
+        compose.waitForIdle()
+        compose.onNodeWithTag("nle-drag-guide").assertExists()
+        compose.runOnIdle { assertEquals(0L, soughtMs) }
+        compose.onNodeWithTag("nle-playhead-handle").performTouchInput { up() }
+        compose.waitForIdle()
+    }
+
+    @Test
+    fun playheadDragSnapsToAudioClipEndpoint() {
+        var soughtMs = -1L
+        setTimeline(
+            playheadMs = 1_000L,
+            pixelsPerMs = 0.2f,
+            useUnitDensity = true,
+            snappingEnabled = true,
+            withAudioTrack = true,
+            clips = listOf(
+                nleClip("clip-v", 0L, 2_000L, trackId = "track-video"),
+                nleClip("clip-a", 5_000L, 2_000L, trackId = "track-audio", audio = true),
+            ),
+            onSeek = { soughtMs = it },
+        )
+        compose.waitForIdle()
+        compose.onNodeWithTag("nle-playhead-handle").performTouchInput {
+            down(center)
+            // Raw playhead 5020 -> 20 ms from the audio clip's start.
+            moveBy(Offset((5_020L - 1_000L) * 0.2f, 0f))
+        }
+        compose.waitForIdle()
+        compose.runOnIdle { assertEquals(5_000L, soughtMs) }
+        compose.onNodeWithTag("nle-playhead-handle").performTouchInput { up() }
+        compose.waitForIdle()
+    }
+
+    @Test
+    fun playheadDragKeepsTheSnapLockAcrossJitter() {
+        var soughtMs = -1L
+        setTimeline(
+            playheadMs = 1_000L,
+            pixelsPerMs = 0.2f,
+            useUnitDensity = true,
+            snappingEnabled = true,
+            twoVideoTracks = true,
+            clips = listOf(
+                nleClip("clip-a", 0L, 4_000L),
+                nleClip("clip-c", 4_020L, 1_000L, trackId = "track-video-2"),
+            ),
+            onSeek = { soughtMs = it },
+        )
+        compose.waitForIdle()
+        compose.onNodeWithTag("nle-playhead-handle").performTouchInput {
+            down(center)
+            // Raw 4015 locks onto 4020 (5 ms away, closer than clip-a's end at 4000).
+            moveBy(Offset((4_015L - 1_000L) * 0.2f, 0f))
+            // Raw 4005 is closer to 4000, but the sticky lock keeps 4020.
+            moveBy(Offset((4_005L - 4_015L) * 0.2f, 0f))
+            up()
+        }
+        compose.waitForIdle()
+        compose.runOnIdle { assertEquals(4_020L, soughtMs) }
+    }
+
+    @Test
+    fun pinchingTimelineZoomsAroundThePinchCentroid() {
+        val zoomChanges = mutableListOf<Float>()
+        var selectedClip: String? = null
+        var movedDeltaMs: Long? = null
+        var clearedSelection = false
+        var soughtMs = -1L
+        setTimeline(
+            pixelsPerMs = 0.2f,
+            zoomMin = 0.05f,
+            zoomMax = 0.8f,
+            useUnitDensity = true,
+            clips = listOf(nleClip("clip-source", 1_000L, 3_000L)),
+            selectedClipIds = setOf("clip-source"),
+            onZoomChange = { zoomChanges += it },
+            onSelectClip = { selectedClip = it },
+            onSelectClipGroup = { selectedClip = it },
+            onClearClipSelection = { clearedSelection = true },
+            onMoveClips = { _, _, deltaMs, _ -> movedDeltaMs = deltaMs },
+            onSeek = { soughtMs = it },
+        )
+        compose.waitForIdle()
+        val content = compose.onNodeWithTag("nle-timeline-pinch").getUnclippedBoundsInRoot()
+        val centroidX = content.width.value * 0.3f
+        compose.onNodeWithTag("nle-timeline-pinch").performTouchInput {
+            pinch(
+                start0 = Offset(centroidX - 80f, 56f),
+                end0 = Offset(centroidX - 240f, 56f),
+                start1 = Offset(centroidX + 80f, 56f),
+                end1 = Offset(centroidX + 240f, 56f),
+                durationMillis = 300,
+            )
+        }
+        compose.waitForIdle()
+
+        assertTrue("Expected continuous zoom changes, got $zoomChanges", zoomChanges.size >= 2)
+        val actualZoom = zoomChanges.last()
+        assertTrue("Pinch should zoom in: $zoomChanges", actualZoom > 0.2f)
+        assertTrue("Zoom must stay in range: $actualZoom", actualZoom <= 0.8f)
+        // The content time under the pinch centroid must stay under the centroid.
+        val anchorMs = centroidX / 0.2f
+        val maxScroll = (10_000f * actualZoom - content.width.value).coerceAtLeast(0f)
+        val expectedScroll = (anchorMs * actualZoom - centroidX).coerceIn(0f, maxScroll)
+        val expectedClipLeft = 1_000f * actualZoom - expectedScroll
+        val clipAfter = compose.onNodeWithTag("nle-clip-clip-source").getUnclippedBoundsInRoot()
+        val actualClipLeft = (clipAfter.left - content.left).value
+        assertTrue(
+            "Clip left should stay anchored to the centroid: expected $expectedClipLeft, " +
+                "got $actualClipLeft",
+            abs(actualClipLeft - expectedClipLeft) <= 8f,
+        )
+        compose.runOnIdle {
+            assertEquals(null, selectedClip)
+            assertEquals(null, movedDeltaMs)
+            assertEquals(false, clearedSelection)
+            assertEquals(-1L, soughtMs)
+        }
+    }
+
+    @Test
+    fun pinchingEmptyTrackBackgroundZoomsWithoutClearingSelection() {
+        val zoomChanges = mutableListOf<Float>()
+        var selectedClip: String? = null
+        var movedDeltaMs: Long? = null
+        var clearedSelection = false
+        var soughtMs = -1L
+        setTimeline(
+            pixelsPerMs = 0.2f,
+            zoomMin = 0.05f,
+            zoomMax = 0.8f,
+            useUnitDensity = true,
+            clips = listOf(nleClip("clip-source", 2_500L, 500L)),
+            selectedClipIds = setOf("clip-source"),
+            onZoomChange = { zoomChanges += it },
+            onSelectClip = { selectedClip = it },
+            onSelectClipGroup = { selectedClip = it },
+            onClearClipSelection = { clearedSelection = true },
+            onMoveClips = { _, _, deltaMs, _ -> movedDeltaMs = deltaMs },
+            onSeek = { soughtMs = it },
+        )
+        compose.waitForIdle()
+        val content = compose.onNodeWithTag("nle-timeline-pinch").getUnclippedBoundsInRoot()
+        val centroidX = content.width.value * 0.3f
+        compose.onNodeWithTag("nle-timeline-pinch").performTouchInput {
+            pinch(
+                start0 = Offset(centroidX - 60f, 56f),
+                end0 = Offset(centroidX - 30f, 56f),
+                start1 = Offset(centroidX + 60f, 56f),
+                end1 = Offset(centroidX + 30f, 56f),
+                durationMillis = 300,
+            )
+        }
+        compose.waitForIdle()
+
+        assertTrue("Expected continuous zoom changes, got $zoomChanges", zoomChanges.size >= 2)
+        val actualZoom = zoomChanges.last()
+        assertTrue("Pinch should zoom out: $zoomChanges", actualZoom < 0.2f)
+        assertTrue("Zoom must stay in range: $actualZoom", actualZoom >= 0.05f)
+        val anchorMs = centroidX / 0.2f
+        val maxScroll = (10_000f * actualZoom - content.width.value).coerceAtLeast(0f)
+        val expectedScroll = (anchorMs * actualZoom - centroidX).coerceIn(0f, maxScroll)
+        val expectedClipLeft = 2_500f * actualZoom - expectedScroll
+        val clipAfter = compose.onNodeWithTag("nle-clip-clip-source").getUnclippedBoundsInRoot()
+        val actualClipLeft = (clipAfter.left - content.left).value
+        assertTrue(
+            "Expected clip left $expectedClipLeft after zoom-out, got $actualClipLeft",
+            abs(actualClipLeft - expectedClipLeft) <= 8f,
+        )
+        compose.runOnIdle {
+            assertEquals(null, selectedClip)
+            assertEquals(null, movedDeltaMs)
+            assertEquals(false, clearedSelection)
+            assertEquals(-1L, soughtMs)
+        }
+    }
+
+    @Test
+    fun pinchingRulerZoomsWithoutSeekingOrClearingSelection() {
+        val zoomChanges = mutableListOf<Float>()
+        var soughtMs = -1L
+        var clearedSelection = false
+        var selectedClip: String? = null
+        setTimeline(
+            pixelsPerMs = 0.2f,
+            zoomMin = 0.05f,
+            zoomMax = 0.8f,
+            useUnitDensity = true,
+            playheadMs = 1_000L,
+            selectedClipIds = setOf("clip-source"),
+            onZoomChange = { zoomChanges += it },
+            onSeek = { soughtMs = it },
+            onSelectClip = { selectedClip = it },
+            onSelectClipGroup = { selectedClip = it },
+            onClearClipSelection = { clearedSelection = true },
+        )
+        compose.waitForIdle()
+        val content = compose.onNodeWithTag("nle-timeline-pinch").getUnclippedBoundsInRoot()
+        val ruler = compose.onNodeWithTag("nle-ruler").getUnclippedBoundsInRoot()
+        val centroidX = (ruler.left - content.left).value + ruler.width.value * 0.3f
+        compose.onNodeWithTag("nle-timeline-pinch").performTouchInput {
+            pinch(
+                start0 = Offset(centroidX - 80f, 12f),
+                end0 = Offset(centroidX - 240f, 12f),
+                start1 = Offset(centroidX + 80f, 12f),
+                end1 = Offset(centroidX + 240f, 12f),
+                durationMillis = 300,
+            )
+        }
+        compose.waitForIdle()
+        assertTrue("Expected continuous zoom changes on the ruler, got $zoomChanges", zoomChanges.size >= 2)
+        assertTrue("Pinch on the ruler should zoom in: $zoomChanges", zoomChanges.last() > 0.2f)
+        compose.runOnIdle {
+            assertEquals(-1L, soughtMs)
+            assertEquals(null, selectedClip)
+            assertEquals(false, clearedSelection)
+        }
+    }
+
+    @Test
+    fun pinchZoomRespectsTheViewModelZoomRange() {
+        val zoomChanges = mutableListOf<Float>()
+        setTimeline(
+            pixelsPerMs = 0.2f,
+            zoomMin = 0.12f,
+            zoomMax = 0.3f,
+            useUnitDensity = true,
+            onZoomChange = { zoomChanges += it },
+        )
+        compose.waitForIdle()
+        val content = compose.onNodeWithTag("nle-timeline-pinch").getUnclippedBoundsInRoot()
+        val centerX = content.width.value / 2f
+        compose.onNodeWithTag("nle-timeline-pinch").performTouchInput {
+            pinch(
+                start0 = Offset(centerX - 80f, 56f),
+                end0 = Offset(centerX - 240f, 56f),
+                start1 = Offset(centerX + 80f, 56f),
+                end1 = Offset(centerX + 240f, 56f),
+                durationMillis = 300,
+            )
+        }
+        compose.waitForIdle()
+        assertTrue("Expected pinch zoom-in changes, got $zoomChanges", zoomChanges.isNotEmpty())
+        assertTrue("Zoom must not exceed zoomMax 0.3: $zoomChanges", zoomChanges.all { it <= 0.3001f })
+        assertTrue("Pinch-in should reach zoomMax: $zoomChanges", zoomChanges.last() in 0.295f..0.3001f)
+
+        compose.onNodeWithTag("nle-timeline-pinch").performTouchInput {
+            pinch(
+                start0 = Offset(centerX - 150f, 56f),
+                end0 = Offset(centerX - 15f, 56f),
+                start1 = Offset(centerX + 150f, 56f),
+                end1 = Offset(centerX + 15f, 56f),
+                durationMillis = 300,
+            )
+        }
+        compose.waitForIdle()
+        assertTrue("Zoom must not fall below zoomMin 0.12: $zoomChanges", zoomChanges.all { it >= 0.1199f })
+        assertTrue("Pinch-out should reach zoomMin: $zoomChanges", zoomChanges.last() in 0.1199f..0.125f)
+    }
+
     private fun setTimeline(
         onSeek: (Long) -> Unit = {},
         onMoveClips: (Set<String>, String, Long, String?) -> Unit = { _, _, _, _ -> },
         onTrimClipStart: (String, Long) -> Unit = { _, _ -> },
         onTrimClipEnd: (String, Long) -> Unit = { _, _ -> },
         onSelectClip: (String) -> Unit = {},
+        onSelectClipGroup: (String) -> Unit = {},
+        onClearClipSelection: () -> Unit = {},
         onAddCanvasTrack: () -> Unit = {},
         playheadMs: Long = 0L,
         pixelsPerMs: Float = 0.02f,
+        zoomMin: Float = 0.00001f,
+        zoomMax: Float = 1f,
+        onZoomChange: (Float) -> Unit = {},
         snappingEnabled: Boolean = false,
         useUnitDensity: Boolean = false,
         selectedClipIds: Set<String>? = null,
@@ -926,6 +1388,7 @@ class NleTimelineUiTest {
             height = 180,
         )
         compose.setContent {
+            val zoomState = remember { mutableStateOf(pixelsPerMs) }
             val content: @Composable () -> Unit = {
                 MaterialTheme {
                     Box(modifier = Modifier.fillMaxSize()) {
@@ -933,9 +1396,17 @@ class NleTimelineUiTest {
                             state = state,
                             enabled = true,
                             snappingEnabled = snappingEnabled,
-                            pixelsPerMs = pixelsPerMs,
+                            pixelsPerMs = zoomState.value,
+                            zoomMin = zoomMin,
+                            zoomMax = zoomMax,
+                            onZoomChange = { zoom ->
+                                zoomState.value = zoom
+                                onZoomChange(zoom)
+                            },
                             actions = NleTimelineActions(
                                 onSelectClip = onSelectClip,
+                                onSelectClipGroup = onSelectClipGroup,
+                                onClearClipSelection = onClearClipSelection,
                                 onMoveClips = onMoveClips,
                                 onTrimClipStart = onTrimClipStart,
                                 onTrimClipEnd = onTrimClipEnd,

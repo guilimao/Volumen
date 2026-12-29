@@ -533,12 +533,12 @@ class NleCompositionTest {
         assertEquals(11.25f, lower.scale.first)
         assertEquals(1f, settings.getOverlaySettings(0, 30_500_000L).alphaScale)
         assertEquals(0f, settings.getOverlaySettings(2, 30_500_000L).alphaScale)
-        assertEquals(1280, settings.getOutputSize(listOf(Size(16, 16), Size(1280, 720))).width)
-
-        val presentation = composition.effects.videoEffects.first() as Presentation
-        val output = presentation.configure(16, 16)
+        val output = settings.getOutputSize(listOf(Size(16, 16), Size(1280, 720)))
         assertEquals(1280, output.width)
         assertEquals(720, output.height)
+        // The compositor already outputs project-sized frames; a composition-level Presentation
+        // would be redundant and breaks CompositionPlayer preview when video layers overlap.
+        assertTrue(composition.effects.videoEffects.none { it is Presentation })
     }
 
     private fun assertGap(item: EditedMediaItem, durationUs: Long) {

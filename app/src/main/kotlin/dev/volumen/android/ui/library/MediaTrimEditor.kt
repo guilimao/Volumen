@@ -632,9 +632,16 @@ private fun TrimPreview(
             if (source?.kind == MediaKind.GIF) {
                 GifTrimPreview(state = state)
             } else {
+                val multiVideoPreview = state.project?.let { project ->
+                    project.tracks.count { track ->
+                        track.type == NleTrackType.VIDEO &&
+                            project.clips.any { clip -> clip.trackId == track.id }
+                    } > 1
+                } ?: false
                 NlePlayerSurface(
                     player = player,
                     modifier = Modifier.fillMaxSize(),
+                    useSurfaceView = multiVideoPreview,
                 )
             }
             if (!state.previewReady && state.previewError == null && source?.kind != MediaKind.GIF) {

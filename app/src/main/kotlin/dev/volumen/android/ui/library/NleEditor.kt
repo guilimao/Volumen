@@ -13,10 +13,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.drag
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -32,7 +29,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
@@ -40,8 +36,6 @@ import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.waterfall
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -57,7 +51,6 @@ import androidx.compose.material.icons.filled.FileUpload
 import androidx.compose.material.icons.filled.FitScreen
 import androidx.compose.material.icons.filled.GridOff
 import androidx.compose.material.icons.filled.GridOn
-import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Replay
@@ -95,7 +88,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -113,7 +105,6 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupProperties
@@ -121,7 +112,6 @@ import androidx.compose.ui.window.Dialog
 import androidx.media3.transformer.CompositionPlayer
 import dev.volumen.model.MediaKind
 import java.util.Locale
-import kotlin.math.ceil
 import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.roundToInt
@@ -140,7 +130,7 @@ private val NleTertiary = Color(0xFFC7A6DD)
 private const val NLE_FRAME_STEP_MS = 40L
 private const val NLE_VIDEO_MIN_TRANSFORM_SIZE = 0.05f
 
-private enum class NleFloatingPanel { SPEED, TRIM }
+private enum class NleFloatingPanel { SPEED, REVERSE, PITCH, DURATION }
 
 private enum class NleCanvasCard { DURATION, STYLE }
 
@@ -330,7 +320,9 @@ private fun NleEditorContent(
                     onDismissExportPanel = { showExportPanel = false },
                     onRequestTextTarget = { textTarget = it },
                     onRequestSpeedPanel = { floatingPanel = NleFloatingPanel.SPEED },
-                    onRequestTrimPanel = { floatingPanel = NleFloatingPanel.TRIM },
+                    onRequestReversePanel = { floatingPanel = NleFloatingPanel.REVERSE },
+                    onRequestPitchPanel = { floatingPanel = NleFloatingPanel.PITCH },
+                    onRequestDurationPanel = { floatingPanel = NleFloatingPanel.DURATION },
                     onRequestRenameTrack = { renameTrackId = it },
                     onRequestDeleteTrack = { trackId ->
                         val track = state.project?.track(trackId)
@@ -445,22 +437,24 @@ private fun NleEditorContent(
     }
 
     floatingPanel?.let { panel ->
+        val selectedClips = state.selectedClipGroups.flatten()
         when (panel) {
             NleFloatingPanel.SPEED -> NleSpeedPanel(
                 state = state,
                 enabled = state.ready && !export.running && !state.importing,
                 onDismiss = { floatingPanel = null },
-                onApply = { speed, pitch, reversed ->
-                    val selectedClips = state.selectedClipGroups.flatten()
+                onApply = { speed ->
                     if (selectedClips.any { it.speed != speed }) {
                         viewModel.setSelectedClipsSpeed(speed)
                     }
-                    if (
-                        pitch != null &&
-                        selectedClips.any { it.audioEnabled && it.pitch != pitch }
-                    ) {
-                        viewModel.setSelectedClipsPitch(pitch)
-                    }
+                    floatingPanel = null
+                },
+            )
+            NleFloatingPanel.REVERSE -> NleReversePanel(
+                state = state,
+                enabled = state.ready && !export.running && !state.importing,
+                onDismiss = { floatingPanel = null },
+                onApply = { reversed ->
                     if (
                         state.source?.kind != MediaKind.GIF &&
                         selectedClips.isNotEmpty() &&
@@ -471,16 +465,23 @@ private fun NleEditorContent(
                     floatingPanel = null
                 },
             )
-            NleFloatingPanel.TRIM -> NleTrimPanel(
+            NleFloatingPanel.PITCH -> NlePitchPanel(
                 state = state,
                 enabled = state.ready && !export.running && !state.importing,
                 onDismiss = { floatingPanel = null },
-                onApply = { startMs, endMs ->
-                    if (state.source?.kind == MediaKind.GIF) {
-                        viewModel.setSelectedClipSourceRange(startMs, endMs)
-                    } else {
-                        viewModel.setSelectedClipTimelineRange(startMs, endMs)
+                onApply = { pitch ->
+                    if (selectedClips.any { it.audioEnabled && it.pitch != pitch }) {
+                        viewModel.setSelectedClipsPitch(pitch)
                     }
+                    floatingPanel = null
+                },
+            )
+            NleFloatingPanel.DURATION -> NleDurationAdjustPanel(
+                state = state,
+                enabled = state.ready && !export.running && !state.importing,
+                onDismiss = { floatingPanel = null },
+                onApply = { startMs, endMs, mode ->
+                    viewModel.adjustSelectedClipDuration(startMs, endMs, mode)
                     floatingPanel = null
                 },
             )
@@ -535,7 +536,9 @@ private fun NleWorkspace(
     onDismissExportPanel: () -> Unit,
     onRequestTextTarget: (CanvasTextTarget) -> Unit,
     onRequestSpeedPanel: () -> Unit,
-    onRequestTrimPanel: () -> Unit,
+    onRequestReversePanel: () -> Unit,
+    onRequestPitchPanel: () -> Unit,
+    onRequestDurationPanel: () -> Unit,
     onRequestRenameTrack: (String) -> Unit,
     onRequestDeleteTrack: (String) -> Unit,
     onTimelineViewportWidthChanged: (Dp) -> Unit,
@@ -651,7 +654,9 @@ private fun NleWorkspace(
                     onUnlinkSelected = viewModel::unlinkSelectedClips,
                     onDeleteSelected = viewModel::deleteSelectedClip,
                     onRequestSpeedPanel = onRequestSpeedPanel,
-                    onRequestTrimPanel = onRequestTrimPanel,
+                    onRequestReversePanel = onRequestReversePanel,
+                    onRequestPitchPanel = onRequestPitchPanel,
+                    onRequestDurationPanel = onRequestDurationPanel,
                     onAddVideoTrack = { viewModel.addTrack(NleTrackType.VIDEO) },
                     onAddAudioTrack = { viewModel.addTrack(NleTrackType.AUDIO) },
                     onAddCanvasTrack = { viewModel.addTrack(NleTrackType.CANVAS) },
@@ -1071,9 +1076,16 @@ private fun NlePreview(
             if (state.source?.kind == MediaKind.GIF) {
                 GifTrimPreview(state = state)
             } else {
+                val multiVideoPreview = state.project?.let { project ->
+                    project.tracks.count { track ->
+                        track.type == NleTrackType.VIDEO &&
+                            project.clips.any { clip -> clip.trackId == track.id }
+                    } > 1
+                } ?: false
                 NlePlayerSurface(
                     player = player,
                     modifier = Modifier.fillMaxSize(),
+                    useSurfaceView = multiVideoPreview,
                 )
             }
             MediaCanvasDrawingLayer(
@@ -1094,6 +1106,7 @@ private fun NlePreview(
                     onBeginEdit = viewModel::beginVideoTransformEdit,
                     onUpdateTransform = viewModel::updateSelectedVideoTransform,
                     onEndEdit = viewModel::endVideoTransformEdit,
+                    onResetTransform = viewModel::resetSelectedVideoTransform,
                     modifier = Modifier.fillMaxSize(),
                 )
             }
@@ -1156,172 +1169,6 @@ private fun NlePreview(
     }
 }
 
-/**
- * Draws the selected video clip's resolved rectangle over the preview and lets the user move it
- * or resize it from the bottom-right handle. The pointer input lives on a stationary layer that
- * only consumes touches starting inside the rectangle or handle, so the rest of the preview (and
- * the canvas layer in CANVAS mode) keeps its normal gestures.
- */
-@Composable
-internal fun NleVideoTransformOverlay(
-    state: MediaTrimEditorState,
-    enabled: Boolean,
-    onBeginEdit: () -> Unit,
-    onUpdateTransform: (NleTransform) -> Unit,
-    onEndEdit: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    // GIF clips do not carry video transforms through preview/export.
-    if (state.source?.kind == MediaKind.GIF) return
-    val clip = state.selectedVideoClip ?: return
-    val project = state.project ?: return
-    val projectWidth = project.width.takeIf { it > 0 } ?: state.width
-    val projectHeight = project.height.takeIf { it > 0 } ?: state.height
-    val source = project.source(clip.sourceId)
-    val localMs = (state.playheadTimelineMs - clip.timelineStartMs).coerceAtLeast(0L)
-    val transform = clip.resolvedVideoTransform(
-        projectWidth = projectWidth,
-        projectHeight = projectHeight,
-        sourceWidth = source?.width ?: 0,
-        sourceHeight = source?.height ?: 0,
-        localMs = localMs,
-    )
-    val density = LocalDensity.current
-    val currentTransform by rememberUpdatedState(transform)
-    val currentEnabled by rememberUpdatedState(enabled)
-    val currentOnBegin by rememberUpdatedState(onBeginEdit)
-    val currentOnUpdate by rememberUpdatedState(onUpdateTransform)
-    val currentOnEnd by rememberUpdatedState(onEndEdit)
-
-    BoxWithConstraints(modifier = modifier) {
-        val widthPx = with(density) { maxWidth.toPx() }
-        val heightPx = with(density) { maxHeight.toPx() }
-        val currentWidthPx by rememberUpdatedState(widthPx)
-        val currentHeightPx by rememberUpdatedState(heightPx)
-        if (widthPx <= 0f || heightPx <= 0f) return@BoxWithConstraints
-
-        val handleSize = 30.dp
-        val handleSizePx = with(density) { handleSize.toPx() }
-        val rectLeftPx = transform.x * widthPx
-        val rectTopPx = transform.y * heightPx
-        val rectWidthPx = (transform.width * widthPx).coerceAtLeast(1f)
-        val rectHeightPx = (transform.height * heightPx).coerceAtLeast(1f)
-        val handleLeftPx = (rectLeftPx + rectWidthPx - handleSizePx / 2f)
-            .coerceIn(0f, (widthPx - handleSizePx).coerceAtLeast(0f))
-        val handleTopPx = (rectTopPx + rectHeightPx - handleSizePx / 2f)
-            .coerceIn(0f, (heightPx - handleSizePx).coerceAtLeast(0f))
-
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .pointerInput(Unit) {
-                    awaitEachGesture {
-                        val down = awaitFirstDown(requireUnconsumed = true)
-                        if (!currentEnabled) return@awaitEachGesture
-                        val startTransform = currentTransform
-                        val layerWidth = currentWidthPx
-                        val layerHeight = currentHeightPx
-                        if (layerWidth <= 0f || layerHeight <= 0f) {
-                            return@awaitEachGesture
-                        }
-                        val rectLeft = startTransform.x * layerWidth
-                        val rectTop = startTransform.y * layerHeight
-                        val rectRight = rectLeft + startTransform.width * layerWidth
-                        val rectBottom = rectTop + startTransform.height * layerHeight
-                        val handle = with(density) { 30.dp.toPx() }
-                        val handleLeft = (rectRight - handle / 2f)
-                            .coerceIn(0f, (layerWidth - handle).coerceAtLeast(0f))
-                        val handleTop = (rectBottom - handle / 2f)
-                            .coerceIn(0f, (layerHeight - handle).coerceAtLeast(0f))
-                        val touch = down.position
-                        val onHandle = touch.x in handleLeft..(handleLeft + handle) &&
-                            touch.y in handleTop..(handleTop + handle)
-                        val insideRect = touch.x in rectLeft..rectRight &&
-                            touch.y in rectTop..rectBottom
-                        if (!onHandle && !insideRect) return@awaitEachGesture
-
-                        down.consume()
-                        currentOnBegin()
-                        val startTouch = down.position
-                        try {
-                            drag(down.id) { change ->
-                                val delta = change.position - startTouch
-                                val next = if (onHandle) {
-                                    val maxWidth = (1f - startTransform.x)
-                                        .coerceAtLeast(NLE_VIDEO_MIN_TRANSFORM_SIZE)
-                                    val maxHeight = (1f - startTransform.y)
-                                        .coerceAtLeast(NLE_VIDEO_MIN_TRANSFORM_SIZE)
-                                    NleTransform(
-                                        x = startTransform.x,
-                                        y = startTransform.y,
-                                        width = (startTransform.width + delta.x / layerWidth)
-                                            .coerceIn(
-                                                NLE_VIDEO_MIN_TRANSFORM_SIZE,
-                                                maxWidth,
-                                            ),
-                                        height = (startTransform.height + delta.y / layerHeight)
-                                            .coerceIn(
-                                                NLE_VIDEO_MIN_TRANSFORM_SIZE,
-                                                maxHeight,
-                                            ),
-                                    ).clampedToFrame()
-                                } else {
-                                    NleTransform(
-                                        x = (startTransform.x + delta.x / layerWidth)
-                                            .coerceIn(0f, 1f - startTransform.width),
-                                        y = (startTransform.y + delta.y / layerHeight)
-                                            .coerceIn(0f, 1f - startTransform.height),
-                                        width = startTransform.width,
-                                        height = startTransform.height,
-                                    ).clampedToFrame()
-                                }
-                                currentOnUpdate(next)
-                                change.consume()
-                            }
-                        } finally {
-                            currentOnEnd()
-                        }
-                    }
-                },
-        ) {
-            Box(
-                modifier = Modifier
-                    .offset { IntOffset(rectLeftPx.roundToInt(), rectTopPx.roundToInt()) }
-                    .size(
-                        with(density) { rectWidthPx.toDp() },
-                        with(density) { rectHeightPx.toDp() },
-                    )
-                    .background(NlePrimary.copy(alpha = 0.06f), RoundedCornerShape(4.dp))
-                    .border(2.dp, NlePrimary, RoundedCornerShape(4.dp))
-                    .testTag("nle-video-transform-box")
-                    .semantics {
-                        contentDescription = "选中视频片段，拖动可移动，拖动右下角手柄可缩放"
-                    },
-            )
-            Box(
-                modifier = Modifier
-                    .offset { IntOffset(handleLeftPx.roundToInt(), handleTopPx.roundToInt()) }
-                    .size(handleSize)
-                    // The handle can sit in the system back-gesture edge zone; keep drag-to-resize
-                    // usable there without disabling back gestures for the rest of the preview.
-                    .systemGestureExclusion()
-                    .clip(CircleShape)
-                    .background(NlePrimary)
-                    .testTag("nle-video-transform-handle")
-                    .semantics { contentDescription = "拖动调整视频片段大小" },
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    Icons.Default.OpenInFull,
-                    contentDescription = null,
-                    tint = NleOnPrimary,
-                    modifier = Modifier.size(18.dp),
-                )
-            }
-        }
-    }
-}
-
 @Composable
 private fun NlePlaybackControls(
     state: MediaTrimEditorState,
@@ -1341,7 +1188,10 @@ private fun NlePlaybackControls(
             clip.videoKeyframeAt(localMs) != null
         } ?: false
         NleEditorMode.CANVAS -> selectedCanvasItem
-            ?.takeIf { it.isActiveAt(state.playheadTimelineMs) }
+            ?.takeIf {
+                state.playheadTimelineMs >= it.startMs &&
+                    state.playheadTimelineMs <= it.endMs
+            }
             ?.canvasKeyframeAt(state.playheadTimelineMs) != null
     }
     BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
@@ -1576,26 +1426,16 @@ internal fun NleSpeedPanel(
     state: MediaTrimEditorState,
     enabled: Boolean,
     onDismiss: () -> Unit,
-    onApply: (speed: Float, pitch: Float?, reversed: Boolean) -> Unit,
+    onApply: (speed: Float) -> Unit,
 ) {
     val selectionKey = state.selectedClipIds
     val selectedClips = state.selectedClipGroups.flatten()
-    val isGif = state.source?.kind == MediaKind.GIF
-    val showPitch = selectedClips.any { it.audioEnabled }
     val initialSpeed = selectedClips.firstOrNull()?.speed ?: 1f
-    val initialPitch = selectedClips.firstOrNull { it.audioEnabled }?.pitch ?: 1f
-    val initialReversed = selectedClips.isNotEmpty() && selectedClips.all { it.reversed }
     var speed by remember(selectionKey) { mutableStateOf(initialSpeed) }
     var speedText by remember(selectionKey) {
         mutableStateOf(formatNleDecimalInput(initialSpeed))
     }
     var speedError by remember(selectionKey) { mutableStateOf<String?>(null) }
-    var pitch by remember(selectionKey) { mutableStateOf(initialPitch) }
-    var pitchText by remember(selectionKey) {
-        mutableStateOf(formatNleDecimalInput(initialPitch))
-    }
-    var pitchError by remember(selectionKey) { mutableStateOf<String?>(null) }
-    var reversed by remember(selectionKey) { mutableStateOf(initialReversed) }
 
     Popup(
         alignment = Alignment.Center,
@@ -1605,8 +1445,8 @@ internal fun NleSpeedPanel(
             modifier = Modifier.fillMaxWidth().padding(24.dp),
             contentAlignment = Alignment.Center,
         ) {
-            // The panel can grow with the pitch section and the soft keyboard; keep it scrollable
-            // on compact screens instead of letting the apply row fall off the window.
+            // The soft keyboard can shrink the window; keep the panel scrollable so the apply row
+            // never falls off the screen on compact layouts.
             val panelMaxHeight = maxHeight.coerceAtMost(560.dp)
             Surface(
                 modifier = Modifier
@@ -1626,6 +1466,11 @@ internal fun NleSpeedPanel(
                     Text(
                         "变速 · 已选 ${state.selectedClipIds.size} 项",
                         style = MaterialTheme.typography.titleMedium,
+                    )
+                    Text(
+                        "倒放与音调已拆分为片段菜单中的独立面板。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -1691,33 +1536,247 @@ internal fun NleSpeedPanel(
                             }
                         }
                     }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                    ) {
+                        TextButton(onClick = onDismiss) { Text("取消") }
+                        Button(
+                            onClick = {
+                                val parsedSpeed = parseNleDecimal(speedText)
+                                val speedValid = parsedSpeed != null &&
+                                    parsedSpeed in NLE_MIN_CLIP_SPEED..NLE_MAX_CLIP_SPEED
+                                speedError = if (speedValid) null else "速度范围仅支持 0.25× – 4×"
+                                if (speedValid) {
+                                    onApply(parsedSpeed)
+                                }
+                            },
+                            enabled = enabled && state.selectedClipIds.isNotEmpty(),
+                            modifier = Modifier.testTag("nle-speed-apply"),
+                        ) {
+                            Text("应用")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Dedicated reverse panel. The clip menu hides it for GIF projects; when a selection mixes
+ * reversed and forward clips neither chip is preselected and the user picks one direction.
+ */
+@Composable
+internal fun NleReversePanel(
+    state: MediaTrimEditorState,
+    enabled: Boolean,
+    onDismiss: () -> Unit,
+    onApply: (reversed: Boolean) -> Unit,
+) {
+    val selectionKey = state.selectedClipIds
+    val selectedClips = state.selectedClipGroups.flatten()
+    val isGif = state.source?.kind == MediaKind.GIF
+    val allReversed = selectedClips.isNotEmpty() && selectedClips.all { it.reversed }
+    val anyReversed = selectedClips.any { it.reversed }
+    val mixed = selectedClips.isNotEmpty() && anyReversed && !allReversed
+    val initialChoice: Boolean? = when {
+        selectedClips.isEmpty() || isGif -> null
+        allReversed -> true
+        !anyReversed -> false
+        else -> null
+    }
+    var choice by remember(selectionKey, allReversed, anyReversed) {
+        mutableStateOf(initialChoice)
+    }
+    val currentLabel = when {
+        selectedClips.isEmpty() -> "未选择片段"
+        isGif -> "GIF 编辑器不支持倒放"
+        mixed -> "当前：混合（部分倒放、部分正向）"
+        allReversed -> "当前：全部倒放"
+        else -> "当前：全部正向"
+    }
+    val canApply = enabled &&
+        !isGif &&
+        selectedClips.isNotEmpty() &&
+        choice != null &&
+        selectedClips.any { it.reversed != choice }
+
+    Popup(
+        alignment = Alignment.Center,
+        properties = PopupProperties(focusable = true, dismissOnClickOutside = true),
+    ) {
+        BoxWithConstraints(
+            modifier = Modifier.fillMaxWidth().padding(24.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            val panelMaxHeight = maxHeight.coerceAtMost(560.dp)
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = panelMaxHeight)
+                    .testTag("nle-reverse-panel"),
+                shape = RoundedCornerShape(18.dp),
+                color = NleSurfaceHighest,
+                tonalElevation = 6.dp,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .verticalScroll(rememberScrollState())
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        "倒放 · 已选 ${state.selectedClipIds.size} 项",
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                    Text(
+                        currentLabel,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (mixed) NlePrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.testTag("nle-reverse-current"),
+                    )
                     if (!isGif) {
+                        Text(
+                            "倒放会同时反转链接的视频与音频片段；预览与导出均按倒序播放。",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text("方向", style = MaterialTheme.typography.labelLarge)
                             FilterChip(
-                                selected = reversed,
-                                onClick = { reversed = !reversed },
-                                enabled = enabled,
+                                selected = choice == false,
+                                onClick = { choice = false },
+                                enabled = enabled && selectedClips.isNotEmpty(),
+                                label = { Text("正常播放") },
+                                modifier = Modifier.testTag("nle-reverse-normal"),
+                            )
+                            FilterChip(
+                                selected = choice == true,
+                                onClick = { choice = true },
+                                enabled = enabled && selectedClips.isNotEmpty(),
                                 label = { Text("倒放") },
-                                modifier = Modifier.testTag("nle-speed-reverse"),
+                                modifier = Modifier.testTag("nle-reverse-reversed"),
                             )
                         }
+                        if (mixed && choice == null) {
+                            Text(
+                                "当前选择为混合状态，请选择统一方向后应用。",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = NlePrimary,
+                                modifier = Modifier.testTag("nle-reverse-mixed-hint"),
+                            )
+                        }
+                    } else {
+                        Text(
+                            "GIF 编辑器不支持倒放。",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
                     }
-                    if (showPitch) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                    ) {
+                        TextButton(onClick = onDismiss) { Text("取消") }
+                        Button(
+                            onClick = { choice?.let(onApply) },
+                            enabled = canApply,
+                            modifier = Modifier.testTag("nle-reverse-apply"),
+                        ) {
+                            Text("应用")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Dedicated pitch panel. Pitch is independent from speed: Media3 maintains pitch for speed changes
+ * and Sonic shifts the pitch of audio-enabled clips without changing duration.
+ */
+@Composable
+internal fun NlePitchPanel(
+    state: MediaTrimEditorState,
+    enabled: Boolean,
+    onDismiss: () -> Unit,
+    onApply: (pitch: Float) -> Unit,
+) {
+    val selectionKey = state.selectedClipIds
+    val selectedClips = state.selectedClipGroups.flatten()
+    val audioClips = selectedClips.filter { it.audioEnabled }
+    val initialPitch = audioClips.firstOrNull()?.pitch ?: 1f
+    val mixedPitches = audioClips.map { it.pitch }.distinct().size > 1
+    var pitch by remember(selectionKey) { mutableStateOf(initialPitch) }
+    var pitchText by remember(selectionKey) {
+        mutableStateOf(formatNleDecimalInput(initialPitch))
+    }
+    var pitchError by remember(selectionKey) { mutableStateOf<String?>(null) }
+
+    Popup(
+        alignment = Alignment.Center,
+        properties = PopupProperties(focusable = true, dismissOnClickOutside = true),
+    ) {
+        BoxWithConstraints(
+            modifier = Modifier.fillMaxWidth().padding(24.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            val panelMaxHeight = maxHeight.coerceAtMost(560.dp)
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = panelMaxHeight)
+                    .testTag("nle-pitch-panel"),
+                shape = RoundedCornerShape(18.dp),
+                color = NleSurfaceHighest,
+                tonalElevation = 6.dp,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .verticalScroll(rememberScrollState())
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        "音调 · 已选 ${state.selectedClipIds.size} 项",
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                    if (audioClips.isEmpty()) {
+                        Text(
+                            "当前选择不包含音频片段，请选择音频片段或链接的视频+音频。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.testTag("nle-pitch-empty"),
+                        )
+                    } else {
+                        Text(
+                            "音调与速度互不影响，支持 0.25× – 4×；倒放音频同样生效。",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        if (mixedPitches) {
+                            Text(
+                                "已选音频片段音调不一致，将统一为所设值。",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = NlePrimary,
+                            )
+                        }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text("音调", style = MaterialTheme.typography.labelLarge)
+                            Text("音调倍率", style = MaterialTheme.typography.labelLarge)
                             Text(
                                 formatNleSpeed(pitch),
                                 style = MaterialTheme.typography.titleSmall,
                                 color = NlePrimary,
+                                modifier = Modifier.testTag("nle-pitch-value"),
                             )
                         }
                         OutlinedTextField(
@@ -1729,7 +1788,7 @@ internal fun NleSpeedPanel(
                                     ?.takeIf { it in NLE_MIN_AUDIO_PITCH..NLE_MAX_AUDIO_PITCH }
                                     ?.let { pitch = it }
                             },
-                            label = { Text("音调倍率") },
+                            label = { Text("手动输入音调倍率") },
                             singleLine = true,
                             enabled = enabled,
                             isError = pitchError != null,
@@ -1760,6 +1819,25 @@ internal fun NleSpeedPanel(
                             enabled = enabled,
                             modifier = Modifier.fillMaxWidth().testTag("nle-pitch-slider"),
                         )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            listOf(0.25f, 0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f, 4f).forEach { preset ->
+                                TextButton(
+                                    onClick = {
+                                        pitch = preset
+                                        pitchText = formatNleDecimalInput(preset)
+                                        pitchError = null
+                                    },
+                                    enabled = enabled,
+                                ) {
+                                    Text(formatNleSpeed(preset))
+                                }
+                            }
+                        }
                     }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -1768,26 +1846,16 @@ internal fun NleSpeedPanel(
                         TextButton(onClick = onDismiss) { Text("取消") }
                         Button(
                             onClick = {
-                                val parsedSpeed = parseNleDecimal(speedText)
-                                val speedValid = parsedSpeed != null &&
-                                    parsedSpeed in NLE_MIN_CLIP_SPEED..NLE_MAX_CLIP_SPEED
-                                val parsedPitch = if (showPitch) {
-                                    parseNleDecimal(pitchText)
-                                } else {
-                                    null
-                                }
-                                val pitchValid = !showPitch || (
-                                    parsedPitch != null &&
-                                        parsedPitch in NLE_MIN_AUDIO_PITCH..NLE_MAX_AUDIO_PITCH
-                                    )
-                                speedError = if (speedValid) null else "速度范围仅支持 0.25× – 4×"
-                                pitchError = if (pitchValid) null else "音调范围仅支持 0.5× – 2×"
-                                if (speedValid && pitchValid && parsedSpeed != null) {
-                                    onApply(parsedSpeed, parsedPitch, reversed)
+                                val parsedPitch = parseNleDecimal(pitchText)
+                                val pitchValid = parsedPitch != null &&
+                                    parsedPitch in NLE_MIN_AUDIO_PITCH..NLE_MAX_AUDIO_PITCH
+                                pitchError = if (pitchValid) null else "音调范围仅支持 0.25× – 4×"
+                                if (pitchValid) {
+                                    onApply(parsedPitch)
                                 }
                             },
-                            enabled = enabled && state.selectedClipIds.isNotEmpty(),
-                            modifier = Modifier.testTag("nle-speed-apply"),
+                            enabled = enabled && audioClips.isNotEmpty(),
+                            modifier = Modifier.testTag("nle-pitch-apply"),
                         ) {
                             Text("应用")
                         }
@@ -1798,85 +1866,264 @@ internal fun NleSpeedPanel(
     }
 }
 
+/**
+ * Duration adjustment panel: target start/end fields (timeline seconds for regular projects,
+ * source seconds for GIF), same-track alignment anchors, and a trim-vs-speed choice.
+ *
+ * The live plan comes from [nlePlanDurationAdjust], the same pure helper the ViewModel applies, so
+ * the preview, error message and Apply-enabled state always match the committed edit.
+ */
 @Composable
-private fun NleTrimPanel(
+internal fun NleDurationAdjustPanel(
     state: MediaTrimEditorState,
     enabled: Boolean,
     onDismiss: () -> Unit,
-    onApply: (Long, Long) -> Unit,
+    onApply: (Long, Long, NleDurationAdjustMode) -> Unit,
 ) {
+    val project = state.project
     val clip = state.selectedClipGroups.singleOrNull()?.firstOrNull()
-    if (clip == null) {
+    if (project == null || clip == null) {
         LaunchedEffect(Unit) { onDismiss() }
         return
     }
-    val sourceMode = state.source?.kind == MediaKind.GIF
-    val startValue = if (sourceMode) clip.sourceStartMs else clip.timelineStartMs
-    val endValue = if (sourceMode) clip.sourceEndMs else clip.timelineEndMs
-    val minimumDurationMs = if (sourceMode) {
-        ceil(NLE_MIN_CLIP_DURATION_MS * clip.speed.toDouble()).toLong()
-    } else {
-        NLE_MIN_CLIP_DURATION_MS
-    }
+    val isGif = state.source?.kind == MediaKind.GIF
+    val startValue = if (isGif) clip.sourceStartMs else clip.timelineStartMs
+    val endValue = if (isGif) clip.sourceEndMs else clip.timelineEndMs
     var startText by remember(clip.id, startValue) {
         mutableStateOf(formatNleSeconds(startValue))
     }
     var endText by remember(clip.id, endValue) {
         mutableStateOf(formatNleSeconds(endValue))
     }
-    var error by remember(clip.id) { mutableStateOf<String?>(null) }
+    var mode by remember(clip.id) { mutableStateOf(NleDurationAdjustMode.TRIM) }
+    val effectiveMode = if (isGif) NleDurationAdjustMode.TRIM else mode
+    val parsedStart = parseNleSeconds(startText)
+    val parsedEnd = parseNleSeconds(endText)
+    val parseError = if (parsedStart == null || parsedEnd == null) {
+        "请输入有效的时间（秒）"
+    } else {
+        null
+    }
+    val plan = if (parsedStart != null && parsedEnd != null) {
+        nlePlanDurationAdjust(
+            project = project,
+            clipId = clip.id,
+            startMs = parsedStart,
+            endMs = parsedEnd,
+            mode = effectiveMode,
+            isGif = isGif,
+        )
+    } else {
+        null
+    }
+    val targets = remember(project, clip.id, state.playheadTimelineMs) {
+        nleDurationAlignTargets(project, clip.id, state.playheadTimelineMs)
+    }
+    val canApply = enabled && plan != null && plan.valid && plan.changed
+
     Popup(
         alignment = Alignment.Center,
         properties = PopupProperties(focusable = true, dismissOnClickOutside = true),
     ) {
-        Box(
+        BoxWithConstraints(
             modifier = Modifier.fillMaxWidth().padding(24.dp),
             contentAlignment = Alignment.Center,
         ) {
+            val panelMaxHeight = maxHeight.coerceAtMost(560.dp)
             Surface(
-                modifier = Modifier.fillMaxWidth().testTag("nle-trim-panel"),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = panelMaxHeight)
+                    .testTag("nle-duration-panel"),
                 shape = RoundedCornerShape(18.dp),
                 color = NleSurfaceHighest,
                 tonalElevation = 6.dp,
             ) {
                 Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier
+                        .verticalScroll(rememberScrollState())
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text("精确裁剪", style = MaterialTheme.typography.titleMedium)
+                    Text("时长调整", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        if (sourceMode) "源媒体起点 / 终点（秒）" else "时间轴起点 / 终点（秒）",
+                        if (isGif) "源媒体起点 / 终点（秒）" else "时间轴起点 / 终点（秒）",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    Text(
+                        if (isGif) {
+                            "当前源区间 ${formatNleSeconds(clip.sourceStartMs)} – " +
+                                "${formatNleSeconds(clip.sourceEndMs)} 秒 · " +
+                                "速度 ${formatNleSpeed(clip.speed)}"
+                        } else {
+                            "当前时间轴 ${formatNleSeconds(clip.timelineStartMs)} – " +
+                                "${formatNleSeconds(clip.timelineEndMs)} 秒 · " +
+                                "源 ${formatNleSeconds(clip.sourceStartMs)} – " +
+                                "${formatNleSeconds(clip.sourceEndMs)} 秒 · " +
+                                "速度 ${formatNleSpeed(clip.speed)}"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.testTag("nle-duration-current"),
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("调整方式", style = MaterialTheme.typography.labelLarge)
+                        FilterChip(
+                            selected = effectiveMode == NleDurationAdjustMode.TRIM,
+                            onClick = { mode = NleDurationAdjustMode.TRIM },
+                            enabled = enabled,
+                            label = { Text("裁切") },
+                            modifier = Modifier.testTag("nle-duration-mode-trim"),
+                        )
+                        FilterChip(
+                            selected = effectiveMode == NleDurationAdjustMode.SPEED,
+                            onClick = { mode = NleDurationAdjustMode.SPEED },
+                            enabled = enabled && !isGif,
+                            label = { Text("变速") },
+                            modifier = Modifier.testTag("nle-duration-mode-speed"),
+                        )
+                    }
+                    if (isGif) {
+                        Text(
+                            "GIF 仅支持裁切：按源区间裁剪并自动首尾相接，不能使用变速模式。",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else {
+                        Text(
+                            "裁切：保持速度，调整源区间；变速：保持源区间，移动起点并按目标时长换算速度。",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                     OutlinedTextField(
                         value = startText,
-                        onValueChange = {
-                            startText = it
-                            error = null
-                        },
-                        label = { Text(if (sourceMode) "源起点" else "起点") },
+                        onValueChange = { startText = it },
+                        label = { Text(if (isGif) "源起点" else "起点") },
                         singleLine = true,
                         enabled = enabled,
-                        modifier = Modifier.fillMaxWidth(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        modifier = Modifier.fillMaxWidth().testTag("nle-duration-start-field"),
                     )
                     OutlinedTextField(
                         value = endText,
-                        onValueChange = {
-                            endText = it
-                            error = null
-                        },
-                        label = { Text(if (sourceMode) "源终点" else "终点") },
+                        onValueChange = { endText = it },
+                        label = { Text(if (isGif) "源终点" else "终点") },
                         singleLine = true,
                         enabled = enabled,
-                        modifier = Modifier.fillMaxWidth(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        modifier = Modifier.fillMaxWidth().testTag("nle-duration-end-field"),
                     )
-                    error?.let {
+                    if (isGif) {
                         Text(
-                            it,
+                            "GIF 片段自动首尾相接，对齐锚点不适用；请直接输入源区间。",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else {
+                        Text("对齐起点", style = MaterialTheme.typography.labelLarge)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            TextButton(
+                                onClick = { startText = formatNleSeconds(targets.playheadMs) },
+                                enabled = enabled,
+                                modifier = Modifier.testTag("nle-duration-align-start-playhead"),
+                            ) {
+                                Text("播放头")
+                            }
+                            TextButton(
+                                onClick = {
+                                    targets.previousClipEndMs?.let {
+                                        startText = formatNleSeconds(it)
+                                    }
+                                },
+                                enabled = enabled && targets.previousClipEndMs != null,
+                                modifier = Modifier.testTag("nle-duration-align-start-prev"),
+                            ) {
+                                Text("上一片段末尾")
+                            }
+                            TextButton(
+                                onClick = { startText = formatNleSeconds(targets.timelineStartMs) },
+                                enabled = enabled,
+                                modifier = Modifier.testTag("nle-duration-align-start-zero"),
+                            ) {
+                                Text("时间轴起点")
+                            }
+                        }
+                        Text("对齐终点", style = MaterialTheme.typography.labelLarge)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            TextButton(
+                                onClick = { endText = formatNleSeconds(targets.playheadMs) },
+                                enabled = enabled,
+                                modifier = Modifier.testTag("nle-duration-align-end-playhead"),
+                            ) {
+                                Text("播放头")
+                            }
+                            TextButton(
+                                onClick = {
+                                    targets.nextClipStartMs?.let {
+                                        endText = formatNleSeconds(it)
+                                    }
+                                },
+                                enabled = enabled && targets.nextClipStartMs != null,
+                                modifier = Modifier.testTag("nle-duration-align-end-next"),
+                            ) {
+                                Text("下一片段起点")
+                            }
+                        }
+                    }
+                    when {
+                        parseError != null -> Text(
+                            parseError,
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.testTag("nle-duration-error"),
                         )
+                        plan != null && !plan.valid -> Text(
+                            plan.error.orEmpty(),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.testTag("nle-duration-error"),
+                        )
+                        plan != null -> {
+                            Text(
+                                "结果：时长 ${formatNleSeconds(plan.resultDurationMs)} 秒 · " +
+                                    "速度 ${formatNleSpeed(plan.resultSpeed)}" +
+                                    when (effectiveMode) {
+                                        NleDurationAdjustMode.TRIM -> if (isGif) {
+                                            " · GIF 自动首尾相接"
+                                        } else {
+                                            " · 速度不变"
+                                        }
+                                        NleDurationAdjustMode.SPEED -> " · 源区间不变"
+                                    },
+                                style = MaterialTheme.typography.labelMedium,
+                                color = NlePrimary,
+                                modifier = Modifier.testTag("nle-duration-preview"),
+                            )
+                            if (!plan.changed) {
+                                Text(
+                                    "与当前片段一致，无需调整。",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.testTag("nle-duration-unchanged"),
+                                )
+                            }
+                        }
                     }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -1885,17 +2132,12 @@ private fun NleTrimPanel(
                         TextButton(onClick = onDismiss) { Text("取消") }
                         Button(
                             onClick = {
-                                val startMs = parseNleSeconds(startText)
-                                val endMs = parseNleSeconds(endText)
-                                when {
-                                    startMs == null || endMs == null ->
-                                        error = "请输入有效的时间（秒）"
-                                    endMs - startMs < minimumDurationMs ->
-                                        error = "区间至少需要 $minimumDurationMs ms"
-                                    else -> onApply(startMs, endMs)
+                                if (parsedStart != null && parsedEnd != null && plan?.valid == true) {
+                                    onApply(parsedStart, parsedEnd, effectiveMode)
                                 }
                             },
-                            enabled = enabled,
+                            enabled = canApply,
+                            modifier = Modifier.testTag("nle-duration-apply"),
                         ) {
                             Text("应用")
                         }

@@ -52,6 +52,7 @@ internal object NleCompositionBuilder {
         var compositionCompositorSettings: NleVideoCompositorSettings? = null
         var singleVideoTrackClips: List<NleClip> = emptyList()
         var hasSingleVideoSequence = false
+        var hasMultipleVideoSequences = false
         val sequences = buildList {
             val videoClipRanges = mutableMapOf<Int, List<NleTimeRange>>()
             // Sequences are added in project track order. Media3 draws the first sequence last,
@@ -153,6 +154,7 @@ internal object NleCompositionBuilder {
                 add(sequenceBuilder.build())
             }
             hasSingleVideoSequence = videoClipRanges.size == 1 && singleVideoTrackClips.isNotEmpty()
+            hasMultipleVideoSequences = videoClipRanges.size > 1
             if (videoClipRanges.size > 1) {
                 // Multiple video sequences are composited as layers. Media3's gap frames are
                 // opaque black, so the compositor must make a track transparent wherever that
@@ -183,7 +185,9 @@ internal object NleCompositionBuilder {
             )
         }
         val compositionVideoEffects = buildList<Effect> {
-            if (project.width > 0 && project.height > 0) {
+            // A multi-video compositor already outputs project-sized frames and fits each layer
+            // itself, so a composition-level Presentation would be a redundant second fit.
+            if (project.width > 0 && project.height > 0 && !hasMultipleVideoSequences) {
                 add(
                     Presentation.createForWidthAndHeight(
                         project.width,

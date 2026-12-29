@@ -1,7 +1,5 @@
 package dev.volumen.android.ui.library
 
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -58,16 +56,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.DrawScope
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
-import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.PointerInputScope
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
@@ -171,6 +169,17 @@ private class NleScrollTracker {
 }
 
 /**
+ * Anchor captured by a pinch gesture so the composition that applies the requested zoom can put
+ * the same content time under the pinch centroid instead of falling back to playhead/center
+ * anchoring. Compared by identity so a newer gesture is never cleared by an older SideEffect.
+ */
+private class NlePinchAnchor(
+    val targetPixelsPerMs: Float,
+    val anchorMs: Float,
+    val anchorViewportX: Float,
+)
+
+/**
  * Maps pointer positions of a moving node back to root coordinates. Drag gestures attached to a
  * clip block must not read the node's local coordinates: the block follows the draft, so its own
  * movement is subtracted from every local delta and the drag advances at half speed / oscillates.
@@ -205,7 +214,9 @@ internal data class NleTimelineActions(
     val onUnlinkSelected: () -> Unit = {},
     val onDeleteSelected: () -> Unit = {},
     val onRequestSpeedPanel: () -> Unit = {},
-    val onRequestTrimPanel: () -> Unit = {},
+    val onRequestReversePanel: () -> Unit = {},
+    val onRequestPitchPanel: () -> Unit = {},
+    val onRequestDurationPanel: () -> Unit = {},
     val onAddVideoTrack: () -> Unit = {},
     val onAddAudioTrack: () -> Unit = {},
     val onAddCanvasTrack: () -> Unit = {},
@@ -321,7 +332,6 @@ internal fun NleTimeline(
     val scrollOffsetState = rememberSaveable { mutableStateOf(0f) }
     val playheadContentPx = state.playheadTimelineMs * pixelsPerMs * density.density
     var viewportWidthPx by remember { mutableStateOf(0) }
-    var viewportHeightPx by remember { mutableStateOf(0) }
     val viewportWidthState = rememberUpdatedState(viewportWidthPx)
     val currentOnViewportWidthChanged by rememberUpdatedState(onViewportWidthChanged)
     val currentOnCenterChanged by rememberUpdatedState(onCenterChanged)
@@ -333,6 +343,8 @@ internal fun NleTimeline(
     var dragTargetTrackId by remember { mutableStateOf<String?>(null) }
     var menuClipId by remember { mutableStateOf<String?>(null) }
     var menuCanvasItemId by remember { mutableStateOf<String?>(null) }
+    var playheadSnapResolution by remember { mutableStateOf<NleSnapResolution?>(null) }
+    var pinchAnchor by remember { mutableStateOf<NlePinchAnchor?>(null) }
     val canvasEnabled = enabled && state.editorMode == NleEditorMode.CANVAS
     val clipEnabled = enabled && state.editorMode == NleEditorMode.EDIT
     val isGif = state.source?.kind == MediaKind.GIF
@@ -352,6 +364,9 @@ internal fun NleTimeline(
             excludedClipIds = dragSession?.movingClipIds.orEmpty(),
             playheadMs = state.playheadTimelineMs,
         )
+    }
+    val playheadSnapCandidates = remember(project.clips) {
+        nlePlayheadSnapCandidates(project.clips)
     }
     val canvasSnapCandidates = remember(
         project.clips,
@@ -375,6 +390,10 @@ internal fun NleTimeline(
     val currentPixelsPerMs by rememberUpdatedState(pixelsPerMs)
     val currentPlayheadMs by rememberUpdatedState(state.playheadTimelineMs)
     val currentSnappingEnabled by rememberUpdatedState(snappingEnabled)
+    val currentOnZoomChange by rememberUpdatedState(onZoomChange)
+    val currentZoomMin by rememberUpdatedState(zoomMin)
+    val currentZoomMax by rememberUpdatedState(zoomMax)
+    val currentDensity by rememberUpdatedState(density.density)
     val maxScrollPx = (contentWidthPx - viewportWidthPx).coerceAtLeast(0f)
     val initialPixelsPerMs = pixelsPerMs
     val initialScrollPx = scrollOffsetState.value
@@ -386,19 +405,46 @@ internal fun NleTimeline(
             initialCenterApplied = !initialRestoreCenter
         }
     }
-    val resolvedScroll = resolveNleScrollOffset(
-        tracker = scrollTracker,
-        stateScrollPx = scrollOffsetState.value,
-        pixelsPerMs = pixelsPerMs,
-        viewportWidthPx = viewportWidthPx,
-        contentDurationMs = contentDurationMs,
-        restore = restore,
-        zoomMin = zoomMin,
-        zoomMax = zoomMax,
-        playheadMs = state.playheadTimelineMs,
-        density = density.density,
-    )
+    val pendingPinchAnchor = pinchAnchor
+    val zoomChangedFromTracker = scrollTracker.pixelsPerMs > 0f &&
+        scrollTracker.pixelsPerMs != pixelsPerMs
+    val appliedPinchAnchor = pendingPinchAnchor?.takeIf { anchor ->
+        zoomChangedFromTracker &&
+            viewportWidthPx > 0 &&
+            abs(pixelsPerMs - anchor.targetPixelsPerMs) <=
+            maxOf(1e-6f, abs(anchor.targetPixelsPerMs) * 1e-4f)
+    }
+    val pinchAnchorApplied = appliedPinchAnchor != null
+    val resolvedScroll = if (appliedPinchAnchor != null) {
+        // The pinch gesture changed the zoom: keep the content time that was under the pinch
+        // centroid at that same viewport position instead of anchoring on the playhead/center.
+        NleResolvedScroll(
+            scrollPx = nleScrollForPinchAnchor(
+                anchorMs = appliedPinchAnchor.anchorMs,
+                anchorViewportX = appliedPinchAnchor.anchorViewportX,
+                pixelsPerMs = pixelsPerMs,
+                contentDurationMs = contentDurationMs,
+                viewportWidthPx = viewportWidthPx,
+                density = density.density,
+            ),
+            centerRestored = true,
+        )
+    } else {
+        resolveNleScrollOffset(
+            tracker = scrollTracker,
+            stateScrollPx = scrollOffsetState.value,
+            pixelsPerMs = pixelsPerMs,
+            viewportWidthPx = viewportWidthPx,
+            contentDurationMs = contentDurationMs,
+            restore = restore,
+            zoomMin = zoomMin,
+            zoomMax = zoomMax,
+            playheadMs = state.playheadTimelineMs,
+            density = density.density,
+        )
+    }
     val scrollOffsetPx = resolvedScroll.scrollPx
+    val currentScrollOffsetPx by rememberUpdatedState(scrollOffsetPx)
     val playheadViewportXPx = playheadContentPx - scrollOffsetPx
     val visibleStartMs = (scrollOffsetPx / density.density / pixelsPerMs).toLong()
     val visibleEndMs = ((scrollOffsetPx + viewportWidthPx) / density.density / pixelsPerMs)
@@ -419,6 +465,14 @@ internal fun NleTimeline(
                     (density.density * pixelsPerMs)
                 ).roundToLong().coerceIn(0L, contentDurationMs)
             currentOnCenterChanged(centerMs)
+        }
+        // Drop the pinch anchor once its zoom has been applied, or when a different zoom change
+        // landed instead (so a stale anchor can never override a later external zoom).
+        if (pendingPinchAnchor != null &&
+            pinchAnchor === pendingPinchAnchor &&
+            (pinchAnchorApplied || zoomChangedFromTracker)
+        ) {
+            pinchAnchor = null
         }
     }
 
@@ -716,24 +770,49 @@ internal fun NleTimeline(
                 .roundToLong()
                 .coerceIn(0L, currentContentDurationMs.coerceAtLeast(1L))
 
-            currentOnScrubbingChanged(true)
-            currentOnSeek(positionAt(down.position.x))
+            var dragging = false
+            var tapped = false
+            var cancelledByPinch = false
             var completed = false
             try {
-                val drag = awaitHorizontalTouchSlopOrCancellation(down.id) { change, over ->
-                    change.consume()
-                }
-                if (drag != null) {
-                    horizontalDrag(drag.id) { change ->
+                while (true) {
+                    val event = awaitPointerEvent()
+                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                    // A parent pinch detector consumes the stream when a second finger lands.
+                    // Leave the playhead untouched instead of seeking to the first finger.
+                    if (change.isConsumed) {
+                        cancelledByPinch = true
+                        break
+                    }
+                    if (!change.pressed) {
+                        tapped = !dragging
+                        completed = true
+                        change.consume()
+                        break
+                    }
+                    if (!dragging) {
+                        val dx = abs(change.position.x - down.position.x)
+                        if (dx > viewConfiguration.touchSlop) {
+                            dragging = true
+                            currentOnScrubbingChanged(true)
+                        } else if (abs(change.position.y - down.position.y) >
+                            viewConfiguration.touchSlop
+                        ) {
+                            break
+                        }
+                    }
+                    if (dragging) {
                         lastX = change.position.x
                         currentOnSeek(positionAt(change.position.x))
                         change.consume()
                     }
                 }
-                completed = true
             } finally {
-                currentOnScrubbingChanged(false)
-                if (!completed) currentOnSeek(positionAt(lastX))
+                if (dragging) currentOnScrubbingChanged(false)
+            }
+            if (tapped) currentOnSeek(positionAt(down.position.x))
+            if (!completed && !cancelledByPinch && dragging) {
+                currentOnSeek(positionAt(lastX))
             }
         }
     }
@@ -753,23 +832,44 @@ internal fun NleTimeline(
                     change.consume()
                 } ?: return@awaitEachGesture
                 var totalPx = playheadRootCoordinates.toRoot(drag.position).x - downRootX
+                var snapResolution: NleSnapResolution? = null
                 fun positionAt(deltaPx: Float): Long =
                     (startMs + deltaPx / density.density / currentPixelsPerMs)
                         .roundToLong()
                         .coerceIn(0L, currentContentDurationMs.coerceAtLeast(1L))
+                fun applyPosition(deltaPx: Float) {
+                    val rawMs = positionAt(deltaPx)
+                    val resolution = if (currentSnappingEnabled && currentPixelsPerMs > 0f) {
+                        resolveNlePlayheadSnap(
+                            rawPlayheadMs = rawMs,
+                            candidates = nlePlayheadSnapCandidates(currentProject.clips),
+                            thresholdMs = snapThresholdMs(),
+                            allowedRange = 0L..currentContentDurationMs.coerceAtLeast(1L),
+                            previous = snapResolution,
+                        )
+                    } else {
+                        null
+                    }
+                    snapResolution = resolution
+                    playheadSnapResolution = resolution
+                    currentOnSeek(nleSnappedPlayheadMs(rawMs, resolution))
+                }
                 currentOnScrubbingChanged(true)
-                currentOnSeek(positionAt(totalPx))
+                applyPosition(totalPx)
                 var completed = false
                 try {
                     horizontalDrag(drag.id) { change ->
                         totalPx = playheadRootCoordinates.toRoot(change.position).x - downRootX
-                        currentOnSeek(positionAt(totalPx))
+                        applyPosition(totalPx)
                         change.consume()
                     }
                     completed = true
                 } finally {
                     currentOnScrubbingChanged(false)
-                    if (!completed) currentOnSeek(positionAt(totalPx))
+                    playheadSnapResolution = null
+                    if (!completed) {
+                        currentOnSeek(nleSnappedPlayheadMs(positionAt(totalPx), snapResolution))
+                    }
                 }
             }
         }
@@ -887,8 +987,58 @@ internal fun NleTimeline(
                         .clipToBounds()
                         .onSizeChanged {
                             viewportWidthPx = it.width
-                            viewportHeightPx = it.height
                             currentOnViewportWidthChanged((it.width / density.density).dp)
+                        }
+                        .testTag("nle-timeline-pinch")
+                        .pointerInput(enabled, density.density) {
+                            if (!enabled) return@pointerInput
+                            var pinchBaseZoom = 0f
+                            var pinchAnchorMs = 0f
+                            var pinchLastZoom = 0f
+                            detectNlePinchGestures(
+                                onPinchStart = { centroidX ->
+                                    pinchBaseZoom = currentPixelsPerMs
+                                    pinchLastZoom = currentPixelsPerMs
+                                    pinchAnchorMs = nleTimeAtViewportX(
+                                        scrollOffsetPx = currentScrollOffsetPx,
+                                        viewportX = centroidX,
+                                        pixelsPerMs = pinchBaseZoom,
+                                        density = currentDensity,
+                                    )
+                                    // A pinch takes over the gesture; dismiss any open context menu.
+                                    menuClipId = null
+                                    menuCanvasItemId = null
+                                },
+                                onPinchMove = { centroidX, spanRatio ->
+                                    if (pinchBaseZoom > 0f) {
+                                        val newZoom = nlePinchTargetZoom(
+                                            basePixelsPerMs = pinchBaseZoom,
+                                            spanRatio = spanRatio,
+                                            zoomMin = currentZoomMin,
+                                            zoomMax = currentZoomMax,
+                                        )
+                                        if (newZoom != pinchLastZoom) {
+                                            pinchLastZoom = newZoom
+                                            pinchAnchor = NlePinchAnchor(
+                                                targetPixelsPerMs = newZoom,
+                                                anchorMs = pinchAnchorMs,
+                                                anchorViewportX = centroidX,
+                                            )
+                                            currentOnZoomChange(newZoom)
+                                        }
+                                    }
+                                },
+                                onPinchEnd = {
+                                    val anchor = pinchAnchor
+                                    if (anchor != null &&
+                                        abs(currentPixelsPerMs - anchor.targetPixelsPerMs) <=
+                                        maxOf(1e-6f, abs(anchor.targetPixelsPerMs) * 1e-4f)
+                                    ) {
+                                        pinchAnchor = null
+                                    }
+                                    pinchBaseZoom = 0f
+                                },
+                            )
                         },
                 ) {
                     Column(modifier = Modifier.fillMaxWidth().height(contentHeight)) {
@@ -1154,13 +1304,17 @@ internal fun NleTimeline(
                     }
 
                     if (rows.isNotEmpty()) {
-                        val isItemDragging = dragSession != null || canvasDragSession != null
                         val clipGuideResolution = dragSession?.snapResolution?.takeIf {
                             snappingEnabled && it.targetMs in clipSnapCandidates
                         }
                         val canvasGuideResolution = canvasDragSession?.snapResolution?.takeIf {
                             snappingEnabled && it.targetMs in canvasSnapCandidates
                         }
+                        val playheadGuideResolution = playheadSnapResolution?.takeIf {
+                            snappingEnabled && it.targetMs in playheadSnapCandidates
+                        }
+                        val isItemDragging = dragSession != null || canvasDragSession != null ||
+                            playheadGuideResolution != null
                         val dragGuideX = when {
                             dragSession != null -> {
                                 val pointerX = dragSession.downContentX +
@@ -1180,6 +1334,9 @@ internal fun NleTimeline(
                                     it.targetMs * pixelsPerMs * density.density - scrollOffsetPx
                                 } ?: pointerX
                             }
+                            playheadGuideResolution != null ->
+                                playheadGuideResolution.targetMs * pixelsPerMs * density.density -
+                                    scrollOffsetPx
                             else -> null
                         }
                         if (dragGuideX != null && viewportWidthPx > 0) {
@@ -1194,7 +1351,13 @@ internal fun NleTimeline(
                                     color = NleDragGuideColor,
                                     start = Offset(x, 0f),
                                     end = Offset(x, size.height),
-                                    strokeWidth = 2.dp.toPx(),
+                                    // A playhead snap guide sits exactly under the cyan playhead
+                                    // line, so draw a wider band to keep the target visible.
+                                    strokeWidth = if (playheadGuideResolution != null) {
+                                        6.dp.toPx()
+                                    } else {
+                                        2.dp.toPx()
+                                    },
                                 )
                                 drawCircle(
                                     color = NleDragGuideColor,
@@ -1202,29 +1365,6 @@ internal fun NleTimeline(
                                     center = Offset(x, 4.dp.toPx()),
                                 )
                             }
-                        }
-                        val ghostSession = dragSession?.takeIf {
-                            it.mode == NleClipDragMode.MOVE
-                        }
-                        val ghostClip = ghostSession?.let { project.clip(it.clipId) }
-                        if (
-                            ghostSession != null &&
-                            ghostClip != null &&
-                            viewportWidthPx > 0 &&
-                            viewportHeightPx > 0
-                        ) {
-                            NleDragGhost(
-                                session = ghostSession,
-                                clip = ghostClip,
-                                project = project,
-                                pixelsPerMs = pixelsPerMs,
-                                clipHeight = clipHeight,
-                                viewportWidthPx = viewportWidthPx,
-                                viewportHeightPx = viewportHeightPx,
-                                scrollOffsetPx = scrollOffsetPx,
-                                verticalScrollPx = verticalScrollState.value,
-                                dragTargetTrackId = dragTargetTrackId,
-                            )
                         }
                         val playheadHalfWidthPx = with(density) { 14.dp.toPx() }
                         Box(
@@ -1262,6 +1402,7 @@ internal fun NleTimeline(
                                     .align(Alignment.TopCenter)
                                     .width(28.dp)
                                     .height(rulerHeight)
+                                    .testTag("nle-playhead-handle")
                                     .then(playheadDragModifier()),
                                 contentAlignment = Alignment.TopCenter,
                             ) {
@@ -1289,102 +1430,6 @@ internal fun NleTimeline(
                         }
                     }
                 }
-            }
-        }
-    }
-}
-
-/**
- * Floating proxy that follows the finger while a clip is being moved. Keeping the actual block
- * in place avoids row relayout during the drag while still making cross-track drops obvious.
- */
-@Composable
-private fun NleDragGhost(
-    session: NleDragSession,
-    clip: NleClip,
-    project: NleProject,
-    pixelsPerMs: Float,
-    clipHeight: Dp,
-    viewportWidthPx: Int,
-    viewportHeightPx: Int,
-    scrollOffsetPx: Float,
-    verticalScrollPx: Int,
-    dragTargetTrackId: String?,
-) {
-    val density = LocalDensity.current
-    val pointerX = session.downContentX + session.pointerDeltaPx +
-        session.scrollDeltaPx - scrollOffsetPx
-    val pointerY = session.pointerContentY - verticalScrollPx
-    val minGhostWidthPx = with(density) { 72.dp.toPx() }
-    val maxGhostWidthPx = (viewportWidthPx * 0.72f)
-        .coerceAtLeast(minGhostWidthPx)
-        .coerceAtMost(
-            (viewportWidthPx - with(density) { 16.dp.toPx() }).coerceAtLeast(minGhostWidthPx),
-        )
-    val ghostWidthPx = (clip.outputDurationMs * pixelsPerMs * density.density)
-        .coerceIn(minGhostWidthPx, maxGhostWidthPx)
-    val ghostHeightPx = with(density) { clipHeight.toPx() }
-    val ghostX = (pointerX - ghostWidthPx / 2f)
-        .coerceIn(0f, (viewportWidthPx - ghostWidthPx).coerceAtLeast(0f))
-    val ghostY = (pointerY - ghostHeightPx / 2f)
-        .coerceIn(0f, (viewportHeightPx - ghostHeightPx).coerceAtLeast(0f))
-    val ghostShape = RoundedCornerShape(10.dp)
-    val ghostAudio = project.track(clip.trackId)?.type == NleTrackType.AUDIO
-    val ghostAccent = if (ghostAudio) NleAudioAccent else NleVideoAccent
-    val ghostContainer = if (ghostAudio) NleAudioClipColor else NleVideoClipColor
-    val ghostBorder = if (dragTargetTrackId != null) {
-        MaterialTheme.colorScheme.primary
-    } else {
-        ghostAccent
-    }
-    val targetTrackName = dragTargetTrackId?.let { project.track(it)?.name }
-    val ghostScale = remember { Animatable(0.92f) }
-    LaunchedEffect(Unit) {
-        ghostScale.animateTo(1f, tween(durationMillis = 140))
-    }
-    Box(
-        modifier = Modifier
-            .offset { IntOffset(ghostX.roundToInt(), ghostY.roundToInt()) }
-            .width(with(density) { ghostWidthPx.toDp() })
-            .height(clipHeight)
-            .graphicsLayer {
-                scaleX = ghostScale.value
-                scaleY = ghostScale.value
-            }
-            .shadow(8.dp, ghostShape, clip = false)
-            .clip(ghostShape)
-            .background(ghostContainer.copy(alpha = 0.96f))
-            .border(2.dp, ghostBorder, ghostShape)
-            .zIndex(7f)
-            .testTag("nle-drag-ghost"),
-    ) {
-        Row(
-            modifier = Modifier.fillMaxSize().padding(horizontal = 10.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    project.source(clip.sourceId)?.name.orEmpty().ifBlank { "媒体片段" },
-                    style = MaterialTheme.typography.labelSmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    color = Color.White,
-                )
-                Text(
-                    buildString {
-                        append(formatTrimTime(clip.outputDurationMs))
-                        append(" · ")
-                        append(formatNleTimelineSpeed(clip.speed))
-                        if (targetTrackName != null) {
-                            append(" → ")
-                            append(targetTrackName)
-                        }
-                    },
-                    style = MaterialTheme.typography.labelSmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    color = ghostAccent,
-                )
             }
         }
     }
@@ -1563,11 +1608,29 @@ private fun nleClipMenuActions(
             onClick = actions.onRequestSpeedPanel,
         ),
     )
+    if (!isGif) {
+        add(
+            NleMenuAction(
+                label = "倒放…",
+                enabled = selectedGroups.isNotEmpty(),
+                onClick = actions.onRequestReversePanel,
+            ),
+        )
+        if (selectedGroups.any { group -> group.any(NleClip::audioEnabled) }) {
+            add(
+                NleMenuAction(
+                    label = "音调…",
+                    enabled = true,
+                    onClick = actions.onRequestPitchPanel,
+                ),
+            )
+        }
+    }
     add(
         NleMenuAction(
-            label = "精确裁剪…",
+            label = "时长调整…",
             enabled = selectedGroups.size == 1,
-            onClick = actions.onRequestTrimPanel,
+            onClick = actions.onRequestDurationPanel,
         ),
     )
     if (isGif) {
@@ -1919,6 +1982,8 @@ private fun NleClipTrackRow(
                     onScroll = { currentOnScroll(it) },
                 )
             }
+            // Expose the highlighted drop target so cross-track drags can be asserted in tests.
+            .testTag(if (isDropTarget) "nle-track-drop-target" else "nle-track-row-${track.id}")
             .background(rowColor)
             .border(
                 width = if (isDropTarget) 2.dp else if (emphasized) 1.dp else 0.5.dp,
@@ -2856,6 +2921,9 @@ private suspend fun PointerInputScope.detectNleItemGestures(
                     while (true) {
                         val event = awaitPointerEvent()
                         val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                        // A parent pinch detector consumes the stream when a second finger lands;
+                        // cancel the drag instead of fighting over the same pointer.
+                        if (change.isConsumed) break
                         if (!change.pressed) {
                             completed = true
                             change.consume()
@@ -2939,4 +3007,110 @@ private suspend fun PointerInputScope.detectNleBackgroundGestures(
         }
         if (completedTap) onTap()
     }
+}
+
+/**
+ * Two-finger pinch detector for the timeline viewport. It observes events in the Initial pass and
+ * only consumes once a second pointer lands, so a pinch takes over clip drags, trims, playhead
+ * drags, long presses and background scroll while single-finger gestures stay untouched. After the
+ * pinch ends, events are consumed until every finger is up so lifting the fingers cannot trigger a
+ * tap, selection change or seek.
+ */
+private suspend fun PointerInputScope.detectNlePinchGestures(
+    onPinchStart: (centroidX: Float) -> Unit,
+    onPinchMove: (centroidX: Float, spanRatio: Float) -> Unit,
+    onPinchEnd: () -> Unit,
+) {
+    awaitEachGesture {
+        awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+        var consuming = false
+        var pinching = false
+        var baseSpanPx = 0f
+        while (true) {
+            val event = awaitPointerEvent(PointerEventPass.Initial)
+            val pressed = event.changes.filter { it.pressed }
+            if (consuming) event.changes.forEach { it.consume() }
+            if (pressed.isEmpty()) {
+                if (pinching) onPinchEnd()
+                break
+            }
+            if (pressed.size >= 2) {
+                val centroidX = nlePointerCentroidX(pressed)
+                val spanPx = nlePointerSpanPx(pressed)
+                if (!pinching) {
+                    pinching = true
+                    consuming = true
+                    baseSpanPx = spanPx
+                    event.changes.forEach { it.consume() }
+                    onPinchStart(centroidX)
+                } else {
+                    val ratio = if (baseSpanPx > 0f) spanPx / baseSpanPx else 1f
+                    onPinchMove(centroidX, ratio)
+                }
+            } else if (pinching) {
+                // One finger lifted: stop zooming but keep swallowing the remaining pointer so
+                // it cannot turn into a tap or drag.
+                pinching = false
+                onPinchEnd()
+            }
+        }
+    }
+}
+
+private fun nlePointerCentroidX(changes: List<PointerInputChange>): Float =
+    changes.sumOf { it.position.x.toDouble() }.toFloat() / changes.size
+
+private fun nlePointerSpanPx(changes: List<PointerInputChange>): Float {
+    var span = 0f
+    for (first in changes.indices) {
+        for (second in first + 1 until changes.size) {
+            val distance = (changes[first].position - changes[second].position).getDistance()
+            if (distance > span) span = distance
+        }
+    }
+    return span
+}
+
+/** Clamps a pinch zoom result to the ViewModel's supported zoom range. */
+internal fun nlePinchTargetZoom(
+    basePixelsPerMs: Float,
+    spanRatio: Float,
+    zoomMin: Float,
+    zoomMax: Float,
+): Float {
+    if (basePixelsPerMs <= 0f || !basePixelsPerMs.isFinite()) return basePixelsPerMs
+    val safeMin = zoomMin.coerceAtLeast(0.000001f)
+    val safeMax = maxOf(zoomMax, safeMin * 1.001f)
+    val ratio = if (spanRatio.isFinite() && spanRatio > 0f) spanRatio else 1f
+    return (basePixelsPerMs * ratio).coerceIn(safeMin, safeMax)
+}
+
+/** Timeline time currently shown at [viewportX] for the given zoom and scroll offset. */
+internal fun nleTimeAtViewportX(
+    scrollOffsetPx: Float,
+    viewportX: Float,
+    pixelsPerMs: Float,
+    density: Float,
+): Float {
+    if (pixelsPerMs <= 0f || density <= 0f) return 0f
+    return (scrollOffsetPx + viewportX) / (pixelsPerMs * density)
+}
+
+/**
+ * Scroll offset that keeps [anchorMs] under [anchorViewportX] at [pixelsPerMs], clamped to the
+ * scrollable range so the viewport never exposes empty space before 0 or past the content end.
+ */
+internal fun nleScrollForPinchAnchor(
+    anchorMs: Float,
+    anchorViewportX: Float,
+    pixelsPerMs: Float,
+    contentDurationMs: Long,
+    viewportWidthPx: Int,
+    density: Float,
+): Float {
+    if (pixelsPerMs <= 0f || density <= 0f || viewportWidthPx <= 0) return 0f
+    val maxScroll = (
+        contentDurationMs.coerceAtLeast(1L) * pixelsPerMs * density - viewportWidthPx
+        ).coerceAtLeast(0f)
+    return (anchorMs * pixelsPerMs * density - anchorViewportX).coerceIn(0f, maxScroll)
 }

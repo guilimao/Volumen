@@ -12,12 +12,14 @@ import android.os.SystemClock
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.VideoFrameProcessingException
 import androidx.media3.common.VideoSize
 import androidx.media3.effect.MultipleInputVideoGraph
 import androidx.media3.effect.DefaultGlFrameProcessor
+import androidx.media3.effect.HardwareBufferJni
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.CompositionPlayer
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -124,19 +126,33 @@ data class MediaTrimEditorState(
 
     val resolvedSelectedCanvasItem: MediaCanvasItem?
         get() = selectedCanvasItem
-            ?.takeIf { it.isActiveAt(playheadTimelineMs) }
+            // Include the end boundary so a keyframe can be added when the playhead is snapped to
+            // the layer's segment point (start is already inclusive).
+            ?.takeIf {
+                playheadTimelineMs >= it.startMs && playheadTimelineMs <= it.endMs
+            }
             ?.resolvedAt(playheadTimelineMs)
 
-    /** The single selected video clip that is active under the playhead, if any. */
+    /**
+     * The single selected video clip that is active under the playhead, if any. When the playhead
+     * sits exactly on the selected clip's end boundary (a common snap target), that clip is
+     * returned as well so keyframes can be placed at the segment point.
+     */
     val selectedVideoClip: NleClip?
         get() {
             val selectedProject = project ?: return null
-            return selectedProject.clips
-                .filter { it.id in selectedClipIds && it.videoEnabled }
-                .singleOrNull { clip ->
-                    playheadTimelineMs >= clip.timelineStartMs &&
-                        playheadTimelineMs < clip.timelineEndMs
-                }
+            val selected = selectedProject.clips.filter {
+                it.id in selectedClipIds && it.videoEnabled
+            }
+            val active = selected.filter { clip ->
+                playheadTimelineMs >= clip.timelineStartMs &&
+                    playheadTimelineMs < clip.timelineEndMs
+            }
+            return when {
+                active.size == 1 -> active.single()
+                active.isNotEmpty() -> null
+                else -> selected.singleOrNull { playheadTimelineMs == it.timelineEndMs }
+            }
         }
 
     /** Compatibility alias for callers that only handle one selected clip. */
@@ -1005,15 +1021,17 @@ class MediaTrimViewModel @Inject constructor(
 
     fun setSelectedClipsPitch(pitch: Float) {
         if (editingLocked()) return
-        if (!pitch.isFinite()) return
-        val safePitch = pitch.coerceIn(NLE_MIN_AUDIO_PITCH, NLE_MAX_AUDIO_PITCH)
+        if (!pitch.isFinite() || pitch !in NLE_MIN_AUDIO_PITCH..NLE_MAX_AUDIO_PITCH) {
+            mutableState.update { it.copy(notice = "音调范围仅支持 0.25× – 4×") }
+            return
+        }
         val current = mutableState.value
         val project = current.project ?: return
         val selected = project.expandClipSelection(current.selectedClipIds)
         if (selected.isEmpty()) return
         val updated = project.copy(
             clips = project.clips.map { clip ->
-                if (clip.id in selected && clip.audioEnabled) clip.copy(pitch = safePitch) else clip
+                if (clip.id in selected && clip.audioEnabled) clip.copy(pitch = pitch) else clip
             },
         )
         if (updated == project) {
@@ -1039,7 +1057,8 @@ class MediaTrimViewModel @Inject constructor(
         val current = mutableState.value
         val clip = current.selectedVideoClip ?: return
         val project = current.project ?: return
-        val localMs = (current.playheadTimelineMs - clip.timelineStartMs).coerceAtLeast(0L)
+        val localMs = (current.playheadTimelineMs - clip.timelineStartMs)
+            .coerceIn(0L, clip.outputDurationMs)
         val resolved = selectedVideoTransform(current, clip)
         val updatedClip = if (clip.videoKeyframeAt(localMs) != null) {
             val removed = clip.removeVideoKeyframe(localMs)
@@ -1056,7 +1075,12 @@ class MediaTrimViewModel @Inject constructor(
     private fun toggleSelectedCanvasKeyframe() {
         val current = mutableState.value
         val base = current.selectedCanvasItem ?: return
-        if (!base.isActiveAt(current.playheadTimelineMs)) return
+        if (
+            current.playheadTimelineMs < base.startMs ||
+            current.playheadTimelineMs > base.endMs
+        ) {
+            return
+        }
         val resolved = base.resolvedAt(current.playheadTimelineMs)
         val updated = if (base.canvasKeyframeAt(current.playheadTimelineMs) != null) {
             val removed = base.removeCanvasKeyframe(current.playheadTimelineMs)
@@ -1127,6 +1151,19 @@ class MediaTrimViewModel @Inject constructor(
             )
         }
         if (!mutableState.value.playing) schedulePreviewUpdate()
+    }
+
+    /** Restores the selected video clip to its default fitted transform and clears keyframes. */
+    fun resetSelectedVideoTransform() {
+        if (editingLocked()) return
+        val current = mutableState.value
+        val clip = current.selectedVideoClip ?: return
+        val project = current.project ?: return
+        val updatedClip = clip.copy(videoTransform = null, keyframes = emptyList())
+        if (updatedClip == clip) return
+        commitProject(
+            project.copy(clips = project.clips.map { if (it.id == clip.id) updatedClip else it }),
+        )
     }
 
     private fun selectedVideoTransform(
@@ -1297,63 +1334,60 @@ class MediaTrimViewModel @Inject constructor(
     }
 
     fun setSelectedClipTimelineRange(startMs: Long, endMs: Long) {
-        if (editingLocked()) return
         if (isGif()) {
-            mutableState.update { it.copy(notice = "GIF 请使用源区间精确裁剪") }
+            mutableState.update { it.copy(notice = "GIF 请使用时长调整（按源区间裁切）") }
             return
         }
-        val current = mutableState.value
-        val project = current.project ?: return
-        val group = project.selectedClipGroups(current.selectedClipIds).singleOrNull() ?: return
-        val clip = group.firstOrNull() ?: return
-        if (startMs < 0L || endMs - startMs < NLE_MIN_CLIP_DURATION_MS) {
-            mutableState.update { it.copy(notice = "片段时长至少需要 ${NLE_MIN_CLIP_DURATION_MS} ms") }
-            return
-        }
-        var updated = project
-        if (endMs != clip.timelineEndMs) {
-            val trimmed = updated.trimClipEnd(clip.id, endMs)
-            if (trimmed == updated) {
-                mutableState.update {
-                    it.copy(notice = "无法调整终点：可能超出源时长或与其他片段重叠")
-                }
-                return
-            }
-            updated = trimmed
-        }
-        if (startMs != clip.timelineStartMs) {
-            val trimmed = updated.trimClipStart(clip.id, startMs)
-            if (trimmed == updated) {
-                mutableState.update {
-                    it.copy(notice = "无法调整起点：可能超出源时长或与其他片段重叠")
-                }
-                return
-            }
-            updated = trimmed
-        }
-        if (updated != project) updateProject(updated)
+        applySelectedClipDuration(startMs, endMs, NleDurationAdjustMode.TRIM)
     }
 
     fun setSelectedClipSourceRange(startMs: Long, endMs: Long) {
         if (editingLocked() || !isGif()) return
+        applySelectedClipDuration(startMs, endMs, NleDurationAdjustMode.TRIM)
+    }
+
+    /**
+     * Changes the selected clip to [startMs]..[endMs] with [mode]. For GIF projects the range is a
+     * source-media range and only [NleDurationAdjustMode.TRIM] is allowed; for other projects it is
+     * a timeline range and [NleDurationAdjustMode.SPEED] keeps the source range while changing
+     * speed. All validation lives in [nlePlanDurationAdjust] so the panel preview matches what is
+     * applied here.
+     */
+    fun adjustSelectedClipDuration(
+        startMs: Long,
+        endMs: Long,
+        mode: NleDurationAdjustMode,
+    ) {
+        applySelectedClipDuration(startMs, endMs, mode)
+    }
+
+    private fun applySelectedClipDuration(
+        startMs: Long,
+        endMs: Long,
+        mode: NleDurationAdjustMode,
+    ) {
+        if (editingLocked()) return
         val current = mutableState.value
         val project = current.project ?: return
         val clip = project.selectedClipGroups(current.selectedClipIds)
             .singleOrNull()
-            ?.singleOrNull()
+            ?.firstOrNull()
             ?: return
-        if (startMs < 0L || endMs <= startMs) {
-            mutableState.update { it.copy(notice = "源区间无效") }
-            return
+        when (
+            val result = nleApplyDurationAdjust(
+                project = project,
+                clipId = clip.id,
+                startMs = startMs,
+                endMs = endMs,
+                mode = mode,
+                isGif = isGif(),
+            )
+        ) {
+            is NleDurationAdjustResult.Updated -> updateProject(result.project)
+            NleDurationAdjustResult.Unchanged -> Unit
+            is NleDurationAdjustResult.Rejected ->
+                mutableState.update { it.copy(notice = result.message) }
         }
-        val updated = project.setGifClipSourceRange(clip.id, startMs, endMs)
-        if (updated == project) {
-            mutableState.update {
-                it.copy(notice = "无法调整源区间：请检查源时长和最小片段限制")
-            }
-            return
-        }
-        updateProject(updated)
     }
 
     fun addGifSegment() {
@@ -2216,11 +2250,12 @@ class MediaTrimViewModel @Inject constructor(
             .setAudioAttributes(AudioAttributes.DEFAULT, /* handleAudioFocus= */ true)
             .experimentalSetEnableReplayableCache(true)
         if (playerUsesMultiVideoPipeline && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            // MultipleInputVideoGraph does not support seeking; Media3's FrameProcessor path is
-            // the supported multi-sequence preview pipeline (API 28+).
-            playerBuilder.setFrameProcessorFactory(
-                DefaultGlFrameProcessor.Factory.Builder(context).build(),
-            )
+            playerBuilder
+                .setNativeHardwareBufferHelpers(HardwareBufferJni.INSTANCE)
+                .experimentalSetLateThresholdToDropInputUs(C.TIME_UNSET)
+                .setFrameProcessorFactory(
+                    DefaultGlFrameProcessor.Factory.Builder(context).build(),
+                )
         } else if (playerUsesMultiVideoPipeline) {
             playerBuilder.setVideoGraphFactory(MultipleInputVideoGraph.Factory())
         }

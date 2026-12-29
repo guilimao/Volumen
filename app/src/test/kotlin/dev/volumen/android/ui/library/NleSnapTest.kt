@@ -40,38 +40,239 @@ class NleSnapTest {
 
     @Test
     fun clipDragDoesNotSnapBackToItsOwnEdges() {
-        val b = clip("b", 0L, 10_000L)
+        val b = clip("b", 1_000L, 10_000L)
         val candidates = nleClipSnapCandidates(
             clips = listOf(b),
             excludedClipIds = setOf("b"),
             playheadMs = 9_000L,
         )
-        assertEquals(listOf(9_000L), candidates)
+        // The moving clip's own 1000/11000 edges are absent; timeline start 0 and the playhead
+        // remain as legal targets.
+        assertEquals(listOf(0L, 9_000L), candidates)
 
         val resolution = resolveNleClipDragSnap(
             clip = b,
             mode = NleClipDragMode.MOVE,
-            deltaMs = 325L,
+            deltaMs = -325L,
             sourceDurationMs = 10_000L,
-            contentDurationMs = 10_000L,
+            contentDurationMs = 20_000L,
             candidates = candidates,
             thresholdMs = 400f,
         )
         assertNull(resolution)
-        assertEquals(325L, nleSnappedMoveStartMs(325L, 10_000L, resolution))
+        assertEquals(675L, nleSnappedMoveStartMs(675L, 10_000L, resolution))
 
         // Root cause guard: keeping the moving clip's own edges in the candidate list makes the
-        // start and end distances tie at the drag offset, so the clip snaps back to 0 until the
-        // pointer leaves the threshold.
+        // start and end distances tie at the drag offset, so the clip snaps back to its own edge
+        // until the pointer leaves the threshold.
         val ownEdgeResolution = resolveNleMoveSnap(
-            rawStartMs = 325L,
-            rawEndMs = 10_325L,
+            rawStartMs = 675L,
+            rawEndMs = 10_675L,
             durationMs = 10_000L,
-            candidates = listOf(0L, 9_000L, 10_000L),
+            candidates = listOf(0L, 9_000L, 1_000L, 11_000L),
+            thresholdMs = 400f,
+            allowedStartRange = 0L..20_000L,
+        )
+        assertEquals(NleSnapResolution(NleSnapEdge.START, 1_000L), ownEdgeResolution)
+    }
+
+    @Test
+    fun clipCandidatesAlwaysIncludeTimelineStartAndExcludeEveryMovingClip() {
+        val video = clip("v", 0L, 2_000L)
+        val audio = clip("a", 0L, 2_000L, trackId = "audio")
+        val other = clip("o", 5_000L, 1_000L)
+
+        val candidates = nleClipSnapCandidates(
+            clips = listOf(video, audio, other),
+            excludedClipIds = setOf("v", "a"),
+            playheadMs = 3_000L,
+        )
+
+        // Both linked moving clips are excluded, but timeline start 0 stays available.
+        assertEquals(listOf(0L, 3_000L, 5_000L, 6_000L), candidates)
+    }
+
+    @Test
+    fun moveSnapButtsStartAgainstTimelineStart() {
+        val b = clip("b", 500L, 1_000L)
+        val candidates = nleClipSnapCandidates(
+            clips = listOf(b),
+            excludedClipIds = setOf("b"),
+            playheadMs = 9_000L,
+        )
+        assertEquals(listOf(0L, 9_000L), candidates)
+
+        // Raw start 20 -> 20 ms from timeline start 0, inside the 40 ms threshold.
+        val resolution = resolveNleClipDragSnap(
+            clip = b,
+            mode = NleClipDragMode.MOVE,
+            deltaMs = -480L,
+            sourceDurationMs = 10_000L,
+            contentDurationMs = 10_000L,
+            candidates = candidates,
+            thresholdMs = 40f,
+        )
+
+        assertEquals(NleSnapResolution(NleSnapEdge.START, 0L), resolution)
+        assertEquals(0L, nleSnappedMoveStartMs(20L, 1_000L, resolution))
+    }
+
+    @Test
+    fun moveSnapConsidersBothEdgesAndPicksTheSmallerMovement() {
+        // Start edge is 300 ms from 4000; end edge is only 50 ms from 5250. The trailing edge
+        // yields the smaller movement and must win even though the leading edge is also in range.
+        val endWins = resolveNleMoveSnap(
+            rawStartMs = 4_300L,
+            rawEndMs = 5_300L,
+            durationMs = 1_000L,
+            candidates = listOf(4_000L, 5_250L),
             thresholdMs = 400f,
             allowedStartRange = 0L..10_000L,
         )
-        assertEquals(NleSnapResolution(NleSnapEdge.START, 0L), ownEdgeResolution)
+        assertEquals(NleSnapResolution(NleSnapEdge.END, 5_250L), endWins)
+        assertEquals(4_250L, nleSnappedMoveStartMs(4_300L, 1_000L, endWins))
+
+        // Mirror case: the leading edge is closer, so it wins.
+        val startWins = resolveNleMoveSnap(
+            rawStartMs = 4_050L,
+            rawEndMs = 5_050L,
+            durationMs = 1_000L,
+            candidates = listOf(4_000L, 5_400L),
+            thresholdMs = 400f,
+            allowedStartRange = 0L..10_000L,
+        )
+        assertEquals(NleSnapResolution(NleSnapEdge.START, 4_000L), startWins)
+        assertEquals(4_000L, nleSnappedMoveStartMs(4_050L, 1_000L, startWins))
+    }
+
+    @Test
+    fun trimStartSnapsToTimelineStartAndEndSnapsToPlayhead() {
+        val b = clip("b", 500L, 1_500L)
+        val candidates = nleClipSnapCandidates(
+            clips = listOf(b),
+            excludedClipIds = setOf("b"),
+            playheadMs = 2_500L,
+        )
+        assertEquals(listOf(0L, 2_500L), candidates)
+
+        val startSnap = resolveNleClipDragSnap(
+            clip = b,
+            mode = NleClipDragMode.TRIM_START,
+            deltaMs = -480L,
+            sourceDurationMs = 10_000L,
+            contentDurationMs = 10_000L,
+            candidates = candidates,
+            thresholdMs = 40f,
+        )
+        assertEquals(NleSnapResolution(NleSnapEdge.START, 0L), startSnap)
+        assertEquals(0L, nleSnappedEdgeMs(20L, startSnap))
+
+        val endSnap = resolveNleClipDragSnap(
+            clip = b,
+            mode = NleClipDragMode.TRIM_END,
+            deltaMs = 480L,
+            sourceDurationMs = 10_000L,
+            contentDurationMs = 10_000L,
+            candidates = candidates,
+            thresholdMs = 40f,
+        )
+        assertEquals(NleSnapResolution(NleSnapEdge.END, 2_500L), endSnap)
+        assertEquals(2_500L, nleSnappedEdgeMs(2_480L, endSnap))
+    }
+
+    @Test
+    fun playheadSnapCandidatesIncludeTimelineStartAndAllClipEndpoints() {
+        val a = clip("a", 0L, 4_000L)
+        val audio = clip("b", 4_000L, 3_000L, trackId = "audio")
+        val c = clip("c", 7_000L, 3_000L, trackId = "video-2")
+
+        val candidates = nlePlayheadSnapCandidates(listOf(a, audio, c))
+
+        assertEquals(listOf(0L, 4_000L, 7_000L, 10_000L), candidates)
+    }
+
+    @Test
+    fun playheadSnapResolvesTimelineStartAndClipEndpoints() {
+        val clips = listOf(
+            clip("a", 0L, 4_000L),
+            clip("b", 7_000L, 3_000L),
+        )
+        val candidates = nlePlayheadSnapCandidates(clips)
+        val range = 0L..10_000L
+
+        assertEquals(
+            NleSnapResolution(NleSnapEdge.START, 4_000L),
+            resolveNlePlayheadSnap(4_020L, candidates, thresholdMs = 40f, allowedRange = range),
+        )
+        assertEquals(
+            NleSnapResolution(NleSnapEdge.START, 0L),
+            resolveNlePlayheadSnap(20L, candidates, thresholdMs = 40f, allowedRange = range),
+        )
+        assertEquals(
+            NleSnapResolution(NleSnapEdge.START, 7_000L),
+            resolveNlePlayheadSnap(6_970L, candidates, thresholdMs = 40f, allowedRange = range),
+        )
+        assertNull(resolveNlePlayheadSnap(2_500L, candidates, thresholdMs = 40f, allowedRange = range))
+        assertEquals(2_500L, nleSnappedPlayheadMs(2_500L, resolution = null))
+        assertEquals(4_000L, nleSnappedPlayheadMs(4_020L, NleSnapResolution(NleSnapEdge.START, 4_000L)))
+    }
+
+    @Test
+    fun playheadSnapUsesStickyHysteresis() {
+        val candidates = listOf(4_000L, 4_030L)
+        val range = 0L..10_000L
+        var resolution = resolveNlePlayheadSnap(
+            rawPlayheadMs = 4_010L,
+            candidates = candidates,
+            thresholdMs = 40f,
+            allowedRange = range,
+        )
+        assertEquals(NleSnapResolution(NleSnapEdge.START, 4_000L), resolution)
+
+        // 4035 is 35 ms from the locked 4000 (inside the 52 ms release band) even though a fresh
+        // evaluation would prefer 4030 (5 ms away).
+        resolution = resolveNlePlayheadSnap(
+            rawPlayheadMs = 4_035L,
+            candidates = candidates,
+            thresholdMs = 40f,
+            allowedRange = range,
+            previous = resolution,
+        )
+        assertEquals(NleSnapResolution(NleSnapEdge.START, 4_000L), resolution)
+        assertEquals(
+            NleSnapResolution(NleSnapEdge.START, 4_030L),
+            resolveNlePlayheadSnap(4_035L, candidates, thresholdMs = 40f, allowedRange = range),
+        )
+
+        // 4055 is outside the release band and re-evaluates to the nearer candidate 4030.
+        resolution = resolveNlePlayheadSnap(
+            rawPlayheadMs = 4_055L,
+            candidates = candidates,
+            thresholdMs = 40f,
+            allowedRange = range,
+            previous = resolution,
+        )
+        assertEquals(NleSnapResolution(NleSnapEdge.START, 4_030L), resolution)
+    }
+
+    @Test
+    fun playheadSnapRespectsAllowedRangeAndMissingInputs() {
+        val range = 0L..10_000L
+        assertNull(
+            resolveNlePlayheadSnap(
+                rawPlayheadMs = 10_010L,
+                candidates = listOf(12_000L),
+                thresholdMs = 40f,
+                allowedRange = range,
+            ),
+        )
+        assertEquals(
+            NleSnapResolution(NleSnapEdge.START, 0L),
+            resolveNlePlayheadSnap(5L, listOf(0L), thresholdMs = 40f, allowedRange = range),
+        )
+        assertNull(resolveNlePlayheadSnap(1_000L, emptyList(), 40f, range))
+        assertNull(resolveNlePlayheadSnap(1_000L, listOf(1_000L), 0f, range))
+        assertNull(resolveNlePlayheadSnap(1_000L, listOf(1_000L), Float.NaN, range))
     }
 
     @Test
@@ -602,5 +803,87 @@ class NleWheelTickTest {
         assertEquals(-5f, nleWheelTickShiftPx(scrollOffsetPx = 24f, gapPx = 10f), 0.0001f)
         assertEquals(0f, nleWheelTickShiftPx(scrollOffsetPx = 16f, gapPx = 10f), 0.0001f)
         assertEquals(0f, nleWheelTickShiftPx(scrollOffsetPx = 100f, gapPx = 0f), 0.0001f)
+    }
+}
+
+class NlePinchZoomTest {
+    @Test
+    fun pinchTargetZoomScalesAndClampsToTheViewModelRange() {
+        assertEquals(0.6f, nlePinchTargetZoom(0.2f, 3f, 0.05f, 0.8f), 0.0001f)
+        assertEquals(0.05f, nlePinchTargetZoom(0.2f, 0.01f, 0.05f, 0.8f), 0.0001f)
+        assertEquals(0.8f, nlePinchTargetZoom(0.2f, 10f, 0.05f, 0.8f), 0.0001f)
+        // A degenerate span ratio falls back to the current zoom instead of collapsing to 0.
+        assertEquals(0.2f, nlePinchTargetZoom(0.2f, 0f, 0.05f, 0.8f), 0.0001f)
+        assertEquals(0.2f, nlePinchTargetZoom(0.2f, Float.NaN, 0.05f, 0.8f), 0.0001f)
+        assertEquals(0.2f, nlePinchTargetZoom(0.2f, -1f, 0.05f, 0.8f), 0.0001f)
+    }
+
+    @Test
+    fun pinchAnchorKeepsTheTimeUnderTheCentroidStable() {
+        // scroll 100 px, centroid 300 px at 0.5 px/ms and density 2 -> 400 ms under the fingers.
+        val anchorMs = nleTimeAtViewportX(
+            scrollOffsetPx = 100f,
+            viewportX = 300f,
+            pixelsPerMs = 0.5f,
+            density = 2f,
+        )
+        assertEquals(400f, anchorMs, 0.0001f)
+
+        val scroll = nleScrollForPinchAnchor(
+            anchorMs = anchorMs,
+            anchorViewportX = 300f,
+            pixelsPerMs = 1f,
+            contentDurationMs = 10_000L,
+            viewportWidthPx = 800,
+            density = 2f,
+        )
+        assertEquals(500f, scroll, 0.0001f)
+        assertEquals(
+            anchorMs,
+            nleTimeAtViewportX(scroll, 300f, pixelsPerMs = 1f, density = 2f),
+            0.0001f,
+        )
+    }
+
+    @Test
+    fun pinchAnchorScrollIsClampedToTheScrollableRange() {
+        // Keeping a late anchor under the centroid would scroll past the content end.
+        assertEquals(
+            500f,
+            nleScrollForPinchAnchor(
+                anchorMs = 900f,
+                anchorViewportX = 100f,
+                pixelsPerMs = 1f,
+                contentDurationMs = 1_000L,
+                viewportWidthPx = 500,
+                density = 1f,
+            ),
+            0.0001f,
+        )
+        // Keeping an early anchor under a centroid close to the start clamps at 0.
+        assertEquals(
+            0f,
+            nleScrollForPinchAnchor(
+                anchorMs = 10f,
+                anchorViewportX = 200f,
+                pixelsPerMs = 0.5f,
+                contentDurationMs = 1_000L,
+                viewportWidthPx = 500,
+                density = 1f,
+            ),
+            0.0001f,
+        )
+        assertEquals(
+            0f,
+            nleScrollForPinchAnchor(
+                anchorMs = 500f,
+                anchorViewportX = 100f,
+                pixelsPerMs = 0f,
+                contentDurationMs = 1_000L,
+                viewportWidthPx = 500,
+                density = 1f,
+            ),
+            0.0001f,
+        )
     }
 }

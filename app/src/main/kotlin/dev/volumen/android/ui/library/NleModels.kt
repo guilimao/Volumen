@@ -5,8 +5,11 @@ import kotlinx.serialization.Serializable
 
 internal const val NLE_MIN_CLIP_SPEED = 0.25f
 internal const val NLE_MAX_CLIP_SPEED = 4f
-internal const val NLE_MIN_AUDIO_PITCH = 0.5f
-internal const val NLE_MAX_AUDIO_PITCH = 2f
+// SonicAudioProcessor.setPitch accepts any positive pitch. 0.25×–4× matches the clip speed range
+// and stays usable: JVM frequency measurements confirm Sonic still shifts a 440 Hz tone to 110 Hz
+// and 1760 Hz at the extremes (see NleAudioProcessorsTest).
+internal const val NLE_MIN_AUDIO_PITCH = 0.25f
+internal const val NLE_MAX_AUDIO_PITCH = 4f
 internal const val NLE_MAX_ZOOM_DP_PER_MS = 0.24f
 internal const val NLE_MAX_CONTENT_WIDTH_PX = 100_000_000f
 

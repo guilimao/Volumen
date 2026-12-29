@@ -292,7 +292,10 @@ fun NleProject.trimClipStart(clipId: String, newTimelineStartMs: Long): NleProje
     val deltaMs = newTimelineStartMs - clip.timelineStartMs
     val trims = group.map { member ->
         val memberStartMs = shiftTime(member.timelineStartMs, deltaMs) ?: return this
-        val memberEndMs = shiftTime(member.timelineEndMs, deltaMs) ?: return this
+        // Trimming the start preserves the timeline end; only the start moves. Using a shifted
+        // end here both rejected legal trims when a later clip sat before oldEnd + delta and made
+        // the minimum-duration check compare the wrong range.
+        val memberEndMs = member.timelineEndMs
         if (memberStartMs < 0L || memberEndMs - memberStartMs < NLE_MIN_CLIP_DURATION_MS) return this
         if (hasOverlap(member.trackId, memberStartMs, memberEndMs, groupIds)) return this
         member.id to member.copy(

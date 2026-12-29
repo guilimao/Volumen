@@ -411,6 +411,42 @@ class NleReverseRendererTest {
     }
 
     @Test
+    fun pitchProcessorExtremesShiftFrequencyInTransformerExport() = runBlocking {
+        // The widened 0.25×–4× range must survive a real Transformer export at both ends.
+        for ((pitch, expectedHz) in listOf(4f to 1760.0, 0.25f to 110.0)) {
+            val output = File(context.cacheDir, "nle-pitch-extreme-$pitch.mp4")
+            runCatching { output.delete() }
+            try {
+                withTimeout(30_000L) {
+                    exportAudio(
+                        sourceFile = sourceFile,
+                        startMs = 0L,
+                        endMs = 2_000L,
+                        audioProcessors = listOf(requireNotNull(nlePitchAudioProcessor(pitch))),
+                        output = output,
+                    )
+                }
+                val samples = decodeAudioToPcm16(output)
+                // Measure the steady middle section so Sonic's start-up transient and AAC edge
+                // padding do not add extra zero crossings at the low extreme.
+                val steady = samples.copyOfRange(
+                    (0.30 * SAMPLE_RATE).toInt(),
+                    (1.70 * SAMPLE_RATE).toInt(),
+                )
+                val measured = measureFrequencyHz(steady, SAMPLE_RATE)
+                assertEquals(
+                    "Pitch $pitch should turn 440 Hz into $expectedHz Hz",
+                    expectedHz,
+                    measured,
+                    expectedHz * 0.06,
+                )
+            } finally {
+                runCatching { output.delete() }
+            }
+        }
+    }
+
+    @Test
     fun reversedAudioReversesTwoToneWavAndIsCached() = runBlocking {
         val wav = File(context.cacheDir, "nle-two-tone.wav")
         runCatching { wav.delete() }

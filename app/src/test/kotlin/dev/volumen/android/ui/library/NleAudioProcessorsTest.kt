@@ -232,7 +232,7 @@ class NleAudioProcessorsTest {
 
     @Test
     fun pitchHelperBuildsSonicForChangedPitches() {
-        for (pitch in listOf(0.5f, 0.8f, 1.25f, 2f)) {
+        for (pitch in listOf(0.25f, 0.5f, 0.8f, 1.25f, 2f, 4f)) {
             val processor = nlePitchAudioProcessor(pitch)
             assertNotNull("pitch=$pitch", processor)
             assertTrue("pitch=$pitch", processor is SonicAudioProcessor)
@@ -252,12 +252,24 @@ class NleAudioProcessorsTest {
     fun pitchIsClampedToTheSupportedRange() {
         val tone = sinePcm16(frequencyHz = 440.0, durationSeconds = 1.0, sampleRate = 44_100)
 
-        // 5.0 clamps to 2.0 => 880 Hz; 0.1 clamps to 0.5 => 220 Hz.
+        // 5.0 clamps to 4.0 => 1760 Hz; 0.1 clamps to 0.25 => 110 Hz.
         val high = runProcessor(nlePitchAudioProcessor(5f)!!, monoFormat, tone)
         val low = runProcessor(nlePitchAudioProcessor(0.1f)!!, monoFormat, tone)
 
-        assertEquals(880.0, measureFrequencyHz(samples16(high), 44_100), 880.0 * 0.05)
-        assertEquals(220.0, measureFrequencyHz(samples16(low), 44_100), 220.0 * 0.05)
+        assertEquals(1760.0, measureFrequencyHz(samples16(high), 44_100), 1760.0 * 0.05)
+        assertEquals(110.0, measureFrequencyHz(samples16(low), 44_100), 110.0 * 0.05)
+    }
+
+    @Test
+    fun pitchExtremesStayUsableAcrossTheWidenedRange() {
+        val tone = sinePcm16(frequencyHz = 440.0, durationSeconds = 1.0, sampleRate = 44_100)
+
+        // 0.25× and 4× are the widened UI limits; Sonic still tracks the 440 Hz tone at both ends.
+        val low = runProcessor(nlePitchAudioProcessor(0.25f)!!, monoFormat, tone)
+        val high = runProcessor(nlePitchAudioProcessor(4f)!!, monoFormat, tone)
+
+        assertEquals(110.0, measureFrequencyHz(samples16(low), 44_100), 110.0 * 0.05)
+        assertEquals(1760.0, measureFrequencyHz(samples16(high), 44_100), 1760.0 * 0.05)
     }
 
     private fun configuredReversingProcessor(

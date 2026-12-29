@@ -8,33 +8,53 @@ package dev.volumen.android.ui.library
 import android.content.Context
 import android.graphics.SurfaceTexture
 import android.view.Surface
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 import android.view.TextureView
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.key
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.util.Size
 import androidx.media3.transformer.CompositionPlayer
 
 /**
- * Shared video preview surface backed by a [TextureView].
+ * Shared video preview surface.
  *
  * CompositionPlayer only accepts Surface output, so PlayerView's built-in TextureView mode is not
- * usable. Instead we create a Surface from the TextureView's SurfaceTexture and hand it to
- * CompositionPlayer.setVideoSurface(). Because the TextureView lives in the normal view hierarchy,
- * its last frame scales with the preview pane when Compose resizes or rotates it; a SurfaceView can
- * keep an old buffer size in that situation and leave black borders around a small picture.
+ * usable. Single-sequence playback uses a [TextureView] whose Surface is handed to
+ * `CompositionPlayer.setVideoSurface`; the view lives in the normal view hierarchy so its last
+ * frame scales with the preview pane when Compose resizes or rotates it.
+ *
+ * Multi-sequence playback runs through [androidx.media3.effect.DefaultGlFrameProcessor]. That
+ * path writes frames through a `SurfaceHolderFrameWriter`, which is only populated by
+ * `setVideoSurfaceView`/`setVideoSurfaceHolder` — passing a raw Surface leaves the writer empty
+ * and the preview stays black. For that path we therefore use a [SurfaceView] and
+ * `setVideoSurfaceView`.
  */
 @Composable
 internal fun NlePlayerSurface(
     player: CompositionPlayer?,
     modifier: Modifier = Modifier,
+    useSurfaceView: Boolean = false,
 ) {
-    AndroidView(
-        modifier = modifier,
-        factory = { context -> NleVideoTextureView(context) },
-        update = { view -> view.bindPlayer(player) },
-        onRelease = { view -> view.bindPlayer(null) },
-    )
+    key(useSurfaceView) {
+        if (useSurfaceView) {
+            AndroidView(
+                modifier = modifier,
+                factory = { context -> NleVideoSurfaceView(context) },
+                update = { view -> view.bindPlayer(player) },
+                onRelease = { view -> view.bindPlayer(null) },
+            )
+        } else {
+            AndroidView(
+                modifier = modifier,
+                factory = { context -> NleVideoTextureView(context) },
+                update = { view -> view.bindPlayer(player) },
+                onRelease = { view -> view.bindPlayer(null) },
+            )
+        }
+    }
 }
 
 private class NleVideoTextureView(context: Context) :
@@ -120,6 +140,62 @@ private class NleVideoTextureView(context: Context) :
     override fun onDetachedFromWindow() {
         player?.let { current -> runCatching { current.clearVideoSurface() } }
         surfaceBound = false
+        super.onDetachedFromWindow()
+    }
+}
+
+private class NleVideoSurfaceView(context: Context) :
+    SurfaceView(context),
+    SurfaceHolder.Callback {
+
+    private var player: CompositionPlayer? = null
+    private var boundPlayer: CompositionPlayer? = null
+
+    init {
+        holder.addCallback(this)
+    }
+
+    fun bindPlayer(newPlayer: CompositionPlayer?) {
+        if (player !== newPlayer) {
+            player?.let { old -> runCatching { old.clearVideoSurfaceView(this) } }
+            player = newPlayer
+            boundPlayer = null
+        }
+        bindSurfaceIfReady()
+    }
+
+    private fun bindSurfaceIfReady() {
+        val currentPlayer = player ?: return
+        // Bind once per player. SurfaceHolderFrameWriter registers its own SurfaceHolder callback
+        // and drives ImageWriter sizing from there; re-binding on every surfaceChanged would make
+        // the writer reset its surface in a tight loop (setFixedSize -> surfaceChanged -> rebind).
+        if (boundPlayer === currentPlayer) return
+        if (!holder.surface.isValid) return
+        runCatching {
+            currentPlayer.setVideoSurfaceView(this)
+            boundPlayer = currentPlayer
+        }
+    }
+
+    override fun surfaceCreated(holder: SurfaceHolder) {
+        bindSurfaceIfReady()
+    }
+
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
+
+    override fun surfaceDestroyed(holder: SurfaceHolder) {
+        player?.let { current -> runCatching { current.clearVideoSurfaceView(this) } }
+        boundPlayer = null
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        bindSurfaceIfReady()
+    }
+
+    override fun onDetachedFromWindow() {
+        player?.let { current -> runCatching { current.clearVideoSurfaceView(this) } }
+        boundPlayer = null
         super.onDetachedFromWindow()
     }
 }

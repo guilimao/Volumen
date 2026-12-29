@@ -21,15 +21,17 @@ internal data class NleSnapResolution(
 internal const val NLE_SNAP_RELEASE_FACTOR = 1.3f
 
 /**
- * Snap targets for a clip drag: other clips' edges plus the playhead. The moving clips are
- * excluded so a drag never snaps back to its own original position or to a linked clip that moves
- * with it. Canvas item edges are intentionally not targets here.
+ * Snap targets for a clip drag: timeline start, the playhead and other clips' edges. The moving
+ * clips are excluded so a drag never snaps back to its own original position or to a linked clip
+ * that moves with it. Canvas item edges are intentionally not targets here.
  */
 internal fun nleClipSnapCandidates(
     clips: List<NleClip>,
     excludedClipIds: Set<String>,
     playheadMs: Long,
 ): List<Long> = buildList {
+    // Timeline start is always a legal snap target, even when no clip currently starts at 0.
+    add(0L)
     add(playheadMs)
     clips.forEach { clip ->
         if (clip.id !in excludedClipIds) {
@@ -38,6 +40,42 @@ internal fun nleClipSnapCandidates(
         }
     }
 }.distinct().sorted()
+
+/**
+ * Snap targets for the playhead handle: timeline start 0 and every media clip endpoint. Canvas
+ * items are not playhead targets; only clip boundaries define edit points.
+ */
+internal fun nlePlayheadSnapCandidates(clips: List<NleClip>): List<Long> = buildList {
+    add(0L)
+    clips.forEach { clip ->
+        add(clip.timelineStartMs)
+        add(clip.timelineEndMs)
+    }
+}.distinct().sorted()
+
+/**
+ * Resolves a snap target for a playhead drag. The playhead is a single point, so the resolution
+ * always uses [NleSnapEdge.START] while sharing the same sticky hysteresis as a clip edge snap.
+ */
+internal fun resolveNlePlayheadSnap(
+    rawPlayheadMs: Long,
+    candidates: List<Long>,
+    thresholdMs: Float,
+    allowedRange: LongRange,
+    previous: NleSnapResolution? = null,
+): NleSnapResolution? = resolveNleEdgeSnap(
+    edge = NleSnapEdge.START,
+    rawEdgeMs = rawPlayheadMs,
+    candidates = candidates,
+    thresholdMs = thresholdMs,
+    allowedEdgeRange = allowedRange,
+    previous = previous,
+)
+
+internal fun nleSnappedPlayheadMs(
+    rawPlayheadMs: Long,
+    resolution: NleSnapResolution?,
+): Long = resolution?.targetMs ?: rawPlayheadMs
 
 /**
  * Snap targets for a canvas item drag: other canvas item edges, every clip edge and the playhead.

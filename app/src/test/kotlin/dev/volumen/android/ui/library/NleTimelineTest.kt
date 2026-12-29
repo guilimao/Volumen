@@ -328,6 +328,26 @@ class NleTimelineTest {
     }
 
     @Test
+    fun trimStartChecksTheActualPreservedEndAgainstLaterClips() {
+        val base = nleProjectForSource(mediaSource(id = "a", durationMs = 3_000L))
+        // Clip a occupies 3..6s; clip b starts at 7s. Trimming a's start to 4.5s keeps its end at
+        // 6s, which does not overlap b even though oldEnd + delta (7.5s) would.
+        val project = base.copy(
+            clips = listOf(base.clips.single().copy(timelineStartMs = 3_000L)),
+        ).addSourceClip(mediaSource(id = "b", durationMs = 2_000L), "track-video", 7_000L)
+        val clipId = base.clips.single().id
+
+        val trimmed = project.trimClipStart(clipId, 4_500L)
+        val clip = requireNotNull(trimmed.clip(clipId))
+        assertEquals(4_500L, clip.timelineStartMs)
+        assertEquals(6_000L, clip.timelineEndMs)
+        assertEquals(1_500L, clip.sourceStartMs)
+        assertEquals(1_500L, clip.outputDurationMs)
+        // The adjacent clip is untouched.
+        assertEquals(7_000L, trimmed.clip("clip-b")?.timelineStartMs)
+    }
+
+    @Test
     fun splitClipMapsThePlayheadToSourceTimeAndRejectsShortPieces() {
         val project = nleProjectForSource(mediaSource(durationMs = 2_000L)).let {
             it.copy(clips = it.clips.map { clip -> clip.copy(speed = 2f) })

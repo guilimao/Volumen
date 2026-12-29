@@ -271,6 +271,10 @@ internal class PcmFrameBuffer(
  * are clamped to [NLE_MIN_AUDIO_PITCH]..[NLE_MAX_AUDIO_PITCH]; the returned [SonicAudioProcessor]
  * preserves duration and only changes pitch (speed remains handled by Media3's speed parameters).
  *
+ * Sonic accepts any positive pitch; the 0.25×–4× range matches the clip speed range. At the
+ * extremes Sonic's pitch-period search (65–400 Hz) still tracks a 440 Hz tone (measured at 110 Hz
+ * and 1760 Hz), though very large shifts inevitably sound more synthetic.
+ *
  * Sonic supports one or two channels, so for sources with more channels the caller must place the
  * existing channel-mixing processor before this one in the audio effects list.
  */
