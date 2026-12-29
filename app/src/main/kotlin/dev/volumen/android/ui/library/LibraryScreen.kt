@@ -731,11 +731,17 @@ private fun ProjectCard(
                     else -> project.kind.name.lowercase()
                 }
                 Text(
-                    "$kindLabel · ${formatTrimTime(project.durationMs)} · " +
-                        "${project.clipCount} 个片段 · ${project.sourceCount} 个素材",
+                    "$kindLabel · ${formatTrimTime(project.durationMs)}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 2,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    "${project.clipCount} 个片段 · ${project.sourceCount} 个素材",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(

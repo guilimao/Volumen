@@ -64,7 +64,8 @@ class LibraryProjectsUiTest {
         compose.onNodeWithText("旅行剪辑").assertIsDisplayed()
         compose.onNodeWithText("共 1 个剪辑项目").assertIsDisplayed()
         compose.onNodeWithText("Download/Volumen/Projects").assertIsDisplayed()
-        compose.onNodeWithText("视频 · 00:12.0 · 2 个片段 · 1 个素材").assertIsDisplayed()
+        compose.onNodeWithText("视频 · 00:12.0").assertIsDisplayed()
+        compose.onNodeWithText("2 个片段 · 1 个素材").assertIsDisplayed()
 
         compose.onNodeWithTag("library-project-p1").performClick()
         compose.runOnIdle { assertEquals("旅行剪辑-p1.volumen.json", opened) }
