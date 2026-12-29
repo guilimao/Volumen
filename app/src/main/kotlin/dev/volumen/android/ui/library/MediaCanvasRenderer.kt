@@ -39,7 +39,24 @@ internal object MediaCanvasRenderer {
         }
     }
 
-    /** Draws only layers active at [timelinePositionMs] without allocating a filtered list. */
+    /**
+     * Resolves every layer active at [timelinePositionMs] to its keyframed geometry at that time.
+     * Inactive layers are dropped; layers without keyframes are returned unchanged.
+     */
+    fun resolvedActiveItems(
+        items: List<MediaCanvasItem>,
+        timelinePositionMs: Long,
+    ): List<MediaCanvasItem> = buildList {
+        for (item in items) {
+            if (item.isActiveAt(timelinePositionMs)) add(item.resolvedAt(timelinePositionMs))
+        }
+    }
+
+    /**
+     * Draws only layers active at [timelinePositionMs] without allocating a filtered list.
+     * Keyframed geometry is resolved at that position, so preview overlays and exported frames
+     * animate between keyframes instead of drawing the static base geometry.
+     */
     fun drawActive(
         canvas: Canvas,
         items: List<MediaCanvasItem>,
@@ -53,7 +70,7 @@ internal object MediaCanvasRenderer {
         val cache = layerCache.get()
         for (item in items) {
             if (item.isActiveAt(timelinePositionMs)) {
-                drawItem(canvas, item, width, height, cache)
+                drawItem(canvas, item.resolvedAt(timelinePositionMs), width, height, cache)
             }
         }
     }
@@ -62,6 +79,9 @@ internal object MediaCanvasRenderer {
      * Tight visual bounds for selection, hit testing and dragging. Shapes use their geometry plus
      * half a stroke; text uses the actual glyph ink bounds intersected with its layout box, so a
      * single line of text does not get a two-line-tall selection frame.
+     *
+     * Pass the item already resolved at the playhead (see [resolvedActiveItems]) so selection and
+     * hit testing follow keyframed geometry rather than the static base item.
      */
     fun visualBounds(item: MediaCanvasItem, width: Int, height: Int): CanvasBounds? {
         if (item.type != MediaCanvasType.TEXT) return item.boundsForVideo(width, height)
@@ -84,7 +104,10 @@ internal object MediaCanvasRenderer {
     ) {
         val layer = cache.get(item, width, height)
         when (item.type) {
-            MediaCanvasType.STROKE -> canvas.drawPath(requireNotNull(layer.path), requireNotNull(layer.paint))
+            MediaCanvasType.STROKE,
+            MediaCanvasType.CURVE,
+            MediaCanvasType.ARROW,
+            -> canvas.drawPath(requireNotNull(layer.path), requireNotNull(layer.paint))
             MediaCanvasType.RECTANGLE -> canvas.drawRect(
                 requireNotNull(layer.rect),
                 requireNotNull(layer.paint),
@@ -125,12 +148,27 @@ internal object MediaCanvasRenderer {
             val layer = CachedLayer()
             when (item.type) {
                 MediaCanvasType.STROKE -> {
+                    // Consecutive pen strokes merged into one clip are drawn as separate contours
+                    // of a single path so they share color, width and a single cache entry.
                     layer.path = Path().apply {
-                        moveTo(item.points.first().x * width, item.points.first().y * height)
-                        for (point in item.points.drop(1)) {
-                            lineTo(point.x * width, point.y * height)
+                        for (strokePath in item.strokePaths) {
+                            if (strokePath.isEmpty()) continue
+                            moveTo(strokePath.first().x * width, strokePath.first().y * height)
+                            for (point in strokePath.drop(1)) {
+                                lineTo(point.x * width, point.y * height)
+                            }
                         }
                     }
+                    layer.paint = strokePaint(item, minimumDimension)
+                }
+
+                MediaCanvasType.CURVE -> {
+                    layer.path = curvePath(item, width, height)
+                    layer.paint = strokePaint(item, minimumDimension)
+                }
+
+                MediaCanvasType.ARROW -> {
+                    layer.path = arrowPath(item, width, height)
                     layer.paint = strokePaint(item, minimumDimension)
                 }
 
@@ -174,6 +212,44 @@ internal object MediaCanvasRenderer {
         strokeWidth = item.strokeWidth * minimumDimension
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
+    }
+
+    /** Smooth S-curve from the bottom-left to the top-right of the item's bounds. */
+    private fun curvePath(item: MediaCanvasItem, width: Int, height: Int): Path {
+        val left = item.x * width
+        val top = item.y * height
+        val right = (item.x + item.width) * width
+        val bottom = (item.y + item.height) * height
+        val spanX = right - left
+        return Path().apply {
+            moveTo(left, bottom)
+            // Control points stay inside the bounds so the curve never leaves the item rectangle.
+            cubicTo(
+                left + spanX * 0.42f,
+                bottom,
+                left + spanX * 0.58f,
+                top,
+                right,
+                top,
+            )
+        }
+    }
+
+    /** Diagonal arrow from the bottom-left to the top-right of the item's bounds. */
+    private fun arrowPath(item: MediaCanvasItem, width: Int, height: Int): Path {
+        val left = item.x * width
+        val top = item.y * height
+        val right = (item.x + item.width) * width
+        val bottom = (item.y + item.height) * height
+        val headLength = minOf(right - left, bottom - top) * 0.34f
+        return Path().apply {
+            moveTo(left, bottom)
+            lineTo(right, top)
+            // Right-angle arrowhead at the top-right tip, kept inside the bounds.
+            moveTo(right - headLength, top)
+            lineTo(right, top)
+            lineTo(right, top + headLength)
+        }
     }
 
     private fun buildTextLayer(

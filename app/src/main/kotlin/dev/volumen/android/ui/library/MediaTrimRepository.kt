@@ -129,6 +129,7 @@ class MediaTrimRepository(
     private val publisher: MediaStorePublisher,
     private val downloads: DownloadRepository,
     private val settingsRepository: SettingsRepository,
+    private val reverseRenderer: NleReverseRenderer,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mutableState = MutableStateFlow(MediaTrimExportState())
@@ -556,12 +557,40 @@ class MediaTrimRepository(
         } else {
             project
         }
+        val reversedMediaUris = if (project.clips.any { it.reversed }) {
+            mutableState.update {
+                it.copy(
+                    phase = MediaTrimPhase.EXPORTING,
+                    progress = 0f,
+                    status = "正在准备倒放片段…",
+                )
+            }
+            reverseRenderer.prepareReversedVideos(project) { fraction ->
+                mutableState.update {
+                    it.copy(
+                        phase = MediaTrimPhase.EXPORTING,
+                        progress = fraction.coerceIn(0f, 1f),
+                        status = "正在准备倒放片段 ${(fraction * 100).toInt()}%",
+                    )
+                }
+            }.mapValues { (_, uri) -> Uri.parse(uri) }
+        } else {
+            emptyMap()
+        }
+        val reversedVideoUris = reversedMediaUris.filterKeys { clipId ->
+            project.clip(clipId)?.videoEnabled == true
+        }
+        val reversedAudioUris = reversedMediaUris.filterKeys { clipId ->
+            project.clip(clipId)?.audioEnabled == true
+        }
         val composition = NleCompositionBuilder.build(
             project = compositionProject,
             sourceUris = sourceUris,
             canvasItems = project.canvasItems,
             maximumFrameRate = normalizedOptions.frameRate.takeIf { it > 0 } ?: 60,
             frameRate = normalizedOptions.frameRate.takeIf { it > 0 },
+            reversedVideoUris = reversedVideoUris,
+            reversedAudioUris = reversedAudioUris,
         )
         exportWithTransformer(
             active = active,

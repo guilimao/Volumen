@@ -9,6 +9,7 @@ import android.net.Uri
 import androidx.media3.common.C
 import androidx.media3.common.util.Size
 import androidx.media3.common.audio.ChannelMixingAudioProcessor
+import androidx.media3.common.audio.SonicAudioProcessor
 import androidx.media3.effect.OverlayEffect
 import androidx.media3.effect.Presentation
 import androidx.media3.transformer.Composition
@@ -104,12 +105,221 @@ class NleCompositionTest {
         assertEquals(1_000_000L, late.getPresentationDurationUs())
         assertEquals(60, late.frameRate)
         assertTrue(late.effects.videoEffects.isEmpty())
-        assertEquals(2, composition.effects.videoEffects.size)
+        assertEquals(3, composition.effects.videoEffects.size)
         val presentation = composition.effects.videoEffects[0] as Presentation
-        assertTrue(composition.effects.videoEffects[1] is OverlayEffect)
+        assertTrue(composition.effects.videoEffects[1] is NleVideoTransformEffect)
+        assertTrue(composition.effects.videoEffects[2] is OverlayEffect)
         val outputSize = presentation.configure(16, 16)
         assertEquals(128, outputSize.width)
         assertEquals(72, outputSize.height)
+    }
+
+    @Test
+    fun reversedVideoUsesPreparedFileAndZeroBasedRange() {
+        val source = mediaSource()
+        val track = NleTrack("video", NleTrackType.VIDEO, "Video")
+        val clip = NleClip(
+            id = "reversed",
+            sourceId = source.id,
+            trackId = track.id,
+            timelineStartMs = 0L,
+            sourceStartMs = 1_000L,
+            sourceEndMs = 3_000L,
+            reversed = true,
+        )
+        val project = NleProject(
+            sources = listOf(source),
+            tracks = listOf(track),
+            clips = listOf(clip),
+            width = 128,
+            height = 72,
+        )
+        val reversedUri = Uri.parse("file:///cache/reversed.mp4")
+        val composition = NleCompositionBuilder.build(
+            project = project,
+            sourceUris = mapOf(source.id to Uri.parse(source.uri)),
+            reversedVideoUris = mapOf(clip.id to reversedUri),
+        )
+        val item = composition.sequences.single().editedMediaItems.single()
+        assertEquals(reversedUri, item.mediaItem.localConfiguration?.uri)
+        assertEquals(0L, item.mediaItem.clippingConfiguration.startPositionMs)
+        assertEquals(2_000L, item.mediaItem.clippingConfiguration.endPositionMs)
+        assertEquals(2_000_000L, item.durationUs)
+    }
+
+    @Test
+    fun reversedAudioWithoutPreparedFilePlaysForwardWithMixAndPitch() {
+        val source = mediaSource().copy(channelCount = 1)
+        val track = NleTrack("audio", NleTrackType.AUDIO, "Audio")
+        val clip = NleClip(
+            id = "audio",
+            sourceId = source.id,
+            trackId = track.id,
+            timelineStartMs = 0L,
+            sourceStartMs = 0L,
+            sourceEndMs = 2_000L,
+            videoEnabled = false,
+            audioEnabled = true,
+            reversed = true,
+            pitch = 1.5f,
+        )
+        val project = NleProject(
+            sources = listOf(source),
+            tracks = listOf(
+                NleTrack("video", NleTrackType.VIDEO, "Video"),
+                track,
+            ),
+            clips = listOf(
+                NleClip("video-clip", source.id, "video", 0L, 0L, 2_000L),
+                clip,
+            ),
+            width = 128,
+            height = 72,
+        )
+        val composition = NleCompositionBuilder.build(
+            project = project,
+            sourceUris = mapOf(source.id to Uri.parse(source.uri)),
+        )
+        val audioItem = composition.sequences.first { C.TRACK_TYPE_AUDIO in it.trackTypes }
+            .editedMediaItems.single()
+        val processors = audioItem.effects.audioProcessors
+        // ReversingAudioProcessor must never be used inside Transformer's AudioGraph; reversed
+        // audio is prepared as a file. Until that file exists the preview plays the clip forward.
+        assertTrue(processors.none { it is ReversingAudioProcessor })
+        assertTrue(processors[0] is ChannelMixingAudioProcessor)
+        assertTrue(processors[1] is SonicAudioProcessor)
+        // Video items never receive audio processors.
+        val videoItem = composition.sequences.first { C.TRACK_TYPE_VIDEO in it.trackTypes }
+            .editedMediaItems.single()
+        assertTrue(videoItem.effects.audioProcessors.isEmpty())
+    }
+
+    @Test
+    fun preparedReversedAudioFileReplacesBufferingProcessor() {
+        val source = mediaSource().copy(channelCount = 2)
+        val track = NleTrack("audio", NleTrackType.AUDIO, "Audio")
+        val clip = NleClip(
+            id = "audio",
+            sourceId = source.id,
+            trackId = track.id,
+            timelineStartMs = 0L,
+            sourceStartMs = 500L,
+            sourceEndMs = 2_500L,
+            videoEnabled = false,
+            audioEnabled = true,
+            reversed = true,
+            pitch = 1.5f,
+        )
+        val project = NleProject(
+            sources = listOf(source),
+            tracks = listOf(
+                NleTrack("video", NleTrackType.VIDEO, "Video"),
+                track,
+            ),
+            clips = listOf(
+                NleClip("video-clip", source.id, "video", 0L, 0L, 2_000L),
+                clip,
+            ),
+            width = 128,
+            height = 72,
+        )
+        val reversedUri = Uri.parse("file:///cache/reversed.m4a")
+        val composition = NleCompositionBuilder.build(
+            project = project,
+            sourceUris = mapOf(source.id to Uri.parse(source.uri)),
+            reversedAudioUris = mapOf(clip.id to reversedUri),
+        )
+        val audioItem = composition.sequences.first { C.TRACK_TYPE_AUDIO in it.trackTypes }
+            .editedMediaItems.single()
+        assertEquals(reversedUri, audioItem.mediaItem.localConfiguration?.uri)
+        assertEquals(0L, audioItem.mediaItem.clippingConfiguration.startPositionMs)
+        assertEquals(2_000L, audioItem.mediaItem.clippingConfiguration.endPositionMs)
+        assertEquals(2_000_000L, audioItem.durationUs)
+        val processors = audioItem.effects.audioProcessors
+        assertTrue(processors.none { it is ReversingAudioProcessor })
+        assertTrue(processors.single() is SonicAudioProcessor)
+    }
+
+    @Test
+    fun singleVideoTransformEffectMapsBaseAndKeyframedRectangles() {
+        val source = mediaSource().copy(width = 128, height = 72, durationMs = 2_000L)
+        val track = NleTrack("video", NleTrackType.VIDEO, "Video")
+        val clip = NleClip(
+            id = "clip",
+            sourceId = source.id,
+            trackId = track.id,
+            timelineStartMs = 0L,
+            sourceStartMs = 0L,
+            sourceEndMs = 2_000L,
+        ).upsertVideoKeyframe(0L, NleTransform(0f, 0f, 1f, 1f))
+            .upsertVideoKeyframe(2_000L, NleTransform(0f, 0f, 0.5f, 0.5f))
+        val project = NleProject(
+            sources = listOf(source),
+            tracks = listOf(track),
+            clips = listOf(clip),
+            width = 128,
+            height = 72,
+        )
+        val composition = NleCompositionBuilder.build(
+            project = project,
+            sourceUris = mapOf(source.id to Uri.parse(source.uri)),
+        )
+        val effect = composition.effects.videoEffects
+            .filterIsInstance<NleVideoTransformEffect>()
+            .single()
+        effect.configure(128, 72)
+        val start = FloatArray(9)
+        effect.getMatrix(0L).getValues(start)
+        assertEquals(1f, start[0], 0.001f)
+        assertEquals(1f, start[4], 0.001f)
+        assertEquals(0f, start[2], 0.001f)
+        assertEquals(0f, start[5], 0.001f)
+
+        // Halfway through the clip smoothstep reaches 0.5: target becomes 0.75 at the top-left.
+        val middle = FloatArray(9)
+        effect.getMatrix(1_000_000L).getValues(middle)
+        assertEquals(0.75f, middle[0], 0.001f)
+        assertEquals(0.75f, middle[4], 0.001f)
+        assertEquals(-0.25f, middle[2], 0.001f)
+        assertEquals(0.25f, middle[5], 0.001f)
+    }
+
+    @Test
+    fun multiTrackCompositorAnimatesOverlayTransform() {
+        val source = mediaSource().copy(width = 128, height = 72, durationMs = 2_000L)
+        val project = NleProject(
+            sources = listOf(source),
+            tracks = listOf(
+                NleTrack("background", NleTrackType.VIDEO, "Video 1"),
+                NleTrack("overlay", NleTrackType.VIDEO, "Video 2"),
+            ),
+            clips = listOf(
+                NleClip("base", source.id, "background", 0L, 0L, 2_000L),
+                NleClip("overlay", source.id, "overlay", 0L, 0L, 2_000L)
+                    .upsertVideoKeyframe(0L, NleTransform(0f, 0f, 1f, 1f))
+                    .upsertVideoKeyframe(2_000L, NleTransform(0f, 0f, 0.5f, 0.5f)),
+            ),
+            width = 128,
+            height = 72,
+        )
+        val composition = NleCompositionBuilder.build(
+            project = project,
+            sourceUris = mapOf(source.id to Uri.parse(source.uri)),
+        )
+        val settings = composition.videoCompositorSettings as NleVideoCompositorSettings
+        // Sequence 0 = background, 1 = overlay.
+        val start = settings.getOverlaySettings(1, 0L)
+        assertEquals(1f, start.scale.first, 0.001f)
+        assertEquals(0f, start.overlayFrameAnchor.first, 0.001f)
+        assertEquals(0f, start.overlayFrameAnchor.second, 0.001f)
+        assertEquals(0f, start.backgroundFrameAnchor.first, 0.001f)
+        assertEquals(0f, start.backgroundFrameAnchor.second, 0.001f)
+        val middle = settings.getOverlaySettings(1, 1_000_000L)
+        assertEquals(0.75f, middle.scale.first, 0.001f)
+        assertEquals(0.75f, middle.scale.second, 0.001f)
+        // Center (0.375, 0.375) in top-left normalized coordinates -> NDC (-0.25, 0.25).
+        assertEquals(-0.25f, middle.backgroundFrameAnchor.first, 0.001f)
+        assertEquals(0.25f, middle.backgroundFrameAnchor.second, 0.001f)
     }
 
     @Test
@@ -144,7 +354,8 @@ class NleCompositionTest {
         val audioItem = composition.sequences[1].editedMediaItems.single()
         assertTrue(audioItem.effects.audioProcessors.single() is ChannelMixingAudioProcessor)
         assertTrue(audioItem.removeVideo)
-        val presentation = composition.effects.videoEffects.single() as Presentation
+        val presentation = composition.effects.videoEffects.first() as Presentation
+        assertTrue(composition.effects.videoEffects[1] is NleVideoTransformEffect)
         val outputSize = presentation.configure(16, 16)
         assertEquals(64, outputSize.width)
         assertEquals(64, outputSize.height)
@@ -250,12 +461,15 @@ class NleCompositionTest {
         val project = nleProjectForSource(source).copy(canvasItems = listOf(canvas))
         val uris = mapOf(source.id to Uri.parse(source.uri))
         val defaultComposition = NleCompositionBuilder.build(project, uris)
-        assertEquals(2, defaultComposition.effects.videoEffects.size)
+        assertEquals(3, defaultComposition.effects.videoEffects.size)
         assertTrue(defaultComposition.effects.videoEffects[0] is Presentation)
-        assertTrue(defaultComposition.effects.videoEffects[1] is OverlayEffect)
+        assertTrue(defaultComposition.effects.videoEffects[1] is NleVideoTransformEffect)
+        assertTrue(defaultComposition.effects.videoEffects[2] is OverlayEffect)
 
         val emptyComposition = NleCompositionBuilder.build(project, uris, canvasItems = emptyList())
-        assertTrue(emptyComposition.effects.videoEffects.single() is Presentation)
+        assertEquals(2, emptyComposition.effects.videoEffects.size)
+        assertTrue(emptyComposition.effects.videoEffects[0] is Presentation)
+        assertTrue(emptyComposition.effects.videoEffects[1] is NleVideoTransformEffect)
     }
 
     @Test
@@ -307,6 +521,11 @@ class NleCompositionTest {
         )
 
         val settings = composition.videoCompositorSettings as NleVideoCompositorSettings
+        assertTrue(
+            "A multi-video composition must not apply the single-track transform effect on top " +
+                "of the composited output",
+            composition.effects.videoEffects.none { it is NleVideoTransformEffect },
+        )
         // Sequence indices follow project.tracks order: 0 = Video 1, 1 = Audio, 2 = Video 2.
         assertEquals(0f, settings.getOverlaySettings(0, 5_000_000L).alphaScale)
         val lower = settings.getOverlaySettings(2, 5_000_000L)

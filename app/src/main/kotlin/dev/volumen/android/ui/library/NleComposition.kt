@@ -14,6 +14,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.OverlaySettings
 import androidx.media3.common.SpeedParameters
 import androidx.media3.common.VideoCompositorSettings
+import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.audio.ChannelMixingAudioProcessor
 import androidx.media3.common.audio.ChannelMixingMatrix
 import androidx.media3.common.audio.SpeedProvider
@@ -34,6 +35,9 @@ internal object NleCompositionBuilder {
         canvasItems: List<MediaCanvasItem> = project.canvasItems,
         maximumFrameRate: Int = 60,
         frameRate: Int? = null,
+        reversedVideoUris: Map<String, Uri> = emptyMap(),
+        reversedAudioUris: Map<String, Uri> = emptyMap(),
+        transformProvider: NleVideoTransformProvider? = null,
     ): Composition {
         project.strictTrackIssue()?.let { issue ->
             require(false) { issue }
@@ -46,9 +50,15 @@ internal object NleCompositionBuilder {
         require(hasVisibleVideo) { "A multi-track Composition needs at least one visible video clip" }
 
         var compositionCompositorSettings: NleVideoCompositorSettings? = null
+        var singleVideoTrackClips: List<NleClip> = emptyList()
+        var hasSingleVideoSequence = false
         val sequences = buildList {
             val videoClipRanges = mutableMapOf<Int, List<NleTimeRange>>()
+            // Sequences are added in project track order. Media3 draws the first sequence last,
+            // so the first video track is the topmost layer, matching the timeline's top-to-bottom
+            // video rows.
             for (track in project.tracks) {
+                if (track.type == NleTrackType.CANVAS) continue
                 // Muted audio tracks and hidden video tracks are omitted entirely. Their items would
                 // otherwise remove both audio and video, which Media3 rejects.
                 if (!nleTrackIsExported(track)) continue
@@ -91,6 +101,8 @@ internal object NleCompositionBuilder {
                             clip = clip,
                             flags = flags,
                             maximumFrameRate = maximumFrameRate,
+                            reversedVideoUris = reversedVideoUris,
+                            reversedAudioUris = reversedAudioUris,
                         ),
                     )
                     cursorMs = clip.timelineEndMs
@@ -121,12 +133,26 @@ internal object NleCompositionBuilder {
                                         sourceHeight = source?.height ?: 0,
                                     ),
                                 ),
+                                clipId = clip.id,
+                                sourceWidth = source?.width ?: 0,
+                                sourceHeight = source?.height ?: 0,
                             )
                         }
                         .sortedBy(NleTimeRange::startUs)
+                    // Remember the clips of the first video track; whether they are the only video
+                    // sequence is decided after all tracks are processed (a second video track
+                    // must switch to the compositor and must NOT also get the single-track
+                    // transform effect on the composited output).
+                    if (singleVideoTrackClips.isEmpty() && videoClipRanges.size == 1) {
+                        singleVideoTrackClips = clipEntries
+                            .filter { it.second.video }
+                            .map { it.first }
+                            .sortedBy(NleClip::timelineStartMs)
+                    }
                 }
                 add(sequenceBuilder.build())
             }
+            hasSingleVideoSequence = videoClipRanges.size == 1 && singleVideoTrackClips.isNotEmpty()
             if (videoClipRanges.size > 1) {
                 // Multiple video sequences are composited as layers. Media3's gap frames are
                 // opaque black, so the compositor must make a track transparent wherever that
@@ -136,6 +162,8 @@ internal object NleCompositionBuilder {
                     outputWidth = project.width,
                     outputHeight = project.height,
                     clipRangesByInput = videoClipRanges,
+                    project = project,
+                    transformProvider = transformProvider,
                 )
             }
         }
@@ -164,8 +192,20 @@ internal object NleCompositionBuilder {
                     ),
                 )
             }
-            if (canvasItems.isNotEmpty()) {
-                add(OverlayEffect(listOf(MediaCanvasOverlay(canvasItems))))
+            if (hasSingleVideoSequence && singleVideoTrackClips.isNotEmpty()) {
+                add(
+                    NleVideoTransformEffect(
+                        projectWidth = project.width,
+                        projectHeight = project.height,
+                        clips = singleVideoTrackClips,
+                        sources = project.sources.associateBy(NleMediaSource::id),
+                        provider = transformProvider,
+                    ),
+                )
+            }
+            val renderCanvasItems = project.visibleCanvasItems(canvasItems)
+            if (renderCanvasItems.isNotEmpty()) {
+                add(OverlayEffect(listOf(MediaCanvasOverlay(renderCanvasItems))))
             }
             if (frameRate != null && frameRate > 0 && Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
                 add(FrameDropEffect.createDefaultFrameDropEffect(frameRate.toFloat()))
@@ -183,6 +223,8 @@ internal object NleCompositionBuilder {
         clip: NleClip,
         flags: NleClipOutputFlags,
         maximumFrameRate: Int,
+        reversedVideoUris: Map<String, Uri>,
+        reversedAudioUris: Map<String, Uri>,
     ): EditedMediaItem {
         val source = requireNotNull(project.source(clip.sourceId)) {
             "Unknown media source ${clip.sourceId}"
@@ -196,20 +238,37 @@ internal object NleCompositionBuilder {
         require(source.durationMs <= Long.MAX_VALUE / 1_000L) {
             "Source ${source.id} is too long for Media3"
         }
-        val uri = requireNotNull(sourceUris[clip.sourceId]) {
+        val originalUri = requireNotNull(sourceUris[clip.sourceId]) {
             "Missing URI for media source ${clip.sourceId}"
         }
+        // Video and audio clips live on separate tracks (strict AV separation), so a clip can use
+        // at most one of the pre-rendered reversed files. Reversed audio is decoded/reversed to an
+        // M4A file instead of buffering the whole stream inside Media3's AudioGraph.
+        val reversedUri = if (flags.video) {
+            reversedVideoUris[clip.id]
+        } else {
+            reversedAudioUris[clip.id]
+        }
+        val effectiveStartMs = if (reversedUri != null) 0L else clip.sourceStartMs
+        val effectiveEndMs = if (reversedUri != null) {
+            clip.sourceEndMs - clip.sourceStartMs
+        } else {
+            clip.sourceEndMs
+        }
+        val effectiveDurationMs = (effectiveEndMs - effectiveStartMs).coerceAtLeast(1L)
         val clipping = MediaItem.ClippingConfiguration.Builder()
-            .setStartPositionMs(clip.sourceStartMs)
-            .setEndPositionMs(clip.sourceEndMs)
+            .setStartPositionMs(effectiveStartMs)
+            .setEndPositionMs(effectiveEndMs)
             .build()
         val mediaItem = MediaItem.Builder()
-            .setUri(uri)
+            .setUri(reversedUri ?: originalUri)
             .setClippingConfiguration(clipping)
             .build()
         val builder = EditedMediaItem.Builder(mediaItem)
             // CompositionPlayer needs the original source duration, not the clipped duration.
-            .setDurationUs(source.durationMs * 1_000L)
+            // A pre-rendered reversed file only contains the clip range, so its own duration is
+            // the range length rather than the original source's full duration.
+            .setDurationUs((if (reversedUri != null) effectiveDurationMs else source.durationMs) * 1_000L)
             .setRemoveVideo(!flags.video)
             .setRemoveAudio(!flags.audio)
         if (clip.speed != 1f) {
@@ -221,22 +280,27 @@ internal object NleCompositionBuilder {
             builder.setSpeed(SpeedParameters(speedProvider, /* shouldMaintainPitch= */ true))
             if (maximumFrameRate > 0) builder.setFrameRate(maximumFrameRate)
         }
-        val audioProcessors = if (flags.audio && source.channelCount != 2 &&
-            nleCanMixToStereo(source.channelCount)
-        ) {
-            listOf(
-                ChannelMixingAudioProcessor().apply {
-                    putChannelMixingMatrix(
-                        // createForConstantGain only supports <= 2 input channels; the constant
-                        // power matrix supports 1..6 channels (including 5.1) and downmixes to stereo.
-                        ChannelMixingMatrix.createForConstantPower(source.channelCount, 2),
-                    )
-                },
-            )
-        } else {
-            // Unknown/unsupported layouts (>6 channels) are left to Media3 instead of throwing
-            // from ChannelMixingMatrix.
-            emptyList()
+        val audioProcessors = buildList<AudioProcessor> {
+            // Reversed audio is pre-rendered to a file before export and prepared asynchronously
+            // for preview. Do not fall back to ReversingAudioProcessor here: buffering the whole
+            // stream until EOS inside Media3's AudioGraph deadlocks Transformer, and a missing
+            // reversed URI only means the async preview preparation has not finished yet (the
+            // clip plays forward briefly and the composition is rebuilt once the file is ready).
+            if (flags.audio && source.channelCount != 2 && nleCanMixToStereo(source.channelCount)) {
+                add(
+                    ChannelMixingAudioProcessor().apply {
+                        putChannelMixingMatrix(
+                            // createForConstantGain only supports <= 2 input channels; the
+                            // constant power matrix supports 1..6 channels (including 5.1) and
+                            // downmixes to stereo.
+                            ChannelMixingMatrix.createForConstantPower(source.channelCount, 2),
+                        )
+                    },
+                )
+            }
+            if (flags.audio) {
+                nlePitchAudioProcessor(clip.pitch)?.let(::add)
+            }
         }
         if (audioProcessors.isNotEmpty()) {
             builder.setEffects(Effects(audioProcessors, emptyList()))
@@ -249,6 +313,9 @@ internal data class NleTimeRange(
     val startUs: Long,
     val endUs: Long,
     val overlaySettings: OverlaySettings = NleVisibleOverlaySettings(),
+    val clipId: String? = null,
+    val sourceWidth: Int = 0,
+    val sourceHeight: Int = 0,
 )
 
 internal class NleVisibleOverlaySettings(
@@ -273,6 +340,8 @@ internal class NleVideoCompositorSettings(
     private val outputWidth: Int,
     private val outputHeight: Int,
     private val clipRangesByInput: Map<Int, List<NleTimeRange>>,
+    private val project: NleProject = NleProject(emptyList(), emptyList(), emptyList()),
+    private val transformProvider: NleVideoTransformProvider? = null,
 ) : VideoCompositorSettings {
     override fun getOutputSize(inputSizes: List<Size>): Size {
         if (outputWidth > 0 && outputHeight > 0) return Size(outputWidth, outputHeight)
@@ -281,7 +350,19 @@ internal class NleVideoCompositorSettings(
 
     override fun getOverlaySettings(inputId: Int, presentationTimeUs: Long): OverlaySettings {
         val ranges = clipRangesByInput[inputId] ?: return NleVisibleOverlaySettings()
-        return ranges.findAt(presentationTimeUs)?.overlaySettings ?: NleTransparentOverlaySettings
+        val range = ranges.findAt(presentationTimeUs) ?: return NleTransparentOverlaySettings
+        val clipId = range.clipId ?: return range.overlaySettings
+        val currentProject = transformProvider?.currentProject() ?: project
+        val clip = currentProject.clip(clipId) ?: return range.overlaySettings
+        val source = currentProject.source(clip.sourceId) ?: project.source(clip.sourceId)
+        return nleOverlaySettingsFor(
+            project = currentProject,
+            clip = clip,
+            source = source,
+            projectWidth = outputWidth,
+            projectHeight = outputHeight,
+            presentationTimeUs = presentationTimeUs,
+        )
     }
 }
 

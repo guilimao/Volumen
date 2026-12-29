@@ -12,9 +12,28 @@ data class CanvasPoint(val x: Float, val y: Float) {
 }
 
 @Serializable
-enum class MediaCanvasType { STROKE, RECTANGLE, ELLIPSE, TEXT }
+enum class MediaCanvasType { STROKE, RECTANGLE, ELLIPSE, CURVE, ARROW, TEXT }
 
-enum class MediaCanvasTool { SELECT, PEN, TEXT, RECTANGLE, ELLIPSE, ERASER }
+enum class MediaCanvasTool { SELECT, PEN, TEXT, SHAPE, ERASER }
+
+/** The concrete shape created by the merged "图形" tool. */
+enum class MediaCanvasShape(val canvasType: MediaCanvasType, val label: String) {
+    RECTANGLE(MediaCanvasType.RECTANGLE, "矩形"),
+    ELLIPSE(MediaCanvasType.ELLIPSE, "椭圆"),
+    CURVE(MediaCanvasType.CURVE, "曲线"),
+    ARROW(MediaCanvasType.ARROW, "箭头"),
+}
+
+/** A canvas geometry keyframe. [timeMs] is local to the item's own timeline range. */
+@Serializable
+data class NleCanvasKeyframe(
+    val timeMs: Long,
+    val bounds: NleTransform,
+) {
+    init {
+        require(timeMs >= 0L) { "A canvas keyframe cannot be placed before the item start" }
+    }
+}
 
 /**
  * A timed canvas layer. Times are absolute positions on the edited output timeline.
@@ -34,6 +53,9 @@ data class MediaCanvasItem(
     val width: Float = 0f,
     val height: Float = 0f,
     val text: String = "",
+    val trackId: String? = null,
+    val additionalStrokes: List<List<CanvasPoint>> = emptyList(),
+    val keyframes: List<NleCanvasKeyframe> = emptyList(),
 ) {
     init {
         require(id.isNotBlank()) { "A canvas item needs an id" }
@@ -52,7 +74,9 @@ data class MediaCanvasItem(
 
         when (type) {
             MediaCanvasType.STROKE -> {
-                require(points.size >= 2) { "A stroke needs at least two points" }
+                require(strokePaths.isNotEmpty() && strokePaths.all { it.size >= 2 }) {
+                    "A stroke needs at least two points per path"
+                }
                 require(width == 0f && height == 0f) { "A stroke cannot have width or height" }
             }
 
@@ -63,9 +87,106 @@ data class MediaCanvasItem(
 
             MediaCanvasType.RECTANGLE,
             MediaCanvasType.ELLIPSE,
+            MediaCanvasType.CURVE,
+            MediaCanvasType.ARROW,
             -> requirePositiveNormalizedSize()
         }
     }
+
+    /** All pen paths in draw order; [points] keeps the first path for backward compatibility. */
+    val strokePaths: List<List<CanvasPoint>>
+        get() = buildList {
+            if (points.isNotEmpty()) add(points)
+            addAll(additionalStrokes)
+        }
+
+    /** Geometry before the half-stroke expansion, used as the base for keyframe interpolation. */
+    val baseGeometryBounds: CanvasBounds
+        get() = geometryBounds
+
+    /** Geometry expressed as a normalized transform for keyframes and video-style overlays. */
+    fun geometryTransform(): NleTransform = geometryBounds.asTransform()
+
+    fun localTimeAt(timelineMs: Long): Long =
+        (timelineMs - startMs).coerceIn(0L, (endMs - startMs).coerceAtLeast(1L))
+
+    fun canvasKeyframeAt(timelineMs: Long, toleranceMs: Long = 1L): NleCanvasKeyframe? {
+        val local = localTimeAt(timelineMs)
+        return keyframes.firstOrNull { kotlin.math.abs(it.timeMs - local) <= toleranceMs }
+    }
+
+    /**
+     * Resolves keyframed geometry at a timeline position. The returned item has no keyframes so
+     * hit testing, selection bounds and drag math can run on a plain snapshot without
+     * double-applying the animation.
+     */
+    fun resolvedAt(timelineMs: Long): MediaCanvasItem {
+        if (keyframes.isEmpty()) return this
+        val local = localTimeAt(timelineMs)
+        val fallback = baseGeometryBounds.asTransform()
+        val target = nleResolveCanvasKeyframes(keyframes, local, fallback).clampedToFrame()
+        return when (type) {
+            MediaCanvasType.STROKE -> {
+                val base = baseGeometryBounds
+                fun mapPoints(path: List<CanvasPoint>): List<CanvasPoint> = path.map { point ->
+                    val nx = if (base.right > base.left) {
+                        target.x + (point.x - base.left) / (base.right - base.left) * target.width
+                    } else {
+                        target.x
+                    }
+                    val ny = if (base.bottom > base.top) {
+                        target.y + (point.y - base.top) / (base.bottom - base.top) * target.height
+                    } else {
+                        target.y
+                    }
+                    CanvasPoint(nx.coerceIn(0f, 1f), ny.coerceIn(0f, 1f))
+                }
+                val paths = strokePaths
+                copy(
+                    points = mapPoints(paths.first()),
+                    additionalStrokes = paths.drop(1).map(::mapPoints),
+                    keyframes = emptyList(),
+                )
+            }
+
+            else -> copy(
+                x = target.x,
+                y = target.y,
+                width = target.width,
+                height = target.height,
+                keyframes = emptyList(),
+            ).clampedGeometry()
+        }
+    }
+
+    fun upsertCanvasKeyframe(timelineMs: Long, bounds: NleTransform): MediaCanvasItem {
+        val local = localTimeAt(timelineMs)
+        val updated = keyframes
+            .filterNot { kotlin.math.abs(it.timeMs - local) <= 1L }
+            .plus(NleCanvasKeyframe(local, bounds.clampedToFrame()))
+            .sortedBy(NleCanvasKeyframe::timeMs)
+        return copy(keyframes = updated)
+    }
+
+    fun removeCanvasKeyframe(timelineMs: Long): MediaCanvasItem {
+        val local = localTimeAt(timelineMs)
+        val updated = keyframes.filterNot { kotlin.math.abs(it.timeMs - local) <= 1L }
+        return if (updated.size == keyframes.size) this else copy(keyframes = updated)
+    }
+
+    fun shiftedKeyframesForStartTrim(
+        deltaMs: Long,
+        newDurationMs: Long,
+    ): List<NleCanvasKeyframe> {
+        if (keyframes.isEmpty()) return keyframes
+        return keyframes.mapNotNull { keyframe ->
+            val shifted = keyframe.timeMs - deltaMs
+            if (shifted < 0L || shifted > newDurationMs) null else keyframe.copy(timeMs = shifted)
+        }.sortedBy(NleCanvasKeyframe::timeMs)
+    }
+
+    fun clampedKeyframes(maxDurationMs: Long): List<NleCanvasKeyframe> =
+        if (keyframes.isEmpty()) keyframes else keyframes.filter { it.timeMs <= maxDurationMs }
 
     /** Visual bounds, expanded by half a stroke width on every side. */
     val bounds: CanvasBounds?
@@ -122,6 +243,14 @@ data class MediaCanvasItem(
                         y = (point.y + constrainedDy).coerceIn(0f, 1f),
                     )
                 },
+                additionalStrokes = additionalStrokes.map { path ->
+                    path.map { point ->
+                        CanvasPoint(
+                            x = (point.x + constrainedDx).coerceIn(0f, 1f),
+                            y = (point.y + constrainedDy).coerceIn(0f, 1f),
+                        )
+                    }
+                },
             )
 
             else -> copy(
@@ -170,11 +299,12 @@ data class MediaCanvasItem(
     private val geometryBounds: CanvasBounds
         get() = when (type) {
             MediaCanvasType.STROKE -> {
-                var left = points.first().x
-                var top = points.first().y
+                val allPoints = strokePaths.flatten()
+                var left = allPoints.first().x
+                var top = allPoints.first().y
                 var right = left
                 var bottom = top
-                for (point in points) {
+                for (point in allPoints) {
                     left = minOf(left, point.x)
                     top = minOf(top, point.y)
                     right = maxOf(right, point.x)
@@ -258,3 +388,33 @@ private fun CanvasBounds.expandedBy(horizontal: Float, vertical: Float): CanvasB
     right = right + horizontal,
     bottom = bottom + vertical,
 )
+
+private fun CanvasBounds.asTransform(): NleTransform = NleTransform(
+    x = left.coerceIn(0f, 1f),
+    y = top.coerceIn(0f, 1f),
+    width = (right - left).coerceIn(NleTransform.MIN_TRANSFORM_SIZE, 1f),
+    height = (bottom - top).coerceIn(NleTransform.MIN_TRANSFORM_SIZE, 1f),
+).clampedToFrame()
+
+internal fun nleResolveCanvasKeyframes(
+    keyframes: List<NleCanvasKeyframe>,
+    localMs: Long,
+    fallback: NleTransform,
+): NleTransform {
+    if (keyframes.isEmpty()) return fallback.clampedToFrame()
+    val sorted = keyframes.sortedBy(NleCanvasKeyframe::timeMs)
+    val first = sorted.first()
+    if (localMs <= first.timeMs) return first.bounds.clampedToFrame()
+    val last = sorted.last()
+    if (localMs >= last.timeMs) return last.bounds.clampedToFrame()
+    for (index in 0 until sorted.lastIndex) {
+        val from = sorted[index]
+        val to = sorted[index + 1]
+        if (localMs in from.timeMs..to.timeMs) {
+            val span = (to.timeMs - from.timeMs).coerceAtLeast(1L)
+            val fraction = (localMs - from.timeMs).toFloat() / span.toFloat()
+            return interpolateNleTransform(from.bounds, to.bounds, fraction)
+        }
+    }
+    return last.bounds.clampedToFrame()
+}

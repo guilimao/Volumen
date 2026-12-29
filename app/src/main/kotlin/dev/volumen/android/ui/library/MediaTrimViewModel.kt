@@ -69,6 +69,7 @@ data class MediaTrimEditorState(
     val canvasItems: List<MediaCanvasItem> = emptyList(),
     val selectedCanvasItemId: String? = null,
     val canvasTool: MediaCanvasTool = MediaCanvasTool.SELECT,
+    val canvasShape: MediaCanvasShape = MediaCanvasShape.RECTANGLE,
     val canvasColor: Int = 0xFFFFFFFF.toInt(),
     val canvasStrokeWidth: Float = 0.008f,
     val canUndoCanvas: Boolean = false,
@@ -87,6 +88,8 @@ data class MediaTrimEditorState(
     val projectCreatedAtEpochMs: Long? = null,
     val projectSavedAtEpochMs: Long? = null,
     val exportOptions: NleExportOptions = NleExportOptions(),
+    val reversedClipUris: Map<String, String> = emptyMap(),
+    val reversingClipIds: Set<String> = emptySet(),
 ) {
     val selectedSegment: TrimSegment?
         get() = segments.firstOrNull { it.id == selectedSegmentId }
@@ -119,6 +122,23 @@ data class MediaTrimEditorState(
     val selectedCanvasItem: MediaCanvasItem?
         get() = canvasItems.firstOrNull { it.id == selectedCanvasItemId }
 
+    val resolvedSelectedCanvasItem: MediaCanvasItem?
+        get() = selectedCanvasItem
+            ?.takeIf { it.isActiveAt(playheadTimelineMs) }
+            ?.resolvedAt(playheadTimelineMs)
+
+    /** The single selected video clip that is active under the playhead, if any. */
+    val selectedVideoClip: NleClip?
+        get() {
+            val selectedProject = project ?: return null
+            return selectedProject.clips
+                .filter { it.id in selectedClipIds && it.videoEnabled }
+                .singleOrNull { clip ->
+                    playheadTimelineMs >= clip.timelineStartMs &&
+                        playheadTimelineMs < clip.timelineEndMs
+                }
+        }
+
     /** Compatibility alias for callers that only handle one selected clip. */
     val selectedClipId: String?
         get() = selectedClipIds.singleOrNull() ?: selectedClipIds.firstOrNull()
@@ -142,6 +162,7 @@ class MediaTrimViewModel @Inject constructor(
     private val repository: MediaTrimRepository,
     private val downloads: DownloadRepository,
     private val projectRepository: NleProjectRepository,
+    private val reverseRenderer: NleReverseRenderer,
 ) : ViewModel() {
     private val mutableState = MutableStateFlow(MediaTrimEditorState())
     val state = mutableState.asStateFlow()
@@ -160,6 +181,8 @@ class MediaTrimViewModel @Inject constructor(
     private val canvasUndoStack = ArrayDeque<List<MediaCanvasItem>>()
     private val canvasRedoStack = ArrayDeque<List<MediaCanvasItem>>()
     private var canvasEditSnapshot: List<MediaCanvasItem>? = null
+    private var videoTransformSnapshot: NleProject? = null
+    private var canvasBrushItemId: String? = null
     private val projectUndoStack = ArrayDeque<NleProject>()
     private val projectRedoStack = ArrayDeque<NleProject>()
     private var timelineViewCenterMs: Long = 0L
@@ -170,6 +193,8 @@ class MediaTrimViewModel @Inject constructor(
     private var previewRecoveryJob: Job? = null
     private var scrubSeekJob: Job? = null
     private var pendingScrubSeekMs: Long? = null
+    private var reversePreviewJob: Job? = null
+    private var reversedPreviewKeys: Map<String, String> = emptyMap()
 
     val previewPlayer: CompositionPlayer?
         get() = player
@@ -214,6 +239,10 @@ class MediaTrimViewModel @Inject constructor(
         canvasUndoStack.clear()
         canvasRedoStack.clear()
         canvasEditSnapshot = null
+        videoTransformSnapshot = null
+        canvasBrushItemId = null
+        reversePreviewJob?.cancel()
+        reversedPreviewKeys = emptyMap()
         projectUndoStack.clear()
         projectRedoStack.clear()
         lastExportRequest = null
@@ -271,7 +300,7 @@ class MediaTrimViewModel @Inject constructor(
                             hasAudio = !isGif && source.hasAudio,
                             channelCount = if (isGif) 0 else source.channelCount,
                         ),
-                    )
+                    ).ensureCanvasTracks()
                 } else {
                     null
                 }
@@ -306,6 +335,7 @@ class MediaTrimViewModel @Inject constructor(
                 // If the dialog was dismissed while loading, keep the ready state but do not
                 // allocate a preview player until load() attaches again.
                 if (source.kind == MediaKind.VIDEO && attached) prepareVideo(source)
+                prepareReversedVideoPreview(mutableState.value)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Throwable) {
@@ -346,6 +376,10 @@ class MediaTrimViewModel @Inject constructor(
         canvasUndoStack.clear()
         canvasRedoStack.clear()
         canvasEditSnapshot = null
+        videoTransformSnapshot = null
+        canvasBrushItemId = null
+        reversePreviewJob?.cancel()
+        reversedPreviewKeys = emptyMap()
         projectUndoStack.clear()
         projectRedoStack.clear()
         lastExportRequest = null
@@ -361,7 +395,7 @@ class MediaTrimViewModel @Inject constructor(
                 }
                 if (loadedKey != key) return@launch
                 val document = loaded.document
-                val project = document.project
+                val project = document.project.ensureCanvasTracks()
                 val kind = if (
                     project.sources.any { it.mime.equals("image/gif", ignoreCase = true) }
                 ) {
@@ -433,6 +467,7 @@ class MediaTrimViewModel @Inject constructor(
                 if (kind == MediaKind.VIDEO && attached && composition != null) {
                     prepareVideo(source)
                 }
+                prepareReversedVideoPreview(mutableState.value)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Throwable) {
@@ -642,14 +677,16 @@ class MediaTrimViewModel @Inject constructor(
 
     fun selectTrack(trackId: String) {
         val current = mutableState.value
-        if (current.project?.track(trackId) == null || repository.state.value.running) return
+        val track = current.project?.track(trackId) ?: return
+        if (repository.state.value.running) return
+        val canvas = track.type == NleTrackType.CANVAS
         mutableState.update {
             it.copy(
                 selectedTrackId = trackId,
                 selectedClipIds = emptySet(),
                 selectedCanvasItemId = null,
                 selectedSegmentId = null,
-                editorMode = NleEditorMode.EDIT,
+                editorMode = if (canvas) NleEditorMode.CANVAS else NleEditorMode.EDIT,
                 notice = null,
             )
         }
@@ -657,20 +694,23 @@ class MediaTrimViewModel @Inject constructor(
 
     /** Selecting the canvas track enters canvas mode; no separate mode switch is required. */
     fun selectCanvasTrack() {
+        val current = mutableState.value
         if (repository.state.value.running) return
-        mutableState.update { current ->
-            if (current.editorMode == NleEditorMode.CANVAS) {
-                current.copy(notice = null)
-            } else {
-                current.copy(
-                    editorMode = NleEditorMode.CANVAS,
-                    selectedClipIds = emptySet(),
-                    selectedTrackId = null,
-                    selectedCanvasItemId = null,
-                    selectedSegmentId = null,
-                    notice = null,
-                )
-            }
+        val project = current.project ?: return
+        val ensured = project.ensureCanvasTracks()
+        if (ensured != project) {
+            commitProject(ensured)
+        }
+        val trackId = mutableState.value.project?.canvasTracks()?.firstOrNull()?.id ?: return
+        mutableState.update {
+            it.copy(
+                editorMode = NleEditorMode.CANVAS,
+                selectedTrackId = trackId,
+                selectedClipIds = emptySet(),
+                selectedCanvasItemId = null,
+                selectedSegmentId = null,
+                notice = null,
+            )
         }
     }
 
@@ -735,12 +775,14 @@ class MediaTrimViewModel @Inject constructor(
 
     fun addTrack(type: NleTrackType) {
         if (editingLocked()) return
-        if (isGif()) {
+        if (isGif() && type != NleTrackType.CANVAS) {
             mutableState.update { it.copy(notice = "GIF 编辑器只支持一条视频轨") }
             return
         }
         val project = mutableState.value.project ?: return
-        if (project.tracks.count { it.type == type } >= NLE_MAX_TRACKS_PER_TYPE) {
+        if (type != NleTrackType.CANVAS &&
+            project.tracks.count { it.type == type } >= NLE_MAX_TRACKS_PER_TYPE
+        ) {
             mutableState.update {
                 it.copy(
                     notice = "最多支持 ${NLE_MAX_TRACKS_PER_TYPE} 条" +
@@ -749,17 +791,23 @@ class MediaTrimViewModel @Inject constructor(
             }
             return
         }
-        updateProject(project.addTrack(type))
+        val updated = project.addTrack(type)
+        updateProject(updated)
+        if (type == NleTrackType.CANVAS) {
+            val addedId = mutableState.value.project?.tracks?.lastOrNull()?.id
+            if (addedId != null) selectTrack(addedId)
+        }
     }
 
     fun deleteTrack(trackId: String) {
         if (editingLocked()) return
-        if (isGif()) {
+        val current = mutableState.value
+        val project = current.project ?: return
+        val track = project.track(trackId) ?: return
+        if (isGif() && track.type != NleTrackType.CANVAS) {
             mutableState.update { it.copy(notice = "GIF 编辑器不支持删除轨道") }
             return
         }
-        val project = mutableState.value.project ?: return
-        val track = project.track(trackId) ?: return
         if (track.type == NleTrackType.VIDEO &&
             project.tracks.count { it.type == NleTrackType.VIDEO } <= 1
         ) {
@@ -768,7 +816,30 @@ class MediaTrimViewModel @Inject constructor(
         }
         val updated = project.deleteTrack(trackId)
         if (updated == project) return
-        updateProject(updated)
+        if (track.type == NleTrackType.CANVAS) {
+            commitProject(updated, preserveCanvasItems = false)
+            val remainingCanvas = mutableState.value.project?.canvasTracks().orEmpty()
+            val selectedTrackId = mutableState.value.selectedTrackId
+            val nextTrackId = if (selectedTrackId == trackId) {
+                remainingCanvas.firstOrNull()?.id ?: updated.tracks.firstOrNull()?.id
+            } else {
+                selectedTrackId?.takeIf { updated.track(it) != null }
+            }
+            mutableState.update {
+                it.copy(
+                    selectedTrackId = nextTrackId,
+                    editorMode = if (
+                        remainingCanvas.isEmpty() && it.editorMode == NleEditorMode.CANVAS
+                    ) {
+                        NleEditorMode.EDIT
+                    } else {
+                        it.editorMode
+                    },
+                )
+            }
+        } else {
+            updateProject(updated)
+        }
         mutableState.update { it.copy(notice = "已删除轨道") }
     }
 
@@ -902,6 +973,252 @@ class MediaTrimViewModel @Inject constructor(
             return
         }
         updateProject(updated)
+    }
+
+    fun setSelectedClipsReversed(reversed: Boolean) {
+        if (editingLocked()) return
+        if (isGif()) {
+            mutableState.update { it.copy(notice = "GIF 编辑器不支持倒放") }
+            return
+        }
+        val current = mutableState.value
+        val project = current.project ?: return
+        val selected = project.expandClipSelection(current.selectedClipIds)
+        if (selected.isEmpty()) return
+        val updated = project.copy(
+            clips = project.clips.map { clip ->
+                if (clip.id in selected) clip.copy(reversed = reversed) else clip
+            },
+        )
+        if (updated == project) return
+        updateProject(updated)
+    }
+
+    fun toggleSelectedClipsReversed() {
+        val current = mutableState.value
+        val project = current.project ?: return
+        val selected = project.expandClipSelection(current.selectedClipIds)
+        if (selected.isEmpty()) return
+        val allReversed = selected.all { project.clip(it)?.reversed == true }
+        setSelectedClipsReversed(!allReversed)
+    }
+
+    fun setSelectedClipsPitch(pitch: Float) {
+        if (editingLocked()) return
+        if (!pitch.isFinite()) return
+        val safePitch = pitch.coerceIn(NLE_MIN_AUDIO_PITCH, NLE_MAX_AUDIO_PITCH)
+        val current = mutableState.value
+        val project = current.project ?: return
+        val selected = project.expandClipSelection(current.selectedClipIds)
+        if (selected.isEmpty()) return
+        val updated = project.copy(
+            clips = project.clips.map { clip ->
+                if (clip.id in selected && clip.audioEnabled) clip.copy(pitch = safePitch) else clip
+            },
+        )
+        if (updated == project) {
+            mutableState.update { it.copy(notice = "请选择音频片段调整音调") }
+            return
+        }
+        updateProject(updated)
+    }
+
+    /** Adds or removes a keyframe for the active video clip / canvas item at the playhead. */
+    fun toggleSelectedKeyframe() {
+        val current = mutableState.value
+        if (!current.ready || editingLocked()) return
+        if (isGif() && current.editorMode == NleEditorMode.EDIT) return
+        if (current.editorMode == NleEditorMode.CANVAS) {
+            toggleSelectedCanvasKeyframe()
+        } else {
+            toggleSelectedVideoKeyframe()
+        }
+    }
+
+    private fun toggleSelectedVideoKeyframe() {
+        val current = mutableState.value
+        val clip = current.selectedVideoClip ?: return
+        val project = current.project ?: return
+        val localMs = (current.playheadTimelineMs - clip.timelineStartMs).coerceAtLeast(0L)
+        val resolved = selectedVideoTransform(current, clip)
+        val updatedClip = if (clip.videoKeyframeAt(localMs) != null) {
+            val removed = clip.removeVideoKeyframe(localMs)
+            if (removed.keyframes.isEmpty()) removed.copy(videoTransform = resolved) else removed
+        } else {
+            clip.upsertVideoKeyframe(localMs, resolved)
+        }
+        if (updatedClip == clip) return
+        commitProject(
+            project.copy(clips = project.clips.map { if (it.id == clip.id) updatedClip else it }),
+        )
+    }
+
+    private fun toggleSelectedCanvasKeyframe() {
+        val current = mutableState.value
+        val base = current.selectedCanvasItem ?: return
+        if (!base.isActiveAt(current.playheadTimelineMs)) return
+        val resolved = base.resolvedAt(current.playheadTimelineMs)
+        val updated = if (base.canvasKeyframeAt(current.playheadTimelineMs) != null) {
+            val removed = base.removeCanvasKeyframe(current.playheadTimelineMs)
+            if (removed.keyframes.isEmpty()) {
+                removed.withResolvedBaseGeometry(resolved)
+            } else {
+                removed
+            }
+        } else {
+            base.upsertCanvasKeyframe(current.playheadTimelineMs, resolved.geometryTransform())
+        }
+        if (updated == base) return
+        commitCanvasItems(
+            items = current.canvasItems.map { if (it.id == base.id) updated else it },
+            selectedId = base.id,
+            recordHistory = true,
+        )
+    }
+
+    fun beginVideoTransformEdit() {
+        val current = mutableState.value
+        if (!current.ready || editingLocked()) return
+        if (videoTransformSnapshot == null) {
+            videoTransformSnapshot = current.project
+        }
+    }
+
+    fun updateSelectedVideoTransform(transform: NleTransform) {
+        val current = mutableState.value
+        val clip = current.selectedVideoClip ?: return
+        val project = current.project ?: return
+        val safeTransform = transform.clampedToFrame()
+        val localMs = (current.playheadTimelineMs - clip.timelineStartMs).coerceAtLeast(0L)
+        val updatedClip = if (clip.keyframes.isNotEmpty()) {
+            clip.upsertVideoKeyframe(localMs, safeTransform)
+        } else {
+            clip.copy(videoTransform = safeTransform)
+        }
+        if (updatedClip == clip) return
+        mutableState.update { state ->
+            state.copy(
+                project = project.copy(
+                    clips = project.clips.map { if (it.id == clip.id) updatedClip else it },
+                ),
+                projectDirty = true,
+                notice = null,
+            )
+        }
+        // The effect reads the live project through the transform provider, but a paused player
+        // does not re-render a frame when only the provider's state changes. Rebuilding the
+        // preview composition (debounced) makes the paused frame match the dragged box once the
+        // gesture pauses or ends. Dragging itself stays cheap: the debounce is reset on every
+        // pointer update.
+        if (!mutableState.value.playing) schedulePreviewUpdate()
+    }
+
+    fun endVideoTransformEdit() {
+        val before = videoTransformSnapshot ?: return
+        videoTransformSnapshot = null
+        val currentProject = mutableState.value.project ?: return
+        if (before == currentProject) return
+        pushProjectHistory(before)
+        mutableState.update {
+            it.copy(
+                canUndoProject = projectUndoStack.isNotEmpty(),
+                canRedoProject = false,
+                projectDirty = true,
+            )
+        }
+        if (!mutableState.value.playing) schedulePreviewUpdate()
+    }
+
+    private fun selectedVideoTransform(
+        current: MediaTrimEditorState,
+        clip: NleClip,
+    ): NleTransform {
+        val project = current.project ?: return NleTransform()
+        val source = project.source(clip.sourceId)
+        return clip.resolvedVideoTransform(
+            projectWidth = project.width.takeIf { it > 0 } ?: current.width,
+            projectHeight = project.height.takeIf { it > 0 } ?: current.height,
+            sourceWidth = source?.width ?: 0,
+            sourceHeight = source?.height ?: 0,
+            localMs = (current.playheadTimelineMs - clip.timelineStartMs).coerceAtLeast(0L),
+        )
+    }
+
+    private fun MediaCanvasItem.withResolvedBaseGeometry(
+        resolved: MediaCanvasItem,
+    ): MediaCanvasItem = when (type) {
+        MediaCanvasType.STROKE -> copy(
+            points = resolved.points,
+            additionalStrokes = resolved.additionalStrokes,
+            keyframes = emptyList(),
+        )
+
+        else -> copy(
+            x = resolved.x,
+            y = resolved.y,
+            width = resolved.width,
+            height = resolved.height,
+            keyframes = emptyList(),
+        )
+    }
+
+    private fun prepareReversedVideoPreview(state: MediaTrimEditorState) {
+        val project = state.project ?: return
+        val reversedClips = if (isGif()) emptyList() else project.clips.filter { it.reversed }
+        val desiredKeys = reversedClips.associate { clip ->
+            clip.id to "${clip.sourceId}|${clip.sourceStartMs}|${clip.sourceEndMs}"
+        }
+        if (desiredKeys == reversedPreviewKeys &&
+            (
+                reversedClips.all { state.reversedClipUris.containsKey(it.id) } ||
+                    reversePreviewJob?.isActive == true
+                )
+        ) {
+            return
+        }
+        reversePreviewJob?.cancel()
+        reversedPreviewKeys = desiredKeys
+        if (desiredKeys.isEmpty()) {
+            if (state.reversedClipUris.isNotEmpty() || state.reversingClipIds.isNotEmpty()) {
+                mutableState.update {
+                    it.copy(reversedClipUris = emptyMap(), reversingClipIds = emptySet())
+                }
+                schedulePreviewUpdate()
+            }
+            return
+        }
+        val key = loadedKey
+        mutableState.update {
+            it.copy(
+                reversingClipIds = desiredKeys.keys,
+                notice = if (it.reversingClipIds.isEmpty()) "正在准备倒放预览…" else it.notice,
+            )
+        }
+        reversePreviewJob = viewModelScope.launch {
+            try {
+                val uris = reverseRenderer.prepareReversedVideos(project)
+                if (loadedKey != key) return@launch
+                val filtered = uris.filterKeys { it in desiredKeys }
+                mutableState.update {
+                    it.copy(
+                        reversedClipUris = filtered,
+                        reversingClipIds = emptySet(),
+                        notice = if (it.notice == "正在准备倒放预览…") "倒放预览已就绪" else it.notice,
+                    )
+                }
+                schedulePreviewUpdate()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                if (loadedKey != key) return@launch
+                mutableState.update {
+                    it.copy(
+                        reversingClipIds = emptySet(),
+                        notice = "倒放预处理失败：${error.message ?: "未知错误"}",
+                    )
+                }
+            }
+        }
     }
 
     fun splitSelectedClip() {
@@ -1139,37 +1456,83 @@ class MediaTrimViewModel @Inject constructor(
 
     fun setCanvasTool(tool: MediaCanvasTool) {
         if (editingLocked()) return
+        if (tool != MediaCanvasTool.PEN) canvasBrushItemId = null
         mutableState.update { it.copy(canvasTool = tool, notice = null) }
+    }
+
+    fun setCanvasShape(shape: MediaCanvasShape) {
+        if (editingLocked()) return
+        mutableState.update { it.copy(canvasShape = shape, notice = null) }
     }
 
     fun setCanvasColor(color: Int) {
         if (editingLocked()) return
+        canvasBrushItemId = null
         mutableState.update { it.copy(canvasColor = color) }
     }
 
     fun setCanvasStrokeWidth(width: Float) {
         if (editingLocked()) return
         val safeWidth = width.coerceIn(0.001f, 0.1f)
+        canvasBrushItemId = null
         mutableState.update { it.copy(canvasStrokeWidth = safeWidth) }
     }
 
     fun selectCanvasItem(itemId: String?) {
         val current = mutableState.value
         if (itemId != null && current.canvasItems.none { it.id == itemId }) return
+        if (itemId != canvasBrushItemId) canvasBrushItemId = null
         mutableState.update { it.copy(selectedCanvasItemId = itemId) }
     }
 
     fun addCanvasItem(item: MediaCanvasItem) {
         val current = mutableState.value
         if (!current.ready || editingLocked()) return
+        val ensured = current.project?.ensureCanvasTracks()
+        val canvasItems = ensured?.canvasItems ?: current.canvasItems
+        val targetTrackId = ensured
+            ?.track(current.selectedTrackId.orEmpty())
+            ?.takeIf { it.type == NleTrackType.CANVAS }
+            ?.id
+            ?: ensured?.canvasTracks()?.firstOrNull()?.id
         val safeStart = item.startMs.coerceIn(0L, (current.timelineDurationMs - 1L).coerceAtLeast(0L))
         val safeItem = item.copy(
             startMs = safeStart,
             endMs = item.endMs.coerceIn(safeStart + 1L, current.timelineDurationMs),
+            trackId = item.trackId?.takeIf { id -> ensured?.canvasTracks()?.any { it.id == id } == true }
+                ?: targetTrackId,
         )
         if (safeItem.startMs >= safeItem.endMs) return
+        if (safeItem.type == MediaCanvasType.STROKE) {
+            val brushTarget = canvasBrushItemId
+                ?.let { id -> canvasItems.firstOrNull { it.id == id } }
+                ?.takeIf { target ->
+                    target.type == MediaCanvasType.STROKE &&
+                        target.keyframes.isEmpty() &&
+                        target.color == safeItem.color &&
+                        target.strokeWidth == safeItem.strokeWidth &&
+                        target.trackId == safeItem.trackId &&
+                        target.isActiveAt(safeItem.startMs)
+                }
+            if (brushTarget != null) {
+                // Consecutive pen strokes at the same playhead share one timeline clip; undo still
+                // removes a single stroke because commitCanvasItems snapshots the previous item.
+                val merged = brushTarget.copy(
+                    additionalStrokes = brushTarget.additionalStrokes + safeItem.strokePaths,
+                )
+                commitCanvasItems(
+                    items = canvasItems.map { existing ->
+                        if (existing.id == brushTarget.id) merged else existing
+                    },
+                    selectedId = brushTarget.id,
+                    recordHistory = true,
+                )
+                return
+            }
+        }
+        canvasBrushItemId = safeItem.id.takeIf { safeItem.type == MediaCanvasType.STROKE }
         commitCanvasItems(
-            items = current.canvasItems + safeItem,
+            items = canvasItems + safeItem,
             selectedId = safeItem.id,
             recordHistory = true,
         )
@@ -1179,6 +1542,7 @@ class MediaTrimViewModel @Inject constructor(
         if (editingLocked()) return
         val current = mutableState.value
         if (current.canvasItems.none { it.id == item.id }) return
+        if (item.type != MediaCanvasType.STROKE) canvasBrushItemId = null
         commitCanvasItems(
             items = current.canvasItems.map { if (it.id == item.id) item else it },
             selectedId = item.id,
@@ -1217,9 +1581,20 @@ class MediaTrimViewModel @Inject constructor(
             .coerceAtMost((item.endMs - item.startMs).coerceAtLeast(1L))
         val startMs = newStartMs.coerceIn(0L, (item.endMs - minimumDuration).coerceAtLeast(0L))
         if (startMs == item.startMs) return
+        val deltaMs = startMs - item.startMs
         commitCanvasItems(
             items = current.canvasItems.map { existing ->
-                if (existing.id == itemId) existing.copy(startMs = startMs) else existing
+                if (existing.id == itemId) {
+                    existing.copy(
+                        startMs = startMs,
+                        keyframes = existing.shiftedKeyframesForStartTrim(
+                            deltaMs = deltaMs,
+                            newDurationMs = existing.endMs - startMs,
+                        ),
+                    )
+                } else {
+                    existing
+                }
             },
             selectedId = itemId,
             recordHistory = true,
@@ -1240,9 +1615,17 @@ class MediaTrimViewModel @Inject constructor(
             limitMs,
         )
         if (endMs == item.endMs) return
+        val newDurationMs = endMs - item.startMs
         commitCanvasItems(
             items = current.canvasItems.map { existing ->
-                if (existing.id == itemId) existing.copy(endMs = endMs) else existing
+                if (existing.id == itemId) {
+                    existing.copy(
+                        endMs = endMs,
+                        keyframes = existing.clampedKeyframes(newDurationMs),
+                    )
+                } else {
+                    existing
+                }
             },
             selectedId = itemId,
             recordHistory = true,
@@ -1260,10 +1643,51 @@ class MediaTrimViewModel @Inject constructor(
 
     fun updateCanvasItemDraft(item: MediaCanvasItem) {
         val current = mutableState.value
-        if (current.canvasItems.none { it.id == item.id }) return
+        val base = current.canvasItems.firstOrNull { it.id == item.id } ?: return
+        val updated = when {
+            item.startMs != base.startMs || item.endMs != base.endMs -> {
+                // Duration sliders edit the item's timeline range, not its keyframe geometry.
+                val startDelta = item.startMs - base.startMs
+                val retimed = if (startDelta != 0L) {
+                    base.copy(
+                        startMs = item.startMs,
+                        endMs = item.endMs,
+                        keyframes = base.shiftedKeyframesForStartTrim(
+                            deltaMs = startDelta,
+                            newDurationMs = item.endMs - item.startMs,
+                        ),
+                    )
+                } else {
+                    base.copy(
+                        endMs = item.endMs,
+                        keyframes = base.clampedKeyframes(item.endMs - base.startMs),
+                    )
+                }
+                retimed.copy(color = item.color, strokeWidth = item.strokeWidth, text = item.text)
+            }
+
+            item.geometryTransform() != base.geometryTransform() -> {
+                if (base.keyframes.isNotEmpty()) {
+                    // With keyframes present, geometry edits at the playhead update/create a
+                    // keyframe while the base item keeps its original geometry for interpolation.
+                    base.upsertCanvasKeyframe(current.playheadTimelineMs, item.geometryTransform())
+                        .copy(color = item.color, strokeWidth = item.strokeWidth, text = item.text)
+                } else {
+                    item.copy(keyframes = emptyList(), trackId = base.trackId)
+                }
+            }
+
+            else -> base.copy(
+                color = item.color,
+                strokeWidth = item.strokeWidth,
+                text = item.text,
+            )
+        }
         mutableState.update {
             it.copy(
-                canvasItems = it.canvasItems.map { existing -> if (existing.id == item.id) item else existing },
+                canvasItems = it.canvasItems.map { existing ->
+                    if (existing.id == item.id) updated else existing
+                },
                 selectedCanvasItemId = item.id,
             )
         }
@@ -1298,6 +1722,7 @@ class MediaTrimViewModel @Inject constructor(
         val current = mutableState.value
         if (!current.ready || editingLocked()) return
         if (current.canvasItems.none { it.id == itemId }) return
+        if (canvasBrushItemId == itemId) canvasBrushItemId = null
         commitCanvasItems(
             items = current.canvasItems.filterNot { it.id == itemId },
             selectedId = null,
@@ -1308,6 +1733,7 @@ class MediaTrimViewModel @Inject constructor(
 
     fun undoCanvas() {
         if (editingLocked()) return
+        canvasBrushItemId = null
         val previous = canvasUndoStack.removeLastOrNull() ?: return
         canvasRedoStack.addLast(mutableState.value.canvasItems)
         applyCanvasHistory(previous)
@@ -1315,6 +1741,7 @@ class MediaTrimViewModel @Inject constructor(
 
     fun redoCanvas() {
         if (editingLocked()) return
+        canvasBrushItemId = null
         val next = canvasRedoStack.removeLastOrNull() ?: return
         canvasUndoStack.addLast(mutableState.value.canvasItems)
         applyCanvasHistory(next)
@@ -1589,7 +2016,7 @@ class MediaTrimViewModel @Inject constructor(
             val request = MediaTrimRequest(
                 segments = project.toGifSegments(),
                 exportKind = MediaTrimExportKind.EDIT,
-                canvasItems = project.canvasItems,
+                canvasItems = project.visibleCanvasItems(),
                 projectName = current.projectName,
                 exportOptions = current.exportOptions,
             )
@@ -1637,7 +2064,7 @@ class MediaTrimViewModel @Inject constructor(
         val task = sourceTask ?: return
         pausePreview()
         val canvasItems = shiftCanvasItemsForClip(
-            items = project.canvasItems,
+            items = project.visibleCanvasItems(),
             clipStartMs = clip.timelineStartMs,
             clipEndMs = clip.timelineEndMs,
             outputDurationMs = clip.outputDurationMs,
@@ -1669,7 +2096,7 @@ class MediaTrimViewModel @Inject constructor(
         pausePreview()
         val outputStartMs = current.segments.outputStartMs(segment.id) ?: 0L
         val outputEndMs = outputStartMs + segment.outputDurationMs
-        val canvasItems = current.canvasItems
+        val canvasItems = (current.project?.visibleCanvasItems(current.canvasItems) ?: current.canvasItems)
             .filter { it.endMs > outputStartMs && it.startMs < outputEndMs }
             .map { item ->
                 item.copy(
@@ -1724,6 +2151,10 @@ class MediaTrimViewModel @Inject constructor(
         pausePreview()
         releasePlayer()
         canvasEditSnapshot = null
+        videoTransformSnapshot = null
+        canvasBrushItemId = null
+        reversePreviewJob?.cancel()
+        reversedPreviewKeys = emptyMap()
     }
 
     override fun onCleared() {
@@ -1744,6 +2175,10 @@ class MediaTrimViewModel @Inject constructor(
         canvasUndoStack.clear()
         canvasRedoStack.clear()
         canvasEditSnapshot = null
+        videoTransformSnapshot = null
+        canvasBrushItemId = null
+        reversePreviewJob?.cancel()
+        reversedPreviewKeys = emptyMap()
         loadedKey = null
         if (!repository.state.value.running && !mutableState.value.projectSaving) {
             CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
@@ -1946,12 +2381,15 @@ class MediaTrimViewModel @Inject constructor(
         repository.clearResult()
         if (recordHistory) pushCanvasHistory(current.canvasItems)
         val updatedProject = current.project
+            ?.ensureCanvasTracks(createIfMissing = false)
             ?.copy(canvasItems = safeItems)
             ?.let { if (isGif) it.normalizeGifProject() else it }
+            ?.ensureCanvasTracks(createIfMissing = false)
+        val finalItems = updatedProject?.canvasItems ?: safeItems
         mutableState.update {
             it.copy(
                 project = updatedProject ?: it.project,
-                canvasItems = safeItems,
+                canvasItems = finalItems,
                 selectedCanvasItemId = selectedId,
                 canUndoCanvas = canvasUndoStack.isNotEmpty(),
                 canRedoCanvas = if (recordHistory) false else it.canRedoCanvas,
@@ -1970,6 +2408,7 @@ class MediaTrimViewModel @Inject constructor(
 
     private fun applyCanvasHistory(items: List<MediaCanvasItem>) {
         val current = mutableState.value
+        canvasBrushItemId = null
         val isGif = current.source?.kind == MediaKind.GIF
         val contentEndMs = current.project?.videoContentEndMs() ?: 0L
         val safeItems = if (isGif) {
@@ -1985,14 +2424,17 @@ class MediaTrimViewModel @Inject constructor(
         }
         repository.clearResult()
         val updatedProject = current.project
+            ?.ensureCanvasTracks(createIfMissing = false)
             ?.copy(canvasItems = safeItems)
             ?.let { if (isGif) it.normalizeGifProject() else it }
+            ?.ensureCanvasTracks(createIfMissing = false)
+        val finalItems = updatedProject?.canvasItems ?: safeItems
         mutableState.update {
             it.copy(
                 project = updatedProject ?: it.project,
-                canvasItems = safeItems,
+                canvasItems = finalItems,
                 selectedCanvasItemId = it.selectedCanvasItemId?.takeIf { selectedId ->
-                    safeItems.any { item -> item.id == selectedId }
+                    finalItems.any { item -> item.id == selectedId }
                 },
                 canUndoCanvas = canvasUndoStack.isNotEmpty(),
                 canRedoCanvas = canvasRedoStack.isNotEmpty(),
@@ -2048,14 +2490,30 @@ class MediaTrimViewModel @Inject constructor(
     private fun commitProject(
         project: NleProject,
         historySnapshot: NleProject? = null,
+        preserveCanvasItems: Boolean = true,
     ) {
         val current = mutableState.value
         val isGif = current.source?.kind == MediaKind.GIF
-        val candidate = if (isGif) project.normalizeGifProject() else project
+        val candidate = (if (isGif) project.normalizeGifProject() else project)
+            .ensureCanvasTracks(createIfMissing = false)
         if (candidate == current.project) return
-        val canvasItems = if (isGif) candidate.canvasItems else current.canvasItems
+        val canvasItems = if (isGif || !preserveCanvasItems) {
+            candidate.canvasItems
+        } else {
+            // Preserve live canvas drafts while adopting any track ids assigned by migration.
+            current.canvasItems.map { item ->
+                val trackId = candidate.canvasItems.firstOrNull { it.id == item.id }?.trackId
+                if (trackId != null && item.trackId != trackId) item.copy(trackId = trackId) else item
+            }
+        }
         val updatedProject = candidate.copy(canvasItems = canvasItems)
-        val before = (historySnapshot ?: current.project)?.copy(canvasItems = canvasItems)
+        // Undoing a canvas-track deletion must restore the layers that were removed with the
+        // track, so the history entry keeps the pre-edit layers in that case.
+        val before = (historySnapshot ?: current.project)?.let { previous ->
+            previous.copy(
+                canvasItems = if (preserveCanvasItems) canvasItems else previous.canvasItems,
+            )
+        }
         if (before != null) pushProjectHistory(before)
         pausePreview()
         repository.clearResult()
@@ -2079,6 +2537,7 @@ class MediaTrimViewModel @Inject constructor(
             )
         }
         schedulePreviewUpdate()
+        prepareReversedVideoPreview(mutableState.value)
     }
 
     private fun pushProjectHistory(previous: NleProject) {
@@ -2089,15 +2548,16 @@ class MediaTrimViewModel @Inject constructor(
     }
 
     private fun applyProjectHistory(project: NleProject) {
-        val canvasItems = project.canvasItems
+        val ensured = project.ensureCanvasTracks(createIfMissing = false)
+        val canvasItems = ensured.canvasItems
         repository.clearResult()
         mutableState.update {
             it.copy(
-                project = project,
-                selectedClipIds = project.expandClipSelection(it.selectedClipIds)
-                    .filterTo(mutableSetOf()) { id -> project.clip(id) != null },
-                selectedTrackId = it.selectedTrackId?.takeIf { id -> project.track(id) != null },
-                playheadTimelineMs = it.playheadTimelineMs.coerceIn(0L, project.durationMs),
+                project = ensured,
+                selectedClipIds = ensured.expandClipSelection(it.selectedClipIds)
+                    .filterTo(mutableSetOf()) { id -> ensured.clip(id) != null },
+                selectedTrackId = it.selectedTrackId?.takeIf { id -> ensured.track(id) != null },
+                playheadTimelineMs = it.playheadTimelineMs.coerceIn(0L, ensured.durationMs),
                 canvasItems = canvasItems,
                 selectedCanvasItemId = it.selectedCanvasItemId?.takeIf { id ->
                     canvasItems.any { item -> item.id == id }
@@ -2111,13 +2571,24 @@ class MediaTrimViewModel @Inject constructor(
             )
         }
         schedulePreviewUpdate()
+        prepareReversedVideoPreview(mutableState.value)
     }
 
-    private fun buildProjectComposition(project: NleProject): Composition = NleCompositionBuilder.build(
-        project = project,
-        sourceUris = project.sources.associate { source -> source.id to Uri.parse(source.uri) },
-        canvasItems = emptyList(),
-    )
+    private fun buildProjectComposition(project: NleProject): Composition {
+        val reversedUris = mutableState.value.reversedClipUris.mapValues { (_, uri) -> Uri.parse(uri) }
+        return NleCompositionBuilder.build(
+            project = project,
+            sourceUris = project.sources.associate { source -> source.id to Uri.parse(source.uri) },
+            canvasItems = emptyList(),
+            reversedVideoUris = reversedUris.filterKeys { id ->
+                project.clip(id)?.videoEnabled == true
+            },
+            reversedAudioUris = reversedUris.filterKeys { id ->
+                project.clip(id)?.audioEnabled == true
+            },
+            transformProvider = NleVideoTransformProvider { mutableState.value.project },
+        )
+    }
 
     private fun buildComposition(
         source: MediaTrimSource,

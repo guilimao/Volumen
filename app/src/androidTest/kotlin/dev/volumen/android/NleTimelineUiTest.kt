@@ -9,6 +9,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.test.assertContentDescriptionEquals
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.v2.createComposeRule
@@ -24,10 +28,14 @@ import androidx.compose.ui.unit.width
 import dev.volumen.android.ui.library.MediaCanvasItem
 import dev.volumen.android.ui.library.MediaCanvasType
 import dev.volumen.android.ui.library.MediaTrimEditorState
+import dev.volumen.android.ui.library.NleCanvasKeyframe
+import dev.volumen.android.ui.library.NleClip
+import dev.volumen.android.ui.library.NleClipKeyframe
 import dev.volumen.android.ui.library.NleMediaSource
 import dev.volumen.android.ui.library.NleTimeline
 import dev.volumen.android.ui.library.NleTimelineActions
 import dev.volumen.android.ui.library.NleTimelineRestore
+import dev.volumen.android.ui.library.NleTransform
 import dev.volumen.android.ui.library.NleEditorMode
 import dev.volumen.android.ui.library.NleTrack
 import dev.volumen.android.ui.library.NleTrackType
@@ -91,6 +99,187 @@ class NleTimelineUiTest {
     }
 
     @Test
+    fun clipBodySwipeTracksPointerWithoutOscillating() {
+        var movedDeltaMs = -1L
+        setTimeline(
+            pixelsPerMs = 0.02f,
+            useUnitDensity = true,
+            onMoveClips = { _, _, deltaMs, _ -> movedDeltaMs = deltaMs },
+        )
+
+        compose.onNodeWithTag("nle-clip-clip-source").performTouchInput {
+            swipe(
+                start = center,
+                end = center + Offset(80f, 0f),
+                durationMillis = 300,
+            )
+        }
+
+        compose.runOnIdle {
+            // 80 px at 0.02 px/ms (unit density) must move the clip by 4000 ms. A moving
+            // pointer-input node used to feed the block's own displacement back into the
+            // gesture delta and leave the clip alternating around the finger.
+            val expectedMs = 80f / 0.02f
+            assertTrue(
+                "Expected about ${expectedMs.toLong()} ms, got $movedDeltaMs",
+                abs(movedDeltaMs - expectedMs) <= 10f,
+            )
+        }
+    }
+
+    @Test
+    fun snappingDoesNotSnapClipBackToItsOwnEdges() {
+        val pixelsPerMs = 0.02f
+        var movedDeltaMs = Long.MIN_VALUE
+        setTimeline(
+            snappingEnabled = true,
+            pixelsPerMs = pixelsPerMs,
+            playheadMs = 9_000L,
+            onMoveClips = { _, _, deltaMs, _ -> movedDeltaMs = deltaMs },
+        )
+        val density = compose.density.density
+        // 6.5 dp is past the drag-start slop (5.2 dp) but inside the 8 dp snap radius. The
+        // clip's own edges at 0/10000 are the only nearby edges, and they must not capture it.
+        val dragPx = 6.5f * density
+        compose.onNodeWithTag("nle-clip-clip-source").performTouchInput {
+            down(center)
+            moveBy(Offset(dragPx, 0f))
+            up()
+        }
+        compose.waitForIdle()
+        val expectedMs = (dragPx / (density * pixelsPerMs)).roundToLong()
+        compose.runOnIdle {
+            assertTrue(
+                "Clip snapped back to its own edge: expected ~$expectedMs ms, got $movedDeltaMs",
+                abs(movedDeltaMs - expectedMs) <= 5L,
+            )
+        }
+    }
+
+    @Test
+    fun draggingClipButtsItsStartAgainstPreviousClipEnd() {
+        val pixelsPerMs = 0.02f
+        var movedDeltaMs = Long.MIN_VALUE
+        setTimeline(
+            snappingEnabled = true,
+            pixelsPerMs = pixelsPerMs,
+            clips = listOf(
+                nleClip("clip-a", 0L, 4_000L),
+                nleClip("clip-b", 7_000L, 3_000L),
+            ),
+            selectedClipIds = setOf("clip-b"),
+            onMoveClips = { _, _, deltaMs, _ -> movedDeltaMs = deltaMs },
+        )
+        val pxPerMs = pixelsPerMs * compose.density.density
+        // Raw start 4050 -> 50 ms from clip-a's end, well inside the 400 ms threshold.
+        compose.onNodeWithTag("nle-clip-clip-b").performTouchInput {
+            down(center)
+            moveBy(Offset((4_050L - 7_000L) * pxPerMs, 0f))
+            up()
+        }
+        compose.waitForIdle()
+        compose.runOnIdle {
+            // Snapped start is 4000; the committed move delta is 4000 - 7000.
+            assertEquals(-3_000L, movedDeltaMs)
+        }
+    }
+
+    @Test
+    fun draggingClipButtsItsEndAgainstNextClipStart() {
+        val pixelsPerMs = 0.02f
+        var movedDeltaMs = Long.MIN_VALUE
+        setTimeline(
+            snappingEnabled = true,
+            pixelsPerMs = pixelsPerMs,
+            clips = listOf(
+                nleClip("clip-a", 0L, 4_000L),
+                nleClip("clip-b", 7_000L, 3_000L),
+                nleClip("clip-c", 13_000L, 3_000L),
+            ),
+            selectedClipIds = setOf("clip-b"),
+            onMoveClips = { _, _, deltaMs, _ -> movedDeltaMs = deltaMs },
+        )
+        val pxPerMs = pixelsPerMs * compose.density.density
+        // Raw end 12950 -> 50 ms from clip-c's start, well inside the 400 ms threshold.
+        compose.onNodeWithTag("nle-clip-clip-b").performTouchInput {
+            down(center)
+            moveBy(Offset((12_950L - 10_000L) * pxPerMs, 0f))
+            up()
+        }
+        compose.waitForIdle()
+        compose.runOnIdle {
+            // Snapped end is 13000; the committed move delta is 13000 - 10000.
+            assertEquals(3_000L, movedDeltaMs)
+        }
+    }
+
+    @Test
+    fun draggingNearCloseCandidatesKeepsTheSnapLockStable() {
+        val pixelsPerMs = 0.02f
+        var movedDeltaMs = Long.MIN_VALUE
+        setTimeline(
+            snappingEnabled = true,
+            pixelsPerMs = pixelsPerMs,
+            twoVideoTracks = true,
+            clips = listOf(
+                nleClip("clip-a", 0L, 4_000L),
+                nleClip("clip-b", 7_000L, 3_000L),
+                nleClip("clip-c", 4_020L, 1_000L, trackId = "track-video-2"),
+            ),
+            selectedClipIds = setOf("clip-b"),
+            onMoveClips = { _, _, deltaMs, _ -> movedDeltaMs = deltaMs },
+        )
+        val pxPerMs = pixelsPerMs * compose.density.density
+        compose.onNodeWithTag("nle-clip-clip-b").performTouchInput {
+            down(center)
+            // First contact at raw start 4180 locks clip-c's start at 4020 (160 ms away,
+            // closer than clip-a's end at 4000). Then move to 4005, which is closer to 4000.
+            moveBy(Offset((4_180L - 7_000L) * pxPerMs, 0f))
+            moveBy(Offset((4_005L - 4_180L) * pxPerMs, 0f))
+            up()
+        }
+        compose.waitForIdle()
+        compose.runOnIdle {
+            // Hysteresis keeps the first lock at 4020 instead of alternating to 4000.
+            assertEquals(-2_980L, movedDeltaMs)
+        }
+    }
+
+    @Test
+    fun draggingClipNearTheEdgeAutoScrollsTheTimeline() {
+        val pixelsPerMs = 0.2f
+        var movedDeltaMs = Long.MIN_VALUE
+        setTimeline(
+            pixelsPerMs = pixelsPerMs,
+            clips = listOf(
+                nleClip("clip-a", 0L, 4_000L),
+                nleClip("clip-b", 1_000L, 1_000L),
+            ),
+            selectedClipIds = setOf("clip-b"),
+            onMoveClips = { _, _, deltaMs, _ -> movedDeltaMs = deltaMs },
+        )
+
+        compose.onNodeWithTag("nle-clip-clip-b").performTouchInput {
+            down(center)
+            // 50 px puts the pointer inside the 48 dp auto-scroll edge on the right.
+            moveBy(Offset(50f, 0f))
+        }
+        // Hold the pointer there and advance frames so the auto-scroll loop runs.
+        compose.mainClock.advanceTimeBy(300)
+        compose.waitForIdle()
+        compose.onNodeWithTag("nle-clip-clip-b").performTouchInput { up() }
+        compose.waitForIdle()
+
+        compose.runOnIdle {
+            // Without auto-scroll, 50 px would only move the clip about 95 ms.
+            assertTrue(
+                "Expected auto-scroll to extend the move, got $movedDeltaMs ms",
+                movedDeltaMs > 200L,
+            )
+        }
+    }
+
+    @Test
     fun clipTapCallsSelectionToggle() {
         var toggledId: String? = null
         setTimeline(onSelectClip = { toggledId = it })
@@ -146,7 +335,7 @@ class NleTimelineUiTest {
 
     @Test
     fun playheadLineSpansAllTracks() {
-        setTimeline(pixelsPerMs = 0.02f)
+        setTimeline(pixelsPerMs = 0.02f, twoVideoTracks = true)
 
         val playhead = compose.onNodeWithTag("nle-playhead").getUnclippedBoundsInRoot()
 
@@ -320,16 +509,58 @@ class NleTimelineUiTest {
     }
 
     @Test
-    fun canvasHeaderClickRequestsCanvasMode() {
-        var requested = false
+    fun timelineWheelIsThinAndHasNoCenterLabel() {
+        setTimeline(pixelsPerMs = 0.2f)
+        compose.waitForIdle()
+        val wheel = compose.onNodeWithTag("nle-timeline-wheel")
+        val height = wheel.getUnclippedBoundsInRoot().height
+        assertTrue("Timeline wheel should be thinner than the old bar, was $height", height <= 22.dp)
+        assertTrue("Timeline wheel should keep a usable drag strip, was $height", height >= 16.dp)
+        wheel.assertContentDescriptionEquals("时间轴滚轮")
+        wheel.assertTextEquals()
+        compose.onNodeWithText("滑动时间轴").assertDoesNotExist()
+        compose.onNodeWithText("时间轴已适配").assertDoesNotExist()
+    }
+
+    @Test
+    fun timelineWheelPansWhenDraggedFromTheFarRight() {
+        var centerMs = -1L
+        setTimeline(
+            pixelsPerMs = 0.2f,
+            onCenterChanged = { centerMs = it },
+        )
+        compose.waitForIdle()
+        val initialCenter = centerMs
+        assertTrue("Expected a scrollable timeline, center was $initialCenter", initialCenter > 0L)
+
+        compose.onNodeWithTag("nle-timeline-wheel").performTouchInput {
+            swipe(
+                start = Offset(width - 6f, center.y),
+                end = Offset(width - 126f, center.y),
+                durationMillis = 300,
+            )
+        }
+        compose.waitForIdle()
+
+        compose.runOnIdle {
+            assertTrue(
+                "Wheel drag from the far right should advance the timeline: $initialCenter -> $centerMs",
+                centerMs > initialCenter + 100L,
+            )
+        }
+    }
+
+    @Test
+    fun canvasHeaderSelectsCanvasTrack() {
+        var selectedTrack: String? = null
         setCanvasTimeline(
             canvasItems = listOf(canvasItem("rect", MediaCanvasType.RECTANGLE, 1_000L, 4_000L)),
-            onSelectCanvasTrack = { requested = true },
+            onSelectTrack = { selectedTrack = it },
         )
 
-        compose.onNodeWithTag("nle-canvas-track-0").performTouchInput { click() }
+        compose.onNodeWithTag("nle-track-track-canvas").performTouchInput { click() }
 
-        compose.runOnIdle { assertTrue(requested) }
+        compose.runOnIdle { assertEquals("track-canvas", selectedTrack) }
     }
 
     @Test
@@ -371,18 +602,181 @@ class NleTimelineUiTest {
     @Test
     fun overlappingCanvasItemsRenderSeparateTracks() {
         setCanvasTimeline(
+            canvasTracks = listOf(
+                NleTrack("track-canvas-1", NleTrackType.CANVAS, "画布"),
+                NleTrack("track-canvas-2", NleTrackType.CANVAS, "画布 2"),
+            ),
             canvasItems = listOf(
-                canvasItem("first", MediaCanvasType.RECTANGLE, 0L, 4_000L),
-                canvasItem("second", MediaCanvasType.ELLIPSE, 1_000L, 5_000L),
+                canvasItem(
+                    "first",
+                    MediaCanvasType.RECTANGLE,
+                    0L,
+                    4_000L,
+                    trackId = "track-canvas-1",
+                ),
+                canvasItem(
+                    "second",
+                    MediaCanvasType.ELLIPSE,
+                    1_000L,
+                    5_000L,
+                    trackId = "track-canvas-2",
+                ),
             ),
         )
 
-        compose.onNodeWithTag("nle-canvas-track-0").assertExists()
-        compose.onNodeWithTag("nle-canvas-track-1").assertExists()
-        compose.onNodeWithTag("nle-canvas-row-0").assertExists()
-        compose.onNodeWithTag("nle-canvas-row-1").assertExists()
-        compose.onNodeWithText("画布 1").assertExists()
+        compose.onNodeWithTag("nle-track-track-canvas-1").assertExists()
+        compose.onNodeWithTag("nle-track-track-canvas-2").assertExists()
+        compose.onNodeWithTag("nle-canvas-row-track-canvas-1").assertExists()
+        compose.onNodeWithTag("nle-canvas-row-track-canvas-2").assertExists()
         compose.onNodeWithText("画布 2").assertExists()
+    }
+
+    @Test
+    fun emptyCanvasTrackStillRendersAndIsNotRemovedAutomatically() {
+        setCanvasTimeline(canvasItems = emptyList())
+
+        compose.onNodeWithTag("nle-track-track-canvas").assertExists()
+        compose.onNodeWithTag("nle-canvas-row-track-canvas").assertExists()
+    }
+
+    @Test
+    fun canvasTrackMenuOffersAddMuteHideRenameAndDelete() {
+        var added = false
+        var mutedTrack: String? = null
+        var hiddenTrack: String? = null
+        var renamedTrack: String? = null
+        var deletedTrack: String? = null
+        setCanvasTimeline(
+            canvasItems = listOf(canvasItem("rect", MediaCanvasType.RECTANGLE, 1_000L, 4_000L)),
+            onAddCanvasTrack = { added = true },
+            onToggleTrackMuted = { mutedTrack = it },
+            onToggleTrackHidden = { hiddenTrack = it },
+            onRequestRenameTrack = { renamedTrack = it },
+            onRequestDeleteTrack = { deletedTrack = it },
+        )
+        fun openCanvasTrackMenu() {
+            compose.onNodeWithTag("nle-track-track-canvas").performTouchInput {
+                swipe(start = center, end = center, durationMillis = 800)
+            }
+            compose.waitForIdle()
+        }
+
+        openCanvasTrackMenu()
+        compose.onNodeWithText("新增画布轨").assertExists().performClick()
+        openCanvasTrackMenu()
+        compose.onNodeWithText("静音轨道").assertExists().performClick()
+        openCanvasTrackMenu()
+        compose.onNodeWithText("隐藏轨道").assertExists().performClick()
+        openCanvasTrackMenu()
+        compose.onNodeWithText("重命名轨道").assertExists().performClick()
+        openCanvasTrackMenu()
+        // Deleting the last canvas track is allowed; empty tracks are never auto-deleted.
+        compose.onNodeWithText("删除轨道").assertIsEnabled().performClick()
+
+        compose.runOnIdle {
+            assertTrue("新增画布轨 should call the add action", added)
+            assertEquals("track-canvas", mutedTrack)
+            assertEquals("track-canvas", hiddenTrack)
+            assertEquals("track-canvas", renamedTrack)
+            assertEquals("track-canvas", deletedTrack)
+        }
+    }
+
+    @Test
+    fun videoTrackMenuOffersAddingACanvasTrack() {
+        var added = false
+        setCanvasTimeline(
+            canvasItems = listOf(canvasItem("rect", MediaCanvasType.RECTANGLE, 1_000L, 4_000L)),
+            onAddCanvasTrack = { added = true },
+        )
+
+        compose.onNodeWithTag("nle-track-track-video").performTouchInput {
+            swipe(start = center, end = center, durationMillis = 800)
+        }
+        compose.onNodeWithText("新增画布轨").assertExists().performClick()
+
+        compose.runOnIdle { assertTrue(added) }
+    }
+
+    @Test
+    fun clipKeyframesRenderMarkerOverlay() {
+        setTimeline(
+            pixelsPerMs = 0.02f,
+            clips = listOf(
+                nleClip(
+                    id = "clip-k",
+                    startMs = 0L,
+                    durationMs = 4_000L,
+                    keyframes = listOf(
+                        NleClipKeyframe(500L, NleTransform()),
+                        NleClipKeyframe(2_000L, NleTransform()),
+                    ),
+                ),
+            ),
+            selectedClipIds = setOf("clip-k"),
+        )
+
+        compose.onNodeWithTag("nle-clip-keyframes-clip-k").assertExists()
+    }
+
+    @Test
+    fun canvasKeyframesRenderMarkerOverlay() {
+        setCanvasTimeline(
+            canvasItems = listOf(
+                canvasItem(
+                    id = "rect",
+                    type = MediaCanvasType.RECTANGLE,
+                    startMs = 1_000L,
+                    endMs = 4_000L,
+                    keyframes = listOf(NleCanvasKeyframe(500L, NleTransform())),
+                ),
+            ),
+        )
+
+        compose.onNodeWithTag("nle-canvas-keyframes-rect").assertExists()
+    }
+
+    @Test
+    fun unlinkMenuIsDisabledForUnlinkedSelection() {
+        setTimeline(selectedClipIds = setOf("clip-source"), pixelsPerMs = 0.02f)
+
+        compose.onNodeWithTag("nle-clip-clip-source").performTouchInput {
+            swipe(start = center, end = center, durationMillis = 800)
+        }
+
+        compose.onNodeWithText("取消链接").assertIsNotEnabled()
+    }
+
+    @Test
+    fun unlinkMenuIsEnabledForLinkedGroup() {
+        setTimeline(
+            pixelsPerMs = 0.02f,
+            withAudioTrack = true,
+            clips = listOf(
+                nleClip(
+                    "clip-v",
+                    0L,
+                    4_000L,
+                    trackId = "track-video",
+                    linkGroupId = "link-1",
+                ),
+                nleClip(
+                    "clip-a",
+                    0L,
+                    4_000L,
+                    trackId = "track-audio",
+                    audio = true,
+                    linkGroupId = "link-1",
+                ),
+            ),
+            selectedClipIds = setOf("clip-v"),
+        )
+
+        compose.onNodeWithTag("nle-clip-clip-v").performTouchInput {
+            swipe(start = center, end = center, durationMillis = 800)
+        }
+
+        compose.onNodeWithText("取消链接").assertIsEnabled()
     }
 
     @Test
@@ -474,15 +868,21 @@ class NleTimelineUiTest {
     private fun setTimeline(
         onSeek: (Long) -> Unit = {},
         onMoveClips: (Set<String>, String, Long, String?) -> Unit = { _, _, _, _ -> },
+        onTrimClipStart: (String, Long) -> Unit = { _, _ -> },
+        onTrimClipEnd: (String, Long) -> Unit = { _, _ -> },
         onSelectClip: (String) -> Unit = {},
+        onAddCanvasTrack: () -> Unit = {},
         playheadMs: Long = 0L,
         pixelsPerMs: Float = 0.02f,
+        snappingEnabled: Boolean = false,
         useUnitDensity: Boolean = false,
         selectedClipIds: Set<String>? = null,
+        clips: List<NleClip>? = null,
         initialCenterMs: Long = 0L,
         restoreCenter: Boolean = false,
         onCenterChanged: (Long) -> Unit = {},
         twoVideoTracks: Boolean = false,
+        withAudioTrack: Boolean = false,
     ) {
         val source = NleMediaSource(
             id = "source",
@@ -496,21 +896,30 @@ class NleTimelineUiTest {
             hasAudio = false,
         )
         val baseProject = nleProjectForSource(source)
-        val project = if (twoVideoTracks) {
-            baseProject.copy(
-                tracks = baseProject.tracks + NleTrack(
+        val extraTracks = buildList {
+            if (twoVideoTracks) add(
+                NleTrack(
                     id = "track-video-2",
                     type = NleTrackType.VIDEO,
                     name = "Video 2",
                 ),
             )
-        } else {
-            baseProject
+            if (withAudioTrack) add(
+                NleTrack(
+                    id = "track-audio",
+                    type = NleTrackType.AUDIO,
+                    name = "Audio",
+                ),
+            )
         }
+        val project = baseProject.copy(
+            tracks = baseProject.tracks + extraTracks,
+            clips = clips ?: baseProject.clips,
+        )
         val state = MediaTrimEditorState(
             ready = true,
             project = project,
-            selectedClipIds = selectedClipIds ?: setOf(project.clips.single().id),
+            selectedClipIds = selectedClipIds ?: setOf(project.clips.first().id),
             selectedTrackId = project.tracks.first().id,
             playheadTimelineMs = playheadMs,
             width = 320,
@@ -523,11 +932,14 @@ class NleTimelineUiTest {
                         NleTimeline(
                             state = state,
                             enabled = true,
-                            snappingEnabled = false,
+                            snappingEnabled = snappingEnabled,
                             pixelsPerMs = pixelsPerMs,
                             actions = NleTimelineActions(
                                 onSelectClip = onSelectClip,
                                 onMoveClips = onMoveClips,
+                                onTrimClipStart = onTrimClipStart,
+                                onTrimClipEnd = onTrimClipEnd,
+                                onAddCanvasTrack = onAddCanvasTrack,
                                 onSeek = onSeek,
                             ),
                             restore = NleTimelineRestore(
@@ -549,9 +961,34 @@ class NleTimelineUiTest {
         }
     }
 
+    private fun nleClip(
+        id: String,
+        startMs: Long,
+        durationMs: Long,
+        trackId: String = "track-video",
+        audio: Boolean = false,
+        linkGroupId: String? = null,
+        keyframes: List<NleClipKeyframe> = emptyList(),
+    ) = NleClip(
+        id = id,
+        sourceId = "source",
+        trackId = trackId,
+        timelineStartMs = startMs,
+        sourceStartMs = 0L,
+        sourceEndMs = durationMs,
+        videoEnabled = !audio,
+        audioEnabled = audio,
+        linkGroupId = linkGroupId,
+        keyframes = keyframes,
+    )
+
     private fun setCanvasTimeline(
         canvasItems: List<MediaCanvasItem>,
+        canvasTracks: List<NleTrack> = listOf(
+            NleTrack("track-canvas", NleTrackType.CANVAS, "画布"),
+        ),
         selectedCanvasItemId: String? = null,
+        selectedTrackId: String? = canvasTracks.firstOrNull()?.id,
         onSelectClip: (String) -> Unit = {},
         onSelectCanvasItem: (String) -> Unit = {},
         onSeek: (Long) -> Unit = {},
@@ -562,7 +999,11 @@ class NleTimelineUiTest {
         onRequestCanvasStylePanel: (String) -> Unit = {},
         onRequestCanvasTextEdit: (String) -> Unit = {},
         onSelectTrack: (String) -> Unit = {},
-        onSelectCanvasTrack: () -> Unit = {},
+        onAddCanvasTrack: () -> Unit = {},
+        onToggleTrackMuted: (String) -> Unit = {},
+        onToggleTrackHidden: (String) -> Unit = {},
+        onRequestRenameTrack: (String) -> Unit = {},
+        onRequestDeleteTrack: (String) -> Unit = {},
     ) {
         val source = NleMediaSource(
             id = "source",
@@ -575,15 +1016,24 @@ class NleTimelineUiTest {
             hasVideo = true,
             hasAudio = true,
         )
-        val project = nleProjectForSourceWithAudio(source).copy(canvasItems = canvasItems)
+        val defaultCanvasTrackId = canvasTracks.firstOrNull()?.id
+        val normalizedItems = canvasItems.map { item ->
+            if (item.trackId == null) item.copy(trackId = defaultCanvasTrackId) else item
+        }
+        val baseProject = nleProjectForSourceWithAudio(source)
+        val project = baseProject.copy(
+            tracks = baseProject.tracks + canvasTracks,
+            canvasItems = normalizedItems,
+        )
         val state = MediaTrimEditorState(
             ready = true,
             project = project,
             editorMode = NleEditorMode.CANVAS,
             selectedCanvasItemId = selectedCanvasItemId,
+            selectedTrackId = selectedTrackId,
             width = 320,
             height = 180,
-            canvasItems = canvasItems,
+            canvasItems = normalizedItems,
         )
         compose.setContent {
             MaterialTheme {
@@ -596,7 +1046,11 @@ class NleTimelineUiTest {
                         actions = NleTimelineActions(
                             onSelectClip = onSelectClip,
                             onSelectTrack = onSelectTrack,
-                            onSelectCanvasTrack = onSelectCanvasTrack,
+                            onAddCanvasTrack = onAddCanvasTrack,
+                            onToggleTrackMuted = onToggleTrackMuted,
+                            onToggleTrackHidden = onToggleTrackHidden,
+                            onRequestRenameTrack = onRequestRenameTrack,
+                            onRequestDeleteTrack = onRequestDeleteTrack,
                             onSeek = onSeek,
                             onSelectCanvasItem = onSelectCanvasItem,
                             onMoveCanvasItem = onMoveCanvasItem,
@@ -617,6 +1071,8 @@ class NleTimelineUiTest {
         type: MediaCanvasType,
         startMs: Long,
         endMs: Long,
+        trackId: String? = null,
+        keyframes: List<NleCanvasKeyframe> = emptyList(),
     ) = MediaCanvasItem(
         id = id,
         type = type,
@@ -627,5 +1083,7 @@ class NleTimelineUiTest {
         width = 0.4f,
         height = 0.2f,
         text = if (type == MediaCanvasType.TEXT) "Hello" else "",
+        trackId = trackId,
+        keyframes = keyframes,
     )
 }

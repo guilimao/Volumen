@@ -338,6 +338,14 @@ internal object GifFrameExporter {
                             if (item.endMs > frameOutputStartMs && item.endMs < frameOutputEndMs) {
                                 boundaries += item.endMs
                             }
+                            // Canvas keyframes can change geometry inside one GIF source frame;
+                            // split the frame so each piece samples the interpolated geometry.
+                            item.keyframes.forEach { keyframe ->
+                                val keyTimeMs = item.startMs + keyframe.timeMs
+                                if (keyTimeMs > frameOutputStartMs && keyTimeMs < frameOutputEndMs) {
+                                    boundaries += keyTimeMs
+                                }
+                            }
                         }
                         val boundaryList = boundaries.toList()
                         for (index in 0 until boundaryList.lastIndex) {
@@ -376,9 +384,10 @@ internal object GifFrameExporter {
                 } catch (error: IllegalArgumentException) {
                     throw MediaTrimException("无法解码 GIF 帧：${error.message ?: "文件无效"}")
                 }
-                val activeCanvasItems = canvasItems.filter {
-                    it.isActiveAt(selectedFrame.outputStartMs + selectedFrame.durationMillis / 2L)
-                }
+                val pieceTimeMs = selectedFrame.outputStartMs + selectedFrame.durationMillis / 2L
+                val activeCanvasItems = canvasItems
+                    .filter { it.isActiveAt(pieceTimeMs) }
+                    .map { it.resolvedAt(pieceTimeMs) }
                 val renderedBitmap = if (activeCanvasItems.isEmpty()) {
                     bitmap
                 } else {

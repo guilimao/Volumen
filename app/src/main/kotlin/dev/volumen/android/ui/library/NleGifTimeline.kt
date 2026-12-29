@@ -17,6 +17,9 @@ internal fun NleProject.gifTimelineIssue(): String? {
     val videoTracks = tracks.filter { it.type == NleTrackType.VIDEO }
     if (videoTracks.size != 1) return "GIF 时间轴需要且只能有一条视频轨"
     if (tracks.any { it.type == NleTrackType.AUDIO }) return "GIF 时间轴不能包含音频轨"
+    if (tracks.any { track -> track.type == NleTrackType.CANVAS && clips.any { it.trackId == track.id } }) {
+        return "画布轨道不能包含媒体片段"
+    }
     if (clips.isEmpty()) return "GIF 时间轴至少需要一个片段"
     val usedSourceIds = clips.map { it.sourceId }.distinct()
     if (usedSourceIds.size != 1) return "GIF 时间轴只能使用一个源文件"
@@ -88,10 +91,10 @@ internal fun NleProject.normalizeGifProject(): NleProject {
         }
     }
     return copy(
-        tracks = videoTracks,
+        tracks = videoTracks + canvasTracks(),
         clips = normalizedClips,
         canvasItems = normalizedCanvas,
-    )
+    ).ensureCanvasTracks(createIfMissing = false)
 }
 
 /** Free-form drag intent: shift selected clips, then compact into the GIF order. */

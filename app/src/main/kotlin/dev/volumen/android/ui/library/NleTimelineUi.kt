@@ -5,7 +5,6 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -34,7 +33,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Brush
-import androidx.compose.material.icons.filled.DragHandle
 import androidx.compose.material.icons.filled.FitScreen
 import androidx.compose.material.icons.filled.ZoomIn
 import androidx.compose.material3.DropdownMenu
@@ -63,12 +61,15 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.PointerInputScope
-import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -98,8 +99,10 @@ private const val NLE_TIMELINE_COMPACT_RULER_HEIGHT_DP = 24
 private const val NLE_TIMELINE_COMPACT_TRACK_HEIGHT_DP = 48
 private const val NLE_TIMELINE_COMPACT_CLIP_HEIGHT_DP = 40
 private const val NLE_TIMELINE_COMPACT_CANVAS_ITEM_HEIGHT_DP = 36
-private const val NLE_CANVAS_ROW_KEY = "__nle_canvas_layer__"
 private const val NLE_WHEEL_SCROLL_FACTOR = 1.6f
+private const val NLE_WHEEL_HEIGHT_DP = 20
+private const val NLE_WHEEL_COMPACT_HEIGHT_DP = 16
+private const val NLE_SNAP_THRESHOLD_DP = 8f
 
 private val NleVideoClipColor = Color(0xFF65452F)
 private val NleAudioClipColor = Color(0xFF28504A)
@@ -109,8 +112,6 @@ private val NleAudioAccent = Color(0xFF86C9B8)
 private val NleCanvasAccent = Color(0xFFC7A6DD)
 private val NlePlayheadColor = Color(0xFF5FE3FF)
 private val NleDragGuideColor = Color(0xFFFFD54F)
-
-private enum class NleClipDragMode { MOVE, TRIM_START, TRIM_END }
 
 private data class NleClipDraft(
     val clipId: String,
@@ -135,15 +136,14 @@ private data class NleDragSession(
     val pointerDeltaPx: Float = 0f,
     val scrollDeltaPx: Float = 0f,
     val pointerContentY: Float = downContentY,
+    val snapResolution: NleSnapResolution? = null,
 )
 
 private data class NleTimelineRow(
     val key: String,
-    val track: NleTrack? = null,
+    val track: NleTrack,
     val canvas: Boolean = false,
     val canvasItems: List<MediaCanvasItem> = emptyList(),
-    val canvasLaneIndex: Int = 0,
-    val canvasLaneCount: Int = 1,
 )
 
 private data class NleCanvasDraft(
@@ -160,6 +160,7 @@ private data class NleCanvasDragSession(
     val downContentY: Float,
     val pointerDeltaPx: Float = 0f,
     val scrollDeltaPx: Float = 0f,
+    val snapResolution: NleSnapResolution? = null,
 )
 
 private class NleScrollTracker {
@@ -167,6 +168,17 @@ private class NleScrollTracker {
     var viewportWidthPx: Int = 0
     var scrollPx: Float = 0f
     var initialCenterApplied: Boolean = true
+}
+
+/**
+ * Maps pointer positions of a moving node back to root coordinates. Drag gestures attached to a
+ * clip block must not read the node's local coordinates: the block follows the draft, so its own
+ * movement is subtracted from every local delta and the drag advances at half speed / oscillates.
+ */
+private class NleRootCoordinates {
+    var coordinates: LayoutCoordinates? = null
+
+    fun toRoot(position: Offset): Offset = coordinates?.localToRoot(position) ?: position
 }
 
 private data class NleResolvedScroll(
@@ -196,6 +208,7 @@ internal data class NleTimelineActions(
     val onRequestTrimPanel: () -> Unit = {},
     val onAddVideoTrack: () -> Unit = {},
     val onAddAudioTrack: () -> Unit = {},
+    val onAddCanvasTrack: () -> Unit = {},
     val onRequestRenameTrack: (String) -> Unit = {},
     val onRequestDeleteTrack: (String) -> Unit = {},
     val onSplitSelected: () -> Unit = {},
@@ -255,34 +268,26 @@ internal fun NleTimeline(
         return
     }
 
-    val canvasLanes = remember(state.canvasItems) { nleCanvasLanes(state.canvasItems) }
-    val rows = remember(project.tracks, canvasLanes) {
+    val rows = remember(project.tracks, state.canvasItems) {
         val video = project.tracks.filter { it.type == NleTrackType.VIDEO }.map {
             NleTimelineRow(key = it.id, track = it)
         }
         val audio = project.tracks.filter { it.type == NleTrackType.AUDIO }.map {
             NleTimelineRow(key = it.id, track = it)
         }
-        val canvas = if (canvasLanes.isEmpty()) {
-            listOf(
-                NleTimelineRow(
-                    key = NLE_CANVAS_ROW_KEY,
-                    canvas = true,
-                    canvasItems = emptyList(),
-                    canvasLaneIndex = 0,
-                    canvasLaneCount = 1,
-                ),
+        val canvasTracks = project.canvasTracks()
+        val defaultCanvasTrackId = canvasTracks.firstOrNull()?.id
+        val canvas = canvasTracks.map { track ->
+            NleTimelineRow(
+                key = track.id,
+                track = track,
+                canvas = true,
+                // Legacy items without a track id belong to the first canvas track; items on a
+                // muted/hidden canvas track stay visible (dimmed) so they can be edited again.
+                canvasItems = state.canvasItems.filter { item ->
+                    (item.trackId ?: defaultCanvasTrackId) == track.id
+                },
             )
-        } else {
-            canvasLanes.mapIndexed { index, lane ->
-                NleTimelineRow(
-                    key = "$NLE_CANVAS_ROW_KEY-$index",
-                    canvas = true,
-                    canvasItems = lane,
-                    canvasLaneIndex = index,
-                    canvasLaneCount = canvasLanes.size,
-                )
-            }
         }
         video + canvas + audio
     }
@@ -324,6 +329,7 @@ internal fun NleTimeline(
     val dragSession = dragSessionState.value
     val canvasDragSessionState = remember { mutableStateOf<NleCanvasDragSession?>(null) }
     val canvasDragSession = canvasDragSessionState.value
+    val playheadRootCoordinates = remember { NleRootCoordinates() }
     var dragTargetTrackId by remember { mutableStateOf<String?>(null) }
     var menuClipId by remember { mutableStateOf<String?>(null) }
     var menuCanvasItemId by remember { mutableStateOf<String?>(null) }
@@ -336,25 +342,39 @@ internal fun NleTimeline(
         contentDurationMs
     }
 
-    val snapCandidates = remember(project.clips, state.canvasItems, state.playheadTimelineMs) {
-        buildList {
-            add(state.playheadTimelineMs)
-            project.clips.forEach { clip ->
-                add(clip.timelineStartMs)
-                add(clip.timelineEndMs)
-            }
-            state.canvasItems.forEach { item ->
-                add(item.startMs)
-                add(item.endMs)
-            }
-        }
+    val clipSnapCandidates = remember(
+        project.clips,
+        state.playheadTimelineMs,
+        dragSession?.movingClipIds,
+    ) {
+        nleClipSnapCandidates(
+            clips = project.clips,
+            excludedClipIds = dragSession?.movingClipIds.orEmpty(),
+            playheadMs = state.playheadTimelineMs,
+        )
     }
-    val currentSnapCandidates by rememberUpdatedState(snapCandidates)
+    val canvasSnapCandidates = remember(
+        project.clips,
+        state.canvasItems,
+        state.playheadTimelineMs,
+        canvasDragSession?.itemId,
+    ) {
+        nleCanvasSnapCandidates(
+            canvasItems = state.canvasItems,
+            excludedItemId = canvasDragSession?.itemId,
+            clips = project.clips,
+            playheadMs = state.playheadTimelineMs,
+        )
+    }
     val currentOnSeek by rememberUpdatedState(actions.onSeek)
     val currentOnScrubbingChanged by rememberUpdatedState(onScrubbingChanged)
+    val currentProject by rememberUpdatedState(project)
+    val currentCanvasItems by rememberUpdatedState(state.canvasItems)
     val currentContentDurationMs by rememberUpdatedState(contentDurationMs)
+    val currentCanvasMaxEndMs by rememberUpdatedState(canvasMaxEndMs)
     val currentPixelsPerMs by rememberUpdatedState(pixelsPerMs)
     val currentPlayheadMs by rememberUpdatedState(state.playheadTimelineMs)
+    val currentSnappingEnabled by rememberUpdatedState(snappingEnabled)
     val maxScrollPx = (contentWidthPx - viewportWidthPx).coerceAtLeast(0f)
     val initialPixelsPerMs = pixelsPerMs
     val initialScrollPx = scrollOffsetState.value
@@ -402,6 +422,89 @@ internal fun NleTimeline(
         }
     }
 
+    fun dragDeltaMs(pointerDeltaPx: Float, scrollDeltaPx: Float): Long {
+        val pxPerMs = currentPixelsPerMs
+        if (pxPerMs <= 0f) return 0L
+        return ((pointerDeltaPx + scrollDeltaPx) / density.density / pxPerMs).roundToLong()
+    }
+
+    fun snapThresholdMs(): Float {
+        val pxPerMs = currentPixelsPerMs
+        return if (currentSnappingEnabled && pxPerMs > 0f) {
+            NLE_SNAP_THRESHOLD_DP / pxPerMs
+        } else {
+            0f
+        }
+    }
+
+    fun clipSnapCandidatesFor(movingClipIds: Set<String>): List<Long> =
+        nleClipSnapCandidates(currentProject.clips, movingClipIds, currentPlayheadMs)
+
+    fun canvasSnapCandidatesFor(itemId: String): List<Long> =
+        nleCanvasSnapCandidates(
+            canvasItems = currentCanvasItems,
+            excludedItemId = itemId,
+            clips = currentProject.clips,
+            playheadMs = currentPlayheadMs,
+        )
+
+    /**
+     * Applies pointer/auto-scroll deltas and resolves the sticky snap target for this frame.
+     * Storing the resolution in the session keeps composition free of side effects and makes the
+     * committed position identical to the last previewed one.
+     */
+    fun resolveClipDragSession(
+        session: NleDragSession,
+        pointerDeltaPx: Float = session.pointerDeltaPx,
+        scrollDeltaPx: Float = session.scrollDeltaPx,
+        pointerContentY: Float = session.pointerContentY,
+    ): NleDragSession {
+        val updated = session.copy(
+            pointerDeltaPx = pointerDeltaPx,
+            scrollDeltaPx = scrollDeltaPx,
+            pointerContentY = pointerContentY,
+        )
+        if (!currentSnappingEnabled || currentPixelsPerMs <= 0f) {
+            return updated.copy(snapResolution = null)
+        }
+        val clip = currentProject.clip(session.clipId)
+            ?: return updated.copy(snapResolution = null)
+        val resolution = resolveNleClipDragSnap(
+            clip = clip,
+            mode = session.mode,
+            deltaMs = dragDeltaMs(pointerDeltaPx, scrollDeltaPx),
+            sourceDurationMs = currentProject.source(clip.sourceId)?.durationMs,
+            contentDurationMs = currentContentDurationMs,
+            candidates = clipSnapCandidatesFor(session.movingClipIds),
+            thresholdMs = snapThresholdMs(),
+            previous = session.snapResolution,
+        )
+        return updated.copy(snapResolution = resolution)
+    }
+
+    fun resolveCanvasDragSession(
+        session: NleCanvasDragSession,
+        pointerDeltaPx: Float = session.pointerDeltaPx,
+        scrollDeltaPx: Float = session.scrollDeltaPx,
+    ): NleCanvasDragSession {
+        val updated = session.copy(pointerDeltaPx = pointerDeltaPx, scrollDeltaPx = scrollDeltaPx)
+        if (!currentSnappingEnabled || currentPixelsPerMs <= 0f) {
+            return updated.copy(snapResolution = null)
+        }
+        val item = currentCanvasItems.firstOrNull { it.id == session.itemId }
+            ?: return updated.copy(snapResolution = null)
+        val resolution = resolveNleCanvasDragSnap(
+            item = item,
+            mode = session.mode,
+            deltaMs = dragDeltaMs(pointerDeltaPx, scrollDeltaPx),
+            contentDurationMs = currentCanvasMaxEndMs,
+            candidates = canvasSnapCandidatesFor(session.itemId),
+            thresholdMs = snapThresholdMs(),
+            previous = session.snapResolution,
+        )
+        return updated.copy(snapResolution = resolution)
+    }
+
     LaunchedEffect(project.clips) {
         val session = dragSessionState.value ?: return@LaunchedEffect
         if (project.clip(session.clipId) == null) {
@@ -436,7 +539,8 @@ internal fun NleTimeline(
                     val consumed = target - scrollOffsetState.value
                     if (consumed != 0f) {
                         scrollOffsetState.value = target
-                        dragSessionState.value = session.copy(
+                        dragSessionState.value = resolveClipDragSession(
+                            session = session,
                             scrollDeltaPx = session.scrollDeltaPx + consumed,
                         )
                     }
@@ -472,7 +576,8 @@ internal fun NleTimeline(
                     val consumed = target - scrollOffsetState.value
                     if (consumed != 0f) {
                         scrollOffsetState.value = target
-                        canvasDragSessionState.value = session.copy(
+                        canvasDragSessionState.value = resolveCanvasDragSession(
+                            session = session,
                             scrollDeltaPx = session.scrollDeltaPx + consumed,
                         )
                     }
@@ -483,22 +588,24 @@ internal fun NleTimeline(
     }
 
     fun primaryDraftFor(session: NleDragSession): NleClipDraft? {
-        val clip = project.clip(session.clipId) ?: return null
-        val deltaMs = ((session.pointerDeltaPx + session.scrollDeltaPx) /
-            density.density / pixelsPerMs).roundToLong()
+        val clip = currentProject.clip(session.clipId) ?: return null
+        val deltaMs = dragDeltaMs(session.pointerDeltaPx, session.scrollDeltaPx)
+        val candidates = clipSnapCandidatesFor(session.movingClipIds)
+        val resolution = session.snapResolution?.takeIf {
+            currentSnappingEnabled && it.targetMs in candidates
+        }
         return previewClipDraft(
             clip = clip,
             mode = session.mode,
             deltaMs = deltaMs,
-            sourceDurationMs = project.source(clip.sourceId)?.durationMs,
-            contentDurationMs = contentDurationMs,
-            snapCandidates = if (snappingEnabled) currentSnapCandidates else emptyList(),
-            snapThresholdMs = if (snappingEnabled) 8f / pixelsPerMs else 0f,
+            sourceDurationMs = currentProject.source(clip.sourceId)?.durationMs,
+            contentDurationMs = currentContentDurationMs,
+            snapResolution = resolution,
         )
     }
 
     fun draftsFor(session: NleDragSession): Map<String, NleClipDraft> {
-        val primary = project.clip(session.clipId) ?: return emptyMap()
+        val primary = currentProject.clip(session.clipId) ?: return emptyMap()
         val primaryDraft = primaryDraftFor(session) ?: return emptyMap()
         val deltaMs = when (session.mode) {
             NleClipDragMode.MOVE,
@@ -506,7 +613,7 @@ internal fun NleTimeline(
             -> primaryDraft.startMs - primary.timelineStartMs
             NleClipDragMode.TRIM_END -> primaryDraft.endMs - primary.timelineEndMs
         }
-        return project.clips
+        return currentProject.clips
             .filter { it.id in session.movingClipIds }
             .associate { clip ->
                 if (clip.id == primary.id) {
@@ -515,7 +622,7 @@ internal fun NleTimeline(
                     val draft = when (session.mode) {
                         NleClipDragMode.MOVE -> {
                             val start = (clip.timelineStartMs + deltaMs)
-                                .coerceIn(0L, contentDurationMs)
+                                .coerceIn(0L, currentContentDurationMs)
                             NleClipDraft(clip.id, session.mode, start, start + clip.outputDurationMs)
                         }
                         NleClipDragMode.TRIM_START -> {
@@ -539,29 +646,33 @@ internal fun NleTimeline(
     }
 
     fun primaryCanvasDraftFor(session: NleCanvasDragSession): NleCanvasDraft? {
-        val item = state.canvasItems.firstOrNull { it.id == session.itemId } ?: return null
-        val deltaMs = ((session.pointerDeltaPx + session.scrollDeltaPx) /
-            density.density / pixelsPerMs).roundToLong()
+        val item = currentCanvasItems.firstOrNull { it.id == session.itemId } ?: return null
+        val deltaMs = dragDeltaMs(session.pointerDeltaPx, session.scrollDeltaPx)
+        val candidates = canvasSnapCandidatesFor(session.itemId)
+        val resolution = session.snapResolution?.takeIf {
+            currentSnappingEnabled && it.targetMs in candidates
+        }
         return previewCanvasDraft(
             item = item,
             mode = session.mode,
             deltaMs = deltaMs,
-            contentDurationMs = canvasMaxEndMs,
-            snapCandidates = if (snappingEnabled) currentSnapCandidates else emptyList(),
-            snapThresholdMs = if (snappingEnabled) 8f / pixelsPerMs else 0f,
+            contentDurationMs = currentCanvasMaxEndMs,
+            snapResolution = resolution,
         )
     }
 
     fun targetTrackAt(contentY: Float, clipId: String): String? {
         val rowIndex = ((contentY - rulerHeightPx) / trackHeightPx).toInt()
         val row = rows.getOrNull(rowIndex) ?: return null
-        val track = row.track ?: return null
+        val track = row.track
+        if (track.type == NleTrackType.CANVAS) return null
         val clip = project.clip(clipId) ?: return null
         if (track.id == clip.trackId) return null
         val source = project.source(clip.sourceId) ?: return null
         val compatible = when (track.type) {
             NleTrackType.VIDEO -> clip.videoEnabled && source.hasVideo
             NleTrackType.AUDIO -> clip.audioEnabled && source.hasAudio
+            NleTrackType.CANVAS -> false
         }
         return if (compatible) track.id else null
     }
@@ -574,7 +685,8 @@ internal fun NleTimeline(
     val selectedGroups = project.selectedClipGroups(state.selectedClipIds)
     val videoTrackCount = project.tracks.count { it.type == NleTrackType.VIDEO }
     val audioTrackCount = project.tracks.count { it.type == NleTrackType.AUDIO }
-    val canUnlink = project.clips.any { it.id in state.selectedClipIds && it.linkGroupId != null }
+    // Unlinking only makes sense when the selection actually contains a linked group of 2+ clips.
+    val canUnlink = selectedGroups.any { it.size > 1 }
     val sortedClips = project.clips.sortedBy { it.timelineStartMs }
     val singleSelectedClip = selectedGroups.singleOrNull()?.singleOrNull()
     val singleSelectedIndex = singleSelectedClip
@@ -626,36 +738,41 @@ internal fun NleTimeline(
         }
     }
 
-    fun playheadDragModifier(): Modifier = Modifier.pointerInput(enabled) {
-        if (!enabled) return@pointerInput
-        awaitEachGesture {
-            val down = awaitFirstDown(requireUnconsumed = true)
-            down.consume()
-            val startMs = currentPlayheadMs
-            val drag = awaitHorizontalTouchSlopOrCancellation(down.id) { change, _ ->
-                change.consume()
-            } ?: return@awaitEachGesture
-            var totalPx = drag.position.x - down.position.x
-            fun positionAt(deltaPx: Float): Long =
-                (startMs + deltaPx / density.density / currentPixelsPerMs)
-                    .roundToLong()
-                    .coerceIn(0L, currentContentDurationMs.coerceAtLeast(1L))
-            currentOnScrubbingChanged(true)
-            currentOnSeek(positionAt(totalPx))
-            var completed = false
-            try {
-                horizontalDrag(drag.id) { change ->
-                    totalPx += change.positionChange().x
-                    currentOnSeek(positionAt(totalPx))
+    fun playheadDragModifier(): Modifier = Modifier
+        .onGloballyPositioned { playheadRootCoordinates.coordinates = it }
+        .pointerInput(enabled) {
+            if (!enabled) return@pointerInput
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = true)
+                down.consume()
+                val startMs = currentPlayheadMs
+                // The handle moves with the playhead it controls, so track the pointer in root
+                // coordinates; local deltas would subtract the handle's own displacement.
+                val downRootX = playheadRootCoordinates.toRoot(down.position).x
+                val drag = awaitHorizontalTouchSlopOrCancellation(down.id) { change, _ ->
                     change.consume()
+                } ?: return@awaitEachGesture
+                var totalPx = playheadRootCoordinates.toRoot(drag.position).x - downRootX
+                fun positionAt(deltaPx: Float): Long =
+                    (startMs + deltaPx / density.density / currentPixelsPerMs)
+                        .roundToLong()
+                        .coerceIn(0L, currentContentDurationMs.coerceAtLeast(1L))
+                currentOnScrubbingChanged(true)
+                currentOnSeek(positionAt(totalPx))
+                var completed = false
+                try {
+                    horizontalDrag(drag.id) { change ->
+                        totalPx = playheadRootCoordinates.toRoot(change.position).x - downRootX
+                        currentOnSeek(positionAt(totalPx))
+                        change.consume()
+                    }
+                    completed = true
+                } finally {
+                    currentOnScrubbingChanged(false)
+                    if (!completed) currentOnSeek(positionAt(totalPx))
                 }
-                completed = true
-            } finally {
-                currentOnScrubbingChanged(false)
-                if (!completed) currentOnSeek(positionAt(totalPx))
             }
         }
-    }
 
     Column(
         modifier = modifier
@@ -740,85 +857,25 @@ internal fun NleTimeline(
                         )
                     }
                     rows.forEach { row ->
-                        if (row.canvas) {
-                            NleCanvasTrackHeader(
-                                itemCount = row.canvasItems.size,
-                                laneIndex = row.canvasLaneIndex,
-                                laneCount = row.canvasLaneCount,
-                                selected = row.canvasItems.any { it.id == state.selectedCanvasItemId },
-                                emphasized = state.editorMode == NleEditorMode.CANVAS,
-                                enabled = enabled,
-                                onSelect = actions.onSelectCanvasTrack,
-                                modifier = Modifier
-                                    .height(trackHeight)
-                                    .testTag("nle-canvas-track-${row.canvasLaneIndex}"),
-                            )
-                        } else {
-                            val track = requireNotNull(row.track)
-                            NleTrackHeader(
+                        val track = row.track
+                        NleTrackHeader(
+                            track = track,
+                            selected = state.selectedTrackId == track.id,
+                            emphasized = row.canvas &&
+                                state.editorMode == NleEditorMode.CANVAS &&
+                                state.selectedTrackId == track.id,
+                            enabled = enabled,
+                            onSelect = { actions.onSelectTrack(track.id) },
+                            onLongPress = { actions.onSelectTrack(track.id) },
+                            menuActions = nleTrackMenuActions(
                                 track = track,
-                                selected = state.selectedTrackId == track.id,
-                                emphasized = false,
-                                enabled = enabled,
-                                onSelect = { actions.onSelectTrack(track.id) },
-                                onLongPress = { actions.onSelectTrack(track.id) },
-                                menuActions = buildList {
-                                    if (isGif) {
-                                        add(
-                                            NleMenuAction(
-                                                label = "重命名轨道",
-                                                onClick = { actions.onRequestRenameTrack(track.id) },
-                                            ),
-                                        )
-                                    } else {
-                                        add(
-                                            NleMenuAction(
-                                                label = "新增视频轨",
-                                                enabled = videoTrackCount < NLE_MAX_TRACKS_PER_TYPE,
-                                                onClick = actions.onAddVideoTrack,
-                                            ),
-                                        )
-                                        add(
-                                            NleMenuAction(
-                                                label = "新增音频轨",
-                                                enabled = audioTrackCount < NLE_MAX_TRACKS_PER_TYPE,
-                                                onClick = actions.onAddAudioTrack,
-                                            ),
-                                        )
-                                        add(
-                                            NleMenuAction(
-                                                label = if (track.muted) "取消静音轨道" else "静音轨道",
-                                                onClick = { actions.onToggleTrackMuted(track.id) },
-                                            ),
-                                        )
-                                        if (track.type == NleTrackType.VIDEO) {
-                                            add(
-                                                NleMenuAction(
-                                                    label = if (track.hidden) "显示轨道" else "隐藏轨道",
-                                                    onClick = { actions.onToggleTrackHidden(track.id) },
-                                                ),
-                                            )
-                                        }
-                                        add(
-                                            NleMenuAction(
-                                                label = "重命名轨道",
-                                                onClick = { actions.onRequestRenameTrack(track.id) },
-                                            ),
-                                        )
-                                        add(
-                                            NleMenuAction(
-                                                label = "删除轨道",
-                                                enabled = !(track.type == NleTrackType.VIDEO &&
-                                                    videoTrackCount <= 1),
-                                                destructive = true,
-                                                onClick = { actions.onRequestDeleteTrack(track.id) },
-                                            ),
-                                        )
-                                    }
-                                },
-                                modifier = Modifier.height(trackHeight),
-                            )
-                        }
+                                isGif = isGif,
+                                videoTrackCount = videoTrackCount,
+                                audioTrackCount = audioTrackCount,
+                                actions = actions,
+                            ),
+                            modifier = Modifier.height(trackHeight),
+                        )
                     }
                 }
 
@@ -852,12 +909,15 @@ internal fun NleTimeline(
                         }
                         rows.forEachIndexed { rowIndex, row ->
                             if (row.canvas) {
+                                val track = row.track
                                 NleCanvasTrackRow(
+                                    track = track,
                                     items = row.canvasItems,
                                     selectedItemId = state.selectedCanvasItemId,
                                     drafts = canvasDrafts,
                                     menuItemId = menuCanvasItemId,
                                     enabled = canvasEnabled,
+                                    dimmed = track.muted || track.hidden,
                                     emphasized = state.editorMode == NleEditorMode.CANVAS,
                                     pixelsPerMs = pixelsPerMs,
                                     rowIndex = rowIndex,
@@ -909,17 +969,20 @@ internal fun NleTimeline(
                                             actions.onSelectCanvasItem(itemId)
                                         }
                                         menuCanvasItemId = null
-                                        canvasDragSessionState.value = NleCanvasDragSession(
-                                            itemId = item.id,
-                                            mode = mode,
-                                            downContentX = downContentX,
-                                            downContentY = downContentY,
+                                        canvasDragSessionState.value = resolveCanvasDragSession(
+                                            NleCanvasDragSession(
+                                                itemId = item.id,
+                                                mode = mode,
+                                                downContentX = downContentX,
+                                                downContentY = downContentY,
+                                            ),
                                         )
                                     },
                                     onDragMove = { totalDelta ->
                                         val session = canvasDragSessionState.value
                                         if (session != null) {
-                                            canvasDragSessionState.value = session.copy(
+                                            canvasDragSessionState.value = resolveCanvasDragSession(
+                                                session,
                                                 pointerDeltaPx = totalDelta.x,
                                             )
                                         }
@@ -927,7 +990,8 @@ internal fun NleTimeline(
                                     onDragEnd = { totalDelta ->
                                         val session = canvasDragSessionState.value
                                         if (session == null) return@NleCanvasTrackRow
-                                        val finalSession = session.copy(
+                                        val finalSession = resolveCanvasDragSession(
+                                            session,
                                             pointerDeltaPx = totalDelta.x,
                                         )
                                         val draft = primaryCanvasDraftFor(finalSession)
@@ -952,10 +1016,10 @@ internal fun NleTimeline(
                                     onDragCancel = { canvasDragSessionState.value = null },
                                     modifier = Modifier
                                         .height(trackHeight)
-                                        .testTag("nle-canvas-row-${row.canvasLaneIndex}"),
+                                        .testTag("nle-canvas-row-${track.id}"),
                                 )
                             } else {
-                                val track = requireNotNull(row.track)
+                                val track = row.track
                                 NleClipTrackRow(
                                     track = track,
                                     clips = project.clips.filter { it.trackId == track.id },
@@ -1002,12 +1066,14 @@ internal fun NleTimeline(
                                             else ->
                                                 project.expandClipSelection(setOf(clipId))
                                         }
-                                        dragSessionState.value = NleDragSession(
-                                            clipId = clip.id,
-                                            mode = mode,
-                                            movingClipIds = movingIds,
-                                            downContentX = downContentX,
-                                            downContentY = downContentY,
+                                        dragSessionState.value = resolveClipDragSession(
+                                            NleDragSession(
+                                                clipId = clip.id,
+                                                mode = mode,
+                                                movingClipIds = movingIds,
+                                                downContentX = downContentX,
+                                                downContentY = downContentY,
+                                            ),
                                         )
                                         dragTargetTrackId = null
                                     },
@@ -1016,7 +1082,8 @@ internal fun NleTimeline(
                                         if (session == null) {
                                             dragTargetTrackId = null
                                         } else {
-                                            val updated = session.copy(
+                                            val updated = resolveClipDragSession(
+                                                session,
                                                 pointerDeltaPx = totalDelta.x,
                                                 pointerContentY = session.downContentY + totalDelta.y,
                                             )
@@ -1034,7 +1101,8 @@ internal fun NleTimeline(
                                             dragTargetTrackId = null
                                             return@NleClipTrackRow
                                         }
-                                        val finalSession = session.copy(
+                                        val finalSession = resolveClipDragSession(
+                                            session,
                                             pointerDeltaPx = totalDelta.x,
                                             pointerContentY = session.downContentY + totalDelta.y,
                                         )
@@ -1053,7 +1121,7 @@ internal fun NleTimeline(
                                             when (session.mode) {
                                                 NleClipDragMode.MOVE -> {
                                                     val deltaMs = primaryDraft.startMs -
-                                                        (project.clip(session.clipId)
+                                                        (currentProject.clip(session.clipId)
                                                             ?.timelineStartMs ?: 0L)
                                                     if (deltaMs != 0L || targetTrack != null) {
                                                         actions.onMoveClips(
@@ -1087,24 +1155,34 @@ internal fun NleTimeline(
 
                     if (rows.isNotEmpty()) {
                         val isItemDragging = dragSession != null || canvasDragSession != null
+                        val clipGuideResolution = dragSession?.snapResolution?.takeIf {
+                            snappingEnabled && it.targetMs in clipSnapCandidates
+                        }
+                        val canvasGuideResolution = canvasDragSession?.snapResolution?.takeIf {
+                            snappingEnabled && it.targetMs in canvasSnapCandidates
+                        }
                         val dragGuideX = when {
-                            dragSession != null -> (
-                                dragSession.downContentX + dragSession.pointerDeltaPx +
+                            dragSession != null -> {
+                                val pointerX = dragSession.downContentX +
+                                    dragSession.pointerDeltaPx +
                                     dragSession.scrollDeltaPx -
                                     scrollOffsetPx
-                                )
-                            canvasDragSession != null -> (
-                                canvasDragSession.downContentX + canvasDragSession.pointerDeltaPx +
+                                clipGuideResolution?.let {
+                                    it.targetMs * pixelsPerMs * density.density - scrollOffsetPx
+                                } ?: pointerX
+                            }
+                            canvasDragSession != null -> {
+                                val pointerX = canvasDragSession.downContentX +
+                                    canvasDragSession.pointerDeltaPx +
                                     canvasDragSession.scrollDeltaPx -
                                     scrollOffsetPx
-                                )
+                                canvasGuideResolution?.let {
+                                    it.targetMs * pixelsPerMs * density.density - scrollOffsetPx
+                                } ?: pointerX
+                            }
                             else -> null
                         }
-                        if (
-                            dragGuideX != null &&
-                            dragGuideX >= 0f &&
-                            dragGuideX <= viewportWidthPx.toFloat()
-                        ) {
+                        if (dragGuideX != null && viewportWidthPx > 0) {
                             Canvas(
                                 modifier = Modifier
                                     .matchParentSize()
@@ -1312,6 +1390,120 @@ private fun NleDragGhost(
     }
 }
 
+/**
+ * Track header menu. Canvas tracks can always be added/renamed/deleted (including the last
+ * canvas track, and empty tracks are never removed automatically). Mute/hide are disabled in GIF
+ * mode because the GIF project model ignores those flags, while GIF video tracks keep their
+ * rename/add-canvas actions.
+ */
+private fun nleTrackMenuActions(
+    track: NleTrack,
+    isGif: Boolean,
+    videoTrackCount: Int,
+    audioTrackCount: Int,
+    actions: NleTimelineActions,
+): List<NleMenuAction> = buildList {
+    if (track.type == NleTrackType.CANVAS) {
+        add(
+            NleMenuAction(
+                label = "新增画布轨",
+                onClick = actions.onAddCanvasTrack,
+            ),
+        )
+        add(
+            NleMenuAction(
+                label = if (track.muted) "取消静音轨道" else "静音轨道",
+                enabled = !isGif,
+                onClick = { actions.onToggleTrackMuted(track.id) },
+            ),
+        )
+        add(
+            NleMenuAction(
+                label = if (track.hidden) "显示轨道" else "隐藏轨道",
+                enabled = !isGif,
+                onClick = { actions.onToggleTrackHidden(track.id) },
+            ),
+        )
+        add(
+            NleMenuAction(
+                label = "重命名轨道",
+                onClick = { actions.onRequestRenameTrack(track.id) },
+            ),
+        )
+        add(
+            NleMenuAction(
+                label = "删除轨道",
+                destructive = true,
+                onClick = { actions.onRequestDeleteTrack(track.id) },
+            ),
+        )
+        return@buildList
+    }
+    if (isGif) {
+        add(
+            NleMenuAction(
+                label = "重命名轨道",
+                onClick = { actions.onRequestRenameTrack(track.id) },
+            ),
+        )
+        add(
+            NleMenuAction(
+                label = "新增画布轨",
+                onClick = actions.onAddCanvasTrack,
+            ),
+        )
+        return@buildList
+    }
+    add(
+        NleMenuAction(
+            label = "新增视频轨",
+            enabled = videoTrackCount < NLE_MAX_TRACKS_PER_TYPE,
+            onClick = actions.onAddVideoTrack,
+        ),
+    )
+    add(
+        NleMenuAction(
+            label = "新增音频轨",
+            enabled = audioTrackCount < NLE_MAX_TRACKS_PER_TYPE,
+            onClick = actions.onAddAudioTrack,
+        ),
+    )
+    add(
+        NleMenuAction(
+            label = "新增画布轨",
+            onClick = actions.onAddCanvasTrack,
+        ),
+    )
+    add(
+        NleMenuAction(
+            label = if (track.muted) "取消静音轨道" else "静音轨道",
+            onClick = { actions.onToggleTrackMuted(track.id) },
+        ),
+    )
+    if (track.type == NleTrackType.VIDEO) {
+        add(
+            NleMenuAction(
+                label = if (track.hidden) "显示轨道" else "隐藏轨道",
+                onClick = { actions.onToggleTrackHidden(track.id) },
+            ),
+        )
+    }
+    add(
+        NleMenuAction(
+            label = "重命名轨道",
+            onClick = { actions.onRequestRenameTrack(track.id) },
+        ),
+    )
+    add(
+        NleMenuAction(
+            label = "删除轨道",
+            enabled = !(track.type == NleTrackType.VIDEO && videoTrackCount <= 1),
+            destructive = true,
+            onClick = { actions.onRequestDeleteTrack(track.id) },
+        ),
+    )
+}
+
 private fun nleClipMenuActions(
     isGif: Boolean,
     canSplitSelected: Boolean,
@@ -1408,12 +1600,13 @@ private fun NleTimelineWheel(
     val density = LocalDensity.current
     val canScroll = enabled && maxScrollPx > 0.5f
     val currentOnScrollBy by rememberUpdatedState(onScrollBy)
-    val wheelShape = RoundedCornerShape(16.dp)
+    val wheelHeight = (if (compact) NLE_WHEEL_COMPACT_HEIGHT_DP else NLE_WHEEL_HEIGHT_DP).dp
+    val wheelShape = RoundedCornerShape(50)
     val tickColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(if (compact) 28.dp else 32.dp)
+            .height(wheelHeight)
             .clip(wheelShape)
             .background(MaterialTheme.colorScheme.surfaceContainerHigh)
             .border(
@@ -1432,13 +1625,14 @@ private fun NleTimelineWheel(
             }
             .testTag("nle-timeline-wheel")
             .semantics { contentDescription = "时间轴滚轮" },
-        contentAlignment = Alignment.Center,
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
             val gap = with(density) { 10.dp.toPx() }
-            val tickHeight = size.height * 0.38f
-            val shift = (scrollOffsetPx * 0.06f) % gap
-            var x = -gap + shift
+            val tickHeight = size.height * 0.42f
+            // The texture moves left with the finger (one tick gap per finger travel gap) so the
+            // wheel visibly follows the drag instead of only nudging with the scroll offset.
+            val shift = nleWheelTickShiftPx(scrollOffsetPx, gap)
+            var x = shift
             while (x < size.width + gap) {
                 drawLine(
                     color = tickColor,
@@ -1449,27 +1643,14 @@ private fun NleTimelineWheel(
                 x += gap
             }
         }
-        Row(
-            modifier = Modifier
-                .clip(RoundedCornerShape(12.dp))
-                .background(MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.94f))
-                .padding(horizontal = 10.dp, vertical = 3.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(
-                Icons.Default.DragHandle,
-                contentDescription = null,
-                modifier = Modifier.size(16.dp),
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Text(
-                if (canScroll) "滑动时间轴" else "时间轴已适配",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
     }
+}
+
+/** Horizontal offset of the wheel's tick pattern for a given timeline scroll position. */
+internal fun nleWheelTickShiftPx(scrollOffsetPx: Float, gapPx: Float): Float {
+    if (gapPx <= 0f) return 0f
+    val fingerTravelPx = scrollOffsetPx / NLE_WHEEL_SCROLL_FACTOR
+    return -(fingerTravelPx % gapPx)
 }
 
 @Composable
@@ -1603,6 +1784,7 @@ private fun NleTrackHeader(
     val accent = when (track.type) {
         NleTrackType.VIDEO -> NleVideoAccent
         NleTrackType.AUDIO -> NleAudioAccent
+        NleTrackType.CANVAS -> NleCanvasAccent
     }
     val background = when {
         emphasized -> MaterialTheme.colorScheme.primaryContainer
@@ -1630,6 +1812,14 @@ private fun NleTrackHeader(
             .padding(horizontal = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        if (track.type == NleTrackType.CANVAS) {
+            Icon(
+                Icons.Default.Brush,
+                contentDescription = null,
+                tint = accent,
+                modifier = Modifier.size(16.dp),
+            )
+        }
         Column(
             modifier = Modifier.weight(1f).padding(start = 5.dp),
             horizontalAlignment = Alignment.Start,
@@ -1645,7 +1835,11 @@ private fun NleTrackHeader(
                 if (track.muted) add("静音")
                 if (track.hidden) add("隐藏")
             }
-            val typeLabel = if (track.type == NleTrackType.VIDEO) "视频" else "音频"
+            val typeLabel = when (track.type) {
+                NleTrackType.VIDEO -> "视频"
+                NleTrackType.AUDIO -> "音频"
+                NleTrackType.CANVAS -> "画布"
+            }
             Text(
                 if (status.isEmpty()) typeLabel else "$typeLabel · ${status.joinToString("/")}",
                 style = MaterialTheme.typography.labelSmall,
@@ -1669,54 +1863,6 @@ private fun NleTrackHeader(
                     },
                 )
             }
-        }
-    }
-}
-
-@Composable
-private fun NleCanvasTrackHeader(
-    itemCount: Int,
-    laneIndex: Int,
-    laneCount: Int,
-    selected: Boolean,
-    emphasized: Boolean,
-    enabled: Boolean,
-    onSelect: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .alpha(if (enabled) 1f else 0.55f)
-            .clickable(enabled = enabled, onClick = onSelect)
-            .background(
-                if (emphasized) MaterialTheme.colorScheme.primaryContainer
-                else MaterialTheme.colorScheme.surfaceContainerHigh,
-            )
-            .border(
-                width = if (selected || emphasized) 1.5.dp else 0.5.dp,
-                color = if (selected || emphasized) NleCanvasAccent else MaterialTheme.colorScheme.outlineVariant,
-            )
-            .padding(horizontal = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Icon(
-            Icons.Default.Brush,
-            contentDescription = null,
-            tint = NleCanvasAccent,
-            modifier = Modifier.size(18.dp),
-        )
-        Column(modifier = Modifier.weight(1f).padding(start = 5.dp)) {
-            Text(
-                if (laneCount > 1) "画布 ${laneIndex + 1}" else "画布",
-                style = MaterialTheme.typography.labelSmall,
-                maxLines = 1,
-            )
-            Text(
-                "$itemCount 层",
-                style = MaterialTheme.typography.labelSmall,
-                color = NleCanvasAccent,
-            )
         }
     }
 }
@@ -1912,40 +2058,44 @@ private fun BoxScope.NleClipBlock(
     val currentEndVisible by rememberUpdatedState(endVisible)
     val currentHandleWidthPx by rememberUpdatedState(handleWidthPx)
     val currentBlockWidthPx by rememberUpdatedState(blockWidthPx)
+    val rootCoordinates = remember { NleRootCoordinates() }
 
-    fun itemGestureModifier(): Modifier = Modifier.pointerInput(
-        clip.id,
-        enabled,
-        pixelsPerMs,
-        clip.timelineStartMs,
-        clip.timelineEndMs,
-        rowIndex,
-    ) {
-        if (!enabled) return@pointerInput
-        detectNleItemGestures(
-            onTap = { currentOnTap() },
-            onLongPress = { currentOnLongPress() },
-            onDragStart = { down, initialDelta ->
-                val mode = resolveNleItemDragMode(
-                    down = down,
-                    initialDelta = initialDelta,
-                    selected = currentSelected,
-                    startVisible = currentStartVisible,
-                    endVisible = currentEndVisible,
-                    handleWidthPx = currentHandleWidthPx,
-                    blockWidthPx = currentBlockWidthPx,
-                )
-                currentOnDragStart(
-                    mode,
-                    currentContentStartPx + down.x,
-                    currentContentTopPx + down.y,
-                )
-            },
-            onDrag = { currentOnDragMove(it) },
-            onDragEnd = { currentOnDragEnd(it) },
-            onDragCancel = { currentOnDragCancel() },
-        )
-    }
+    fun itemGestureModifier(): Modifier = Modifier
+        .onGloballyPositioned { rootCoordinates.coordinates = it }
+        .pointerInput(
+            clip.id,
+            enabled,
+            pixelsPerMs,
+            clip.timelineStartMs,
+            clip.timelineEndMs,
+            rowIndex,
+        ) {
+            if (!enabled) return@pointerInput
+            detectNleItemGestures(
+                onTap = { currentOnTap() },
+                onLongPress = { currentOnLongPress() },
+                onDragStart = { down, initialDelta ->
+                    val mode = resolveNleItemDragMode(
+                        down = down,
+                        initialDelta = initialDelta,
+                        selected = currentSelected,
+                        startVisible = currentStartVisible,
+                        endVisible = currentEndVisible,
+                        handleWidthPx = currentHandleWidthPx,
+                        blockWidthPx = currentBlockWidthPx,
+                    )
+                    currentOnDragStart(
+                        mode,
+                        currentContentStartPx + down.x,
+                        currentContentTopPx + down.y,
+                    )
+                },
+                onDrag = { currentOnDragMove(it) },
+                onDragEnd = { currentOnDragEnd(it) },
+                onDragCancel = { currentOnDragCancel() },
+                toRoot = rootCoordinates::toRoot,
+            )
+        }
 
     Box(
         modifier = Modifier
@@ -1964,6 +2114,27 @@ private fun BoxScope.NleClipBlock(
             .testTag("nle-clip-${clip.id}")
             .then(itemGestureModifier()),
     ) {
+        if (clip.keyframes.isNotEmpty()) {
+            val keyframeColor = if (selected) {
+                MaterialTheme.colorScheme.onPrimary
+            } else {
+                accent
+            }
+            Canvas(
+                modifier = Modifier
+                    .matchParentSize()
+                    .testTag("nle-clip-keyframes-${clip.id}"),
+            ) {
+                drawNleKeyframeMarkers(
+                    keyframeTimesMs = clip.keyframes.map { it.timeMs },
+                    displayStartMs = displayStartMs,
+                    blockStartPx = blockStartPx,
+                    pixelsPerMs = pixelsPerMs,
+                    density = density.density,
+                    color = keyframeColor,
+                )
+            }
+        }
         Row(modifier = Modifier.fillMaxSize().padding(horizontal = 9.dp, vertical = 4.dp)) {
             Column(
                 modifier = Modifier.weight(1f),
@@ -2064,11 +2235,13 @@ private fun BoxScope.NleClipBlock(
 
 @Composable
 private fun NleCanvasTrackRow(
+    track: NleTrack,
     items: List<MediaCanvasItem>,
     selectedItemId: String?,
     drafts: Map<String, NleCanvasDraft>,
     menuItemId: String?,
     enabled: Boolean,
+    dimmed: Boolean,
     emphasized: Boolean,
     pixelsPerMs: Float,
     rowIndex: Int,
@@ -2138,6 +2311,7 @@ private fun NleCanvasTrackRow(
                     displayEndMs = draft?.endMs ?: item.endMs,
                     selected = item.id == selectedItemId,
                     enabled = enabled,
+                    dimmed = dimmed,
                     pixelsPerMs = pixelsPerMs,
                     itemHeight = itemHeight,
                     menuExpanded = menuItemId == item.id,
@@ -2177,6 +2351,7 @@ private fun BoxScope.NleCanvasBlock(
     displayEndMs: Long,
     selected: Boolean,
     enabled: Boolean,
+    dimmed: Boolean,
     pixelsPerMs: Float,
     itemHeight: Dp,
     menuExpanded: Boolean,
@@ -2240,40 +2415,44 @@ private fun BoxScope.NleCanvasBlock(
     val currentEndVisible by rememberUpdatedState(endVisible)
     val currentHandleWidthPx by rememberUpdatedState(handleWidthPx)
     val currentBlockWidthPx by rememberUpdatedState(blockWidthPx)
+    val rootCoordinates = remember { NleRootCoordinates() }
 
-    fun itemGestureModifier(): Modifier = Modifier.pointerInput(
-        item.id,
-        enabled,
-        pixelsPerMs,
-        item.startMs,
-        item.endMs,
-        rowIndex,
-    ) {
-        if (!enabled) return@pointerInput
-        detectNleItemGestures(
-            onTap = { currentOnTap() },
-            onLongPress = { currentOnLongPress() },
-            onDragStart = { down, initialDelta ->
-                val mode = resolveNleItemDragMode(
-                    down = down,
-                    initialDelta = initialDelta,
-                    selected = currentSelected,
-                    startVisible = currentStartVisible,
-                    endVisible = currentEndVisible,
-                    handleWidthPx = currentHandleWidthPx,
-                    blockWidthPx = currentBlockWidthPx,
-                )
-                currentOnDragStart(
-                    mode,
-                    currentContentStartPx + down.x,
-                    currentContentTopPx + down.y,
-                )
-            },
-            onDrag = { currentOnDragMove(it) },
-            onDragEnd = { currentOnDragEnd(it) },
-            onDragCancel = { currentOnDragCancel() },
-        )
-    }
+    fun itemGestureModifier(): Modifier = Modifier
+        .onGloballyPositioned { rootCoordinates.coordinates = it }
+        .pointerInput(
+            item.id,
+            enabled,
+            pixelsPerMs,
+            item.startMs,
+            item.endMs,
+            rowIndex,
+        ) {
+            if (!enabled) return@pointerInput
+            detectNleItemGestures(
+                onTap = { currentOnTap() },
+                onLongPress = { currentOnLongPress() },
+                onDragStart = { down, initialDelta ->
+                    val mode = resolveNleItemDragMode(
+                        down = down,
+                        initialDelta = initialDelta,
+                        selected = currentSelected,
+                        startVisible = currentStartVisible,
+                        endVisible = currentEndVisible,
+                        handleWidthPx = currentHandleWidthPx,
+                        blockWidthPx = currentBlockWidthPx,
+                    )
+                    currentOnDragStart(
+                        mode,
+                        currentContentStartPx + down.x,
+                        currentContentTopPx + down.y,
+                    )
+                },
+                onDrag = { currentOnDragMove(it) },
+                onDragEnd = { currentOnDragEnd(it) },
+                onDragCancel = { currentOnDragCancel() },
+                toRoot = rootCoordinates::toRoot,
+            )
+        }
 
     Box(
         modifier = Modifier
@@ -2281,7 +2460,7 @@ private fun BoxScope.NleCanvasBlock(
             .offset(x = blockOffset)
             .width(blockWidth)
             .height(itemHeight)
-            .alpha(if (enabled) 1f else 0.52f)
+            .alpha(if (dimmed || !enabled) 0.52f else 1f)
             .clip(blockShape)
             .background(if (selected) MaterialTheme.colorScheme.primary else NleCanvasClipColor)
             .border(
@@ -2292,6 +2471,27 @@ private fun BoxScope.NleCanvasBlock(
             .testTag("nle-canvas-${item.id}")
             .then(itemGestureModifier()),
     ) {
+        if (item.keyframes.isNotEmpty()) {
+            val keyframeColor = if (selected) {
+                MaterialTheme.colorScheme.onPrimary
+            } else {
+                NleCanvasAccent
+            }
+            Canvas(
+                modifier = Modifier
+                    .matchParentSize()
+                    .testTag("nle-canvas-keyframes-${item.id}"),
+            ) {
+                drawNleKeyframeMarkers(
+                    keyframeTimesMs = item.keyframes.map { it.timeMs },
+                    displayStartMs = displayStartMs,
+                    blockStartPx = blockStartPx,
+                    pixelsPerMs = pixelsPerMs,
+                    density = density.density,
+                    color = keyframeColor,
+                )
+            }
+        }
         Row(
             modifier = Modifier.fillMaxSize().padding(horizontal = 9.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -2470,39 +2670,27 @@ private fun previewCanvasDraft(
     mode: NleClipDragMode,
     deltaMs: Long,
     contentDurationMs: Long,
-    snapCandidates: List<Long>,
-    snapThresholdMs: Float,
+    snapResolution: NleSnapResolution?,
 ): NleCanvasDraft {
     val durationMs = (item.endMs - item.startMs).coerceAtLeast(1L)
-    val minimumDuration = NLE_MIN_CLIP_DURATION_MS.coerceAtMost(durationMs).coerceAtLeast(1L)
     return when (mode) {
         NleClipDragMode.MOVE -> {
-            val rawStart = item.startMs + deltaMs
-            val rawEnd = rawStart + durationMs
-            val snappedStart = snapNleTime(rawStart, snapCandidates, snapThresholdMs)
-            val snappedEnd = snapNleTime(rawEnd, snapCandidates, snapThresholdMs)
-            val useStart = abs(snappedStart - rawStart) <= abs(snappedEnd - rawEnd)
-            val adjustedStart = if (useStart) snappedStart else snappedEnd - durationMs
-            val start = adjustedStart.coerceIn(
-                0L,
-                (contentDurationMs - durationMs).coerceAtLeast(0L),
-            )
+            val rawStartMs = item.startMs + deltaMs
+            val snappedStartMs = nleSnappedMoveStartMs(rawStartMs, durationMs, snapResolution)
+            val allowed = nleCanvasMoveAllowedStartRange(contentDurationMs, durationMs)
+            val start = snappedStartMs.coerceIn(allowed.first, allowed.last)
             NleCanvasDraft(item.id, mode, start, start + durationMs)
         }
         NleClipDragMode.TRIM_START -> {
-            val rawStart = snapNleTime(item.startMs + deltaMs, snapCandidates, snapThresholdMs)
-            val start = rawStart.coerceIn(
-                0L,
-                (item.endMs - minimumDuration).coerceAtLeast(0L),
-            )
+            val allowed = nleCanvasTrimStartAllowedRange(item)
+            val start = nleSnappedEdgeMs(item.startMs + deltaMs, snapResolution)
+                .coerceIn(allowed.first, allowed.last)
             NleCanvasDraft(item.id, mode, start, item.endMs)
         }
         NleClipDragMode.TRIM_END -> {
-            val rawEnd = snapNleTime(item.endMs + deltaMs, snapCandidates, snapThresholdMs)
-            val end = rawEnd.coerceIn(
-                (item.startMs + minimumDuration).coerceAtMost(contentDurationMs),
-                contentDurationMs.coerceAtLeast(item.startMs + 1L),
-            )
+            val allowed = nleCanvasTrimEndAllowedRange(item, contentDurationMs)
+            val end = nleSnappedEdgeMs(item.endMs + deltaMs, snapResolution)
+                .coerceIn(allowed.first, allowed.last)
             NleCanvasDraft(item.id, mode, item.startMs, end)
         }
     }
@@ -2514,67 +2702,32 @@ private fun previewClipDraft(
     deltaMs: Long,
     sourceDurationMs: Long?,
     contentDurationMs: Long,
-    snapCandidates: List<Long>,
-    snapThresholdMs: Float,
+    snapResolution: NleSnapResolution?,
 ): NleClipDraft {
     val durationMs = clip.outputDurationMs.coerceAtLeast(1L)
-    val minimumDurationMs = NLE_MIN_CLIP_DURATION_MS
     return when (mode) {
         NleClipDragMode.MOVE -> {
-            val rawStart = clip.timelineStartMs + deltaMs
-            val rawEnd = rawStart + durationMs
-            val snappedStart = snapNleTime(rawStart, snapCandidates, snapThresholdMs)
-            val snappedEnd = snapNleTime(rawEnd, snapCandidates, snapThresholdMs)
-            val useStart = abs(snappedStart - rawStart) <= abs(snappedEnd - rawEnd)
-            val adjustedStart = if (useStart) snappedStart else snappedEnd - durationMs
+            val rawStartMs = clip.timelineStartMs + deltaMs
+            val snappedStartMs = nleSnappedMoveStartMs(rawStartMs, durationMs, snapResolution)
             // A move may extend the project; unlike trimming, it is not limited by the
             // current timeline end or by the source duration.
-            val start = adjustedStart.coerceIn(0L, contentDurationMs)
+            val allowed = nleClipMoveAllowedStartRange(contentDurationMs)
+            val start = snappedStartMs.coerceIn(allowed.first, allowed.last)
             NleClipDraft(clip.id, mode, start, start + durationMs)
         }
         NleClipDragMode.TRIM_START -> {
-            val rawStart = snapNleTime(
-                clip.timelineStartMs + deltaMs,
-                snapCandidates,
-                snapThresholdMs,
-            )
-            val start = rawStart.coerceIn(0L, clip.timelineEndMs - minimumDurationMs)
+            val allowed = nleClipTrimStartAllowedRange(clip)
+            val start = nleSnappedEdgeMs(clip.timelineStartMs + deltaMs, snapResolution)
+                .coerceIn(allowed.first, allowed.last)
             NleClipDraft(clip.id, mode, start, clip.timelineEndMs)
         }
         NleClipDragMode.TRIM_END -> {
-            val maximumEnd = if (sourceDurationMs != null) {
-                val availableSourceMs = (sourceDurationMs - clip.sourceStartMs).coerceAtLeast(0L)
-                val maximumOutputMs = (availableSourceMs.toDouble() / clip.speed).toLong()
-                minOf(contentDurationMs, clip.timelineStartMs + maximumOutputMs)
-            } else {
-                contentDurationMs
-            }
-            val rawEnd = snapNleTime(
-                clip.timelineEndMs + deltaMs,
-                snapCandidates,
-                snapThresholdMs,
-            )
-            val end = rawEnd.coerceIn(
-                clip.timelineStartMs + minimumDurationMs,
-                maxOf(clip.timelineStartMs + minimumDurationMs, maximumEnd),
-            )
+            val allowed = nleClipTrimEndAllowedRange(clip, sourceDurationMs, contentDurationMs)
+            val end = nleSnappedEdgeMs(clip.timelineEndMs + deltaMs, snapResolution)
+                .coerceIn(allowed.first, allowed.last)
             NleClipDraft(clip.id, mode, clip.timelineStartMs, end)
         }
     }
-}
-
-private fun snapNleTime(positionMs: Long, candidates: List<Long>, thresholdMs: Float): Long {
-    if (candidates.isEmpty() || thresholdMs <= 0f) return positionMs
-    var snapped = positionMs
-    var bestDistance = thresholdMs.toDouble()
-    candidates.forEach { candidate ->
-        val distance = abs(candidate - positionMs).toDouble()
-        if (distance <= bestDistance) {
-            bestDistance = distance
-            snapped = candidate
-        }
-    }
-    return snapped
 }
 
 private fun formatNleRulerTime(timeMs: Long): String {
@@ -2592,7 +2745,39 @@ private fun nleCanvasTypeLabel(type: MediaCanvasType): String = when (type) {
     MediaCanvasType.STROKE -> "画笔"
     MediaCanvasType.RECTANGLE -> "矩形"
     MediaCanvasType.ELLIPSE -> "椭圆"
+    MediaCanvasType.CURVE -> "曲线"
+    MediaCanvasType.ARROW -> "箭头"
     MediaCanvasType.TEXT -> "文字"
+}
+
+/**
+ * Draws small diamonds for keyframe markers. [displayStartMs] follows the drag preview so the
+ * markers stay attached to the block while it is moved.
+ */
+private fun DrawScope.drawNleKeyframeMarkers(
+    keyframeTimesMs: List<Long>,
+    displayStartMs: Long,
+    blockStartPx: Float,
+    pixelsPerMs: Float,
+    density: Float,
+    color: Color,
+) {
+    if (keyframeTimesMs.isEmpty()) return
+    val radius = 4.dp.toPx()
+    val centerY = size.height / 2f
+    keyframeTimesMs.forEach { localMs ->
+        val absoluteMs = displayStartMs + localMs
+        val x = absoluteMs * pixelsPerMs * density - blockStartPx
+        if (x < -radius || x > size.width + radius) return@forEach
+        val diamond = Path().apply {
+            moveTo(x, centerY - radius)
+            lineTo(x + radius, centerY)
+            lineTo(x, centerY + radius)
+            lineTo(x - radius, centerY)
+            close()
+        }
+        drawPath(diamond, color)
+    }
 }
 
 private fun formatNleTimelineSpeed(speed: Float): String {
@@ -2618,6 +2803,7 @@ private suspend fun PointerInputScope.detectNleItemGestures(
     onDrag: (Offset) -> Unit,
     onDragEnd: (Offset) -> Unit,
     onDragCancel: () -> Unit,
+    toRoot: (Offset) -> Offset,
 ) {
     awaitEachGesture {
         val down = awaitFirstDown(requireUnconsumed = true)
@@ -2627,7 +2813,9 @@ private suspend fun PointerInputScope.detectNleItemGestures(
         // not lose the race against the long-press timeout and open the context menu instead.
         val dragStartSlop = slop * 0.65f
         var total = Offset.Zero
-        var last = down.position
+        // Clip and canvas blocks move with the draft. Track the pointer in root coordinates so the
+        // block's own displacement is never subtracted from the gesture delta.
+        var last = toRoot(down.position)
         val result = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
             while (true) {
                 val event = awaitPointerEvent()
@@ -2637,8 +2825,9 @@ private suspend fun PointerInputScope.detectNleItemGestures(
                     change.consume()
                     return@withTimeoutOrNull 0
                 }
-                val delta = change.position - last
-                last = change.position
+                val rootPosition = toRoot(change.position)
+                val delta = rootPosition - last
+                last = rootPosition
                 total += delta
                 if (total.getDistance() > dragStartSlop) {
                     change.consume()
@@ -2672,8 +2861,9 @@ private suspend fun PointerInputScope.detectNleItemGestures(
                             change.consume()
                             break
                         }
-                        val delta = change.position - last
-                        last = change.position
+                        val rootPosition = toRoot(change.position)
+                        val delta = rootPosition - last
+                        last = rootPosition
                         total += delta
                         onDrag(total)
                         change.consume()

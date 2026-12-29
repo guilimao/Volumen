@@ -43,6 +43,7 @@ internal fun NleProject.strictTrackIssue(): String? {
             NleTrackType.AUDIO -> if (clip.videoEnabled || !clip.audioEnabled || !source.hasAudio) {
                 return "Audio track ${track.id} contains a non-audio clip"
             }
+            NleTrackType.CANVAS -> return "Canvas track ${track.id} cannot carry media clips"
         }
     }
     return null
@@ -294,7 +295,14 @@ fun NleProject.trimClipStart(clipId: String, newTimelineStartMs: Long): NleProje
         val memberEndMs = shiftTime(member.timelineEndMs, deltaMs) ?: return this
         if (memberStartMs < 0L || memberEndMs - memberStartMs < NLE_MIN_CLIP_DURATION_MS) return this
         if (hasOverlap(member.trackId, memberStartMs, memberEndMs, groupIds)) return this
-        member.id to member.copy(timelineStartMs = memberStartMs, sourceStartMs = sourceStartMs)
+        member.id to member.copy(
+            timelineStartMs = memberStartMs,
+            sourceStartMs = sourceStartMs,
+            keyframes = member.shiftedKeyframesForStartTrim(
+                deltaMs = deltaMs,
+                newDurationMs = memberEndMs - memberStartMs,
+            ),
+        )
     }.toMap()
     return copy(
         clips = clips.map {
@@ -341,7 +349,10 @@ fun NleProject.trimClipEnd(clipId: String, newTimelineEndMs: Long): NleProject {
             return this
         }
         if (hasOverlap(member.trackId, member.timelineStartMs, memberEndMs, groupIds)) return this
-        member.id to member.copy(sourceEndMs = sourceEndMs)
+        member.id to member.copy(
+            sourceEndMs = sourceEndMs,
+            keyframes = member.clampedKeyframes(memberEndMs - member.timelineStartMs),
+        )
     }.toMap()
     return copy(
         clips = clips.map {
@@ -375,14 +386,43 @@ fun NleProject.splitClipAt(clipId: String, timelinePositionMs: Long): NleProject
     val replacements = splits.associate { (clip, sourcePositionMs) ->
         val firstId = freshId("${clip.id}-a", usedIds)
         val secondId = freshId("${clip.id}-b", usedIds)
+        val firstOutputMs = timelinePositionMs - target.timelineStartMs
+        val boundaryTransform = if (clip.keyframes.isEmpty()) {
+            null
+        } else {
+            nleResolveTransformKeyframes(
+                keyframes = clip.keyframes,
+                localMs = firstOutputMs,
+                fallback = clip.videoTransform ?: NleTransform(),
+            )
+        }
+        val firstKeyframes = boundaryTransform?.let { boundary ->
+            (clip.keyframes.filter { it.timeMs < firstOutputMs } +
+                NleClipKeyframe(firstOutputMs, boundary))
+                .distinctBy { it.timeMs }
+                .sortedBy(NleClipKeyframe::timeMs)
+        }.orEmpty()
+        val secondKeyframes = boundaryTransform?.let { boundary ->
+            (listOf(NleClipKeyframe(0L, boundary)) +
+                clip.keyframes
+                    .filter { it.timeMs > firstOutputMs }
+                    .map { it.copy(timeMs = it.timeMs - firstOutputMs) })
+                .distinctBy { it.timeMs }
+                .sortedBy(NleClipKeyframe::timeMs)
+        }.orEmpty()
         clip.id to listOf(
-            clip.copy(id = firstId, sourceEndMs = sourcePositionMs),
+            clip.copy(
+                id = firstId,
+                sourceEndMs = sourcePositionMs,
+                keyframes = firstKeyframes,
+            ),
             clip.copy(
                 id = secondId,
                 timelineStartMs = clip.timelineStartMs +
                     ((sourcePositionMs - clip.sourceStartMs).toDouble() / clip.speed).roundToLong(),
                 sourceStartMs = sourcePositionMs,
                 linkGroupId = nextLinkGroupId,
+                keyframes = secondKeyframes,
             ),
         )
     }
@@ -485,7 +525,17 @@ fun NleProject.setClipsSpeed(selectedClipIds: Set<String>, speed: Float): NlePro
     if (expanded.isEmpty()) return this
     if (!speed.isFinite() || speed !in NLE_MIN_CLIP_SPEED..NLE_MAX_CLIP_SPEED) return this
     val updated = clips.map { clip ->
-        if (clip.id in expanded) clip.copy(speed = speed) else clip
+        if (clip.id in expanded) {
+            val newDurationMs = ((clip.sourceEndMs - clip.sourceStartMs).toDouble() / speed)
+                .roundToLong()
+                .coerceAtLeast(1L)
+            clip.copy(
+                speed = speed,
+                keyframes = clip.scaledKeyframes(clip.outputDurationMs, newDurationMs),
+            )
+        } else {
+            clip
+        }
     }
     val changed = updated.filter { it.id in expanded }
     val overlaps = changed.any { changedClip ->
@@ -513,7 +563,11 @@ fun NleProject.unlinkClips(selectedClipIds: Set<String>): NleProject {
 }
 
 fun NleProject.addTrack(type: NleTrackType): NleProject {
-    val baseName = if (type == NleTrackType.VIDEO) "Video" else "Audio"
+    val baseName = when (type) {
+        NleTrackType.VIDEO -> "Video"
+        NleTrackType.AUDIO -> "Audio"
+        NleTrackType.CANVAS -> "画布"
+    }
     val usedNames = tracks.mapTo(mutableSetOf(), NleTrack::name)
     val name = if (baseName !in usedNames) {
         baseName
@@ -533,7 +587,13 @@ fun NleProject.addTrack(type: NleTrackType): NleProject {
 
 /** Removes a track and its clips; clips linked from other tracks are unlinked, not deleted. */
 fun NleProject.deleteTrack(trackId: String): NleProject {
-    if (track(trackId) == null) return this
+    val target = track(trackId) ?: return this
+    if (target.type == NleTrackType.CANVAS) {
+        return copy(
+            tracks = tracks.filterNot { it.id == trackId },
+            canvasItems = canvasItems.filterNot { it.trackId == trackId },
+        )
+    }
     val removed = clips.filter { it.trackId == trackId }
     val removedGroups = removed.mapNotNull(NleClip::linkGroupId).toSet()
     val remaining = clips
@@ -573,6 +633,7 @@ private fun NleProject.canPlaceOnTrack(clip: NleClip, track: NleTrack): Boolean 
     return when (track.type) {
         NleTrackType.VIDEO -> clip.videoEnabled && source.hasVideo
         NleTrackType.AUDIO -> clip.audioEnabled && source.hasAudio
+        NleTrackType.CANVAS -> false
     }
 }
 

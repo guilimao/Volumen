@@ -169,6 +169,106 @@ class NleProjectFilesTest {
     }
 
     @Test
+    fun projectDocumentRoundTripsKeyframesCanvasTracksAndMediaFlags() {
+        val source = NleMediaSource(
+            id = "src-1",
+            name = "clip.mp4",
+            uri = "content://media/external/video/media/1",
+            mime = "video/mp4",
+            durationMs = 5_000L,
+            width = 1920,
+            height = 1080,
+            hasVideo = true,
+            hasAudio = true,
+            channelCount = 2,
+        )
+        val videoTrack = NleTrack("track-video", NleTrackType.VIDEO, "Video")
+        val audioTrack = NleTrack("track-audio", NleTrackType.AUDIO, "Audio")
+        val canvasTrack = NleTrack("track-canvas-2", NleTrackType.CANVAS, "画布 2")
+        val videoClip = NleClip(
+            id = "clip-video",
+            sourceId = source.id,
+            trackId = videoTrack.id,
+            timelineStartMs = 0L,
+            sourceStartMs = 0L,
+            sourceEndMs = 5_000L,
+            reversed = true,
+            videoTransform = NleTransform(0.1f, 0.2f, 0.6f, 0.7f),
+            keyframes = listOf(
+                NleClipKeyframe(0L, NleTransform(0.1f, 0.2f, 0.6f, 0.7f)),
+                NleClipKeyframe(2_000L, NleTransform(0.3f, 0.1f, 0.4f, 0.5f)),
+            ),
+        )
+        val audioClip = NleClip(
+            id = "clip-audio",
+            sourceId = source.id,
+            trackId = audioTrack.id,
+            timelineStartMs = 0L,
+            sourceStartMs = 0L,
+            sourceEndMs = 5_000L,
+            videoEnabled = false,
+            audioEnabled = true,
+            reversed = true,
+            pitch = 1.25f,
+        )
+        val curve = MediaCanvasItem(
+            id = "curve",
+            type = MediaCanvasType.CURVE,
+            startMs = 0L,
+            endMs = 4_000L,
+            x = 0.1f,
+            y = 0.1f,
+            width = 0.5f,
+            height = 0.4f,
+            trackId = canvasTrack.id,
+            keyframes = listOf(
+                NleCanvasKeyframe(0L, NleTransform(0.1f, 0.1f, 0.5f, 0.4f)),
+                NleCanvasKeyframe(1_000L, NleTransform(0.2f, 0.2f, 0.3f, 0.3f)),
+            ),
+        )
+        val stroke = MediaCanvasItem(
+            id = "stroke",
+            type = MediaCanvasType.STROKE,
+            startMs = 0L,
+            endMs = 2_000L,
+            points = listOf(CanvasPoint(0.1f, 0.2f), CanvasPoint(0.3f, 0.4f)),
+            additionalStrokes = listOf(
+                listOf(CanvasPoint(0.5f, 0.6f), CanvasPoint(0.7f, 0.8f)),
+            ),
+            trackId = canvasTrack.id,
+        )
+        val project = NleProject(
+            sources = listOf(source),
+            tracks = listOf(videoTrack, canvasTrack, audioTrack),
+            clips = listOf(videoClip, audioClip),
+            canvasItems = listOf(curve, stroke),
+            width = 1920,
+            height = 1080,
+        )
+        val document = NleProjectDocument(
+            id = "project-3",
+            name = "新字段",
+            createdAtEpochMs = 1L,
+            updatedAtEpochMs = 2L,
+            project = project,
+        )
+
+        val decoded = decodeNleProjectDocument(encodeNleProjectDocument(document))
+
+        assertEquals(document, decoded)
+        val decodedProject = decoded.project
+        assertEquals(listOf(videoTrack, canvasTrack, audioTrack), decodedProject.tracks)
+        assertEquals(videoClip, decodedProject.clip(videoClip.id))
+        assertEquals(audioClip, decodedProject.clip(audioClip.id))
+        assertEquals(listOf(curve, stroke), decodedProject.canvasItems)
+        assertEquals(1, decodedProject.canvasTracks().size)
+        assertEquals(2, decodedProject.canvasItemsForTrack(canvasTrack.id).size)
+        assertEquals(2, decodedProject.clip(videoClip.id)!!.keyframes.size)
+        assertEquals(2, decodedProject.canvasItems.first().keyframes.size)
+        assertEquals(2, decodedProject.canvasItems.last().strokePaths.size)
+    }
+
+    @Test
     fun projectDocumentIgnoresUnknownFieldsAndUnknownKindFallsBackToVideo() {
         val document = NleProjectDocument(
             id = "project-2",

@@ -30,7 +30,6 @@ import androidx.compose.material.icons.filled.CropSquare
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.OpenInFull
-import androidx.compose.material.icons.filled.PanoramaFishEye
 import androidx.compose.material.icons.filled.TextFields
 import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material.icons.automirrored.filled.Backspace
@@ -105,6 +104,7 @@ internal fun MediaCanvasToolBar(
     onToolChange: (MediaCanvasTool) -> Unit,
     onColorChange: (Int) -> Unit,
     onStrokeWidthChange: (Float) -> Unit,
+    onShapeChange: (MediaCanvasShape) -> Unit = {},
     onUndo: () -> Unit,
     onRedo: () -> Unit,
     compact: Boolean = false,
@@ -122,9 +122,21 @@ internal fun MediaCanvasToolBar(
                 CanvasToolChip(MediaCanvasTool.SELECT, "选择", Icons.Default.TouchApp, state.canvasTool, enabled, onToolChange)
                 CanvasToolChip(MediaCanvasTool.PEN, "画笔", Icons.Default.Create, state.canvasTool, enabled, onToolChange)
                 CanvasToolChip(MediaCanvasTool.TEXT, "文字", Icons.Default.TextFields, state.canvasTool, enabled, onToolChange)
-                CanvasToolChip(MediaCanvasTool.RECTANGLE, "矩形", Icons.Default.CropSquare, state.canvasTool, enabled, onToolChange)
-                CanvasToolChip(MediaCanvasTool.ELLIPSE, "椭圆", Icons.Default.PanoramaFishEye, state.canvasTool, enabled, onToolChange)
+                CanvasToolChip(MediaCanvasTool.SHAPE, "图形", Icons.Default.CropSquare, state.canvasTool, enabled, onToolChange)
                 CanvasToolChip(MediaCanvasTool.ERASER, "擦除", Icons.AutoMirrored.Filled.Backspace, state.canvasTool, enabled, onToolChange)
+                if (state.canvasTool == MediaCanvasTool.SHAPE) {
+                    Box(
+                        modifier = Modifier
+                            .width(1.dp)
+                            .height(24.dp)
+                            .background(MaterialTheme.colorScheme.outlineVariant),
+                    )
+                    CanvasShapeChips(
+                        selectedShape = state.canvasShape,
+                        enabled = enabled,
+                        onShapeChange = onShapeChange,
+                    )
+                }
                 Box(
                     modifier = Modifier
                         .width(1.dp)
@@ -146,7 +158,7 @@ internal fun MediaCanvasToolBar(
                             .clickable(enabled = enabled) { onColorChange(color.toArgb()) },
                     )
                 }
-                if (state.canvasTool in setOf(MediaCanvasTool.PEN, MediaCanvasTool.RECTANGLE, MediaCanvasTool.ELLIPSE)) {
+                if (state.canvasTool in setOf(MediaCanvasTool.PEN, MediaCanvasTool.SHAPE)) {
                     Box(
                         modifier = Modifier
                             .width(1.dp)
@@ -185,14 +197,31 @@ internal fun MediaCanvasToolBar(
             CanvasToolChip(MediaCanvasTool.SELECT, "选择", Icons.Default.TouchApp, state.canvasTool, enabled, onToolChange)
             CanvasToolChip(MediaCanvasTool.PEN, "画笔", Icons.Default.Create, state.canvasTool, enabled, onToolChange)
             CanvasToolChip(MediaCanvasTool.TEXT, "文字", Icons.Default.TextFields, state.canvasTool, enabled, onToolChange)
-            CanvasToolChip(MediaCanvasTool.RECTANGLE, "矩形", Icons.Default.CropSquare, state.canvasTool, enabled, onToolChange)
-            CanvasToolChip(MediaCanvasTool.ELLIPSE, "椭圆", Icons.Default.PanoramaFishEye, state.canvasTool, enabled, onToolChange)
+            CanvasToolChip(MediaCanvasTool.SHAPE, "图形", Icons.Default.CropSquare, state.canvasTool, enabled, onToolChange)
             CanvasToolChip(MediaCanvasTool.ERASER, "擦除", Icons.AutoMirrored.Filled.Backspace, state.canvasTool, enabled, onToolChange)
             IconButton(onClick = onUndo, enabled = enabled && state.canUndoCanvas) {
                 Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = "撤销画布编辑")
             }
             IconButton(onClick = onRedo, enabled = enabled && state.canRedoCanvas) {
                 Icon(Icons.AutoMirrored.Filled.Redo, contentDescription = "重做画布编辑")
+            }
+        }
+        if (state.canvasTool == MediaCanvasTool.SHAPE) {
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "形状",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                CanvasShapeChips(
+                    selectedShape = state.canvasShape,
+                    enabled = enabled,
+                    onShapeChange = onShapeChange,
+                )
             }
         }
         Row(
@@ -216,7 +245,7 @@ internal fun MediaCanvasToolBar(
                 )
             }
         }
-        if (state.canvasTool in setOf(MediaCanvasTool.PEN, MediaCanvasTool.RECTANGLE, MediaCanvasTool.ELLIPSE)) {
+        if (state.canvasTool in setOf(MediaCanvasTool.PEN, MediaCanvasTool.SHAPE)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -254,7 +283,25 @@ private fun CanvasToolChip(
         enabled = enabled,
         label = { Text(label) },
         leadingIcon = { Icon(icon, contentDescription = null, modifier = Modifier.size(18.dp)) },
+        modifier = Modifier.testTag("nle-canvas-tool-${tool.name}"),
     )
+}
+
+@Composable
+private fun CanvasShapeChips(
+    selectedShape: MediaCanvasShape,
+    enabled: Boolean,
+    onShapeChange: (MediaCanvasShape) -> Unit,
+) {
+    MediaCanvasShape.entries.forEach { shape ->
+        FilterChip(
+            selected = selectedShape == shape,
+            onClick = { onShapeChange(shape) },
+            enabled = enabled,
+            label = { Text(shape.label) },
+            modifier = Modifier.testTag("nle-canvas-shape-${shape.name}"),
+        )
+    }
 }
 
 @Composable
@@ -273,10 +320,15 @@ internal fun MediaCanvasDrawingLayer(
     val currentOnAddTextAt by rememberUpdatedState(onAddTextAt)
     var draft by remember(state.canvasTool) { mutableStateOf<MediaCanvasItem?>(null) }
     var layerSize by remember { mutableStateOf(IntSize.Zero) }
-    val activeItems = state.canvasItems.filter { it.isActiveAt(state.playheadTimelineMs) }
     // Preview composition deliberately contains no canvas effect. Compose renders the same scene
     // as the export-time CanvasOverlay, including live drafts, without double-burning video layers.
-    val composeActiveItems = activeItems
+    // Keyframed layers are resolved at the playhead so live preview, selection and hit testing all
+    // follow the animated geometry instead of the static base item.
+    val visibleItems = state.visibleCanvasItems()
+    val composeActiveItems = MediaCanvasRenderer.resolvedActiveItems(
+        items = visibleItems,
+        timelinePositionMs = state.playheadTimelineMs,
+    )
     val renderItems = draft?.let { draftItem ->
         if (composeActiveItems.any { it.id == draftItem.id }) {
             composeActiveItems
@@ -325,6 +377,7 @@ internal fun MediaCanvasDrawingLayer(
                     val down = awaitFirstDown()
                     val start = down.position.toCanvasPoint(layerSize)
                     val snapshot = currentState
+                    val visibleItems = snapshot.visibleCanvasItems()
                     when (snapshot.canvasTool) {
                         MediaCanvasTool.TEXT -> {
                             if (waitForUpOrCancellation() != null) currentOnAddTextAt(start)
@@ -332,7 +385,7 @@ internal fun MediaCanvasDrawingLayer(
                         MediaCanvasTool.ERASER -> {
                             if (waitForUpOrCancellation() != null) {
                                 hitTestCanvasItem(
-                                    items = snapshot.canvasItems,
+                                    items = visibleItems,
                                     timelinePositionMs = snapshot.playheadTimelineMs,
                                     point = start,
                                     videoWidth = snapshot.width,
@@ -365,14 +418,10 @@ internal fun MediaCanvasDrawingLayer(
                             draft = null
                             if (item.points.any { it != item.points.first() }) onAddItem(item)
                         }
-                        MediaCanvasTool.RECTANGLE, MediaCanvasTool.ELLIPSE -> {
+                        MediaCanvasTool.SHAPE -> {
                             var item = newCanvasItem(
                                 snapshot = snapshot,
-                                type = if (snapshot.canvasTool == MediaCanvasTool.RECTANGLE) {
-                                    MediaCanvasType.RECTANGLE
-                                } else {
-                                    MediaCanvasType.ELLIPSE
-                                },
+                                type = snapshot.canvasShape.canvasType,
                                 start = start,
                             )
                             draft = item
@@ -393,7 +442,7 @@ internal fun MediaCanvasDrawingLayer(
                         }
                         MediaCanvasTool.SELECT -> {
                             val hit = hitTestCanvasItem(
-                                items = snapshot.canvasItems,
+                                items = visibleItems,
                                 timelinePositionMs = snapshot.playheadTimelineMs,
                                 point = start,
                                 videoWidth = snapshot.width,
@@ -446,7 +495,11 @@ internal fun MediaCanvasDrawingLayer(
                 contentScale = ContentScale.FillBounds,
             )
         }
-        val selected = state.selectedCanvasItem?.takeIf { it.isActiveAt(state.playheadTimelineMs) }
+        // Selection border and resize handle follow the keyframed geometry visible at the playhead.
+        // Layers on muted/hidden canvas tracks are not rendered, so they cannot be selected either.
+        val selected = state.resolvedSelectedCanvasItem?.takeIf { item ->
+            visibleItems.any { it.id == item.id }
+        }
         selected?.let { item ->
             MediaCanvasRenderer.visualBounds(item, state.width, state.height)
                 ?: item.boundsForVideo(state.width, state.height)
@@ -938,7 +991,24 @@ private fun newCanvasItem(
         y = if (type == MediaCanvasType.STROKE) 0f else start.y.coerceAtMost(0.999f),
         width = if (type == MediaCanvasType.STROKE) 0f else 0.001f,
         height = if (type == MediaCanvasType.STROKE) 0f else 0.001f,
+        trackId = snapshot.canvasTargetTrackId(),
     )
+}
+
+/** Canvas layers rendered in the preview: layers on muted/hidden canvas tracks are skipped. */
+private fun MediaTrimEditorState.visibleCanvasItems(): List<MediaCanvasItem> =
+    project?.visibleCanvasItems(canvasItems) ?: canvasItems
+
+/**
+ * Canvas track for a newly drawn layer: the selected canvas track when one is active, otherwise
+ * the project's first canvas track. Null when the project has no canvas tracks yet; the
+ * ViewModel migrates the project and assigns a track when the item is committed.
+ */
+private fun MediaTrimEditorState.canvasTargetTrackId(): String? = project?.let { project ->
+    project.track(selectedTrackId.orEmpty())
+        ?.takeIf { it.type == NleTrackType.CANVAS }
+        ?.id
+        ?: project.canvasTracks().firstOrNull()?.id
 }
 
 private fun Offset.toCanvasPoint(size: IntSize): CanvasPoint = CanvasPoint(
@@ -952,21 +1022,33 @@ private fun hitTestCanvasItem(
     point: CanvasPoint,
     videoWidth: Int,
     videoHeight: Int,
-): MediaCanvasItem? = items.lastOrNull { item ->
-    if (!item.isActiveAt(timelinePositionMs)) return@lastOrNull false
-    val bounds = MediaCanvasRenderer.visualBounds(item, videoWidth, videoHeight)
-        ?: item.boundsForVideo(videoWidth, videoHeight)
-        ?: return@lastOrNull false
-    // Text ink can be very thin (one short line); give it a small hit slop while keeping the
-    // visible selection border tight to the glyphs.
-    val slop = if (item.type == MediaCanvasType.TEXT) 0.012f else 0f
-    point.x in (bounds.left - slop)..(bounds.right + slop) &&
-        point.y in (bounds.top - slop)..(bounds.bottom + slop)
+): MediaCanvasItem? {
+    for (baseItem in items.asReversed()) {
+        if (!baseItem.isActiveAt(timelinePositionMs)) continue
+        // Hit testing uses the geometry visible at the playhead; the resolved snapshot is returned
+        // so a following drag starts from the on-screen position and size.
+        val item = baseItem.resolvedAt(timelinePositionMs)
+        val bounds = MediaCanvasRenderer.visualBounds(item, videoWidth, videoHeight)
+            ?: item.boundsForVideo(videoWidth, videoHeight)
+            ?: continue
+        // Text ink can be very thin (one short line); give it a small hit slop while keeping the
+        // visible selection border tight to the glyphs.
+        val slop = if (item.type == MediaCanvasType.TEXT) 0.012f else 0f
+        if (
+            point.x in (bounds.left - slop)..(bounds.right + slop) &&
+            point.y in (bounds.top - slop)..(bounds.bottom + slop)
+        ) {
+            return item
+        }
+    }
+    return null
 }
 
 private fun canvasTypeLabel(type: MediaCanvasType): String = when (type) {
     MediaCanvasType.STROKE -> "画笔"
     MediaCanvasType.RECTANGLE -> "矩形"
     MediaCanvasType.ELLIPSE -> "椭圆"
+    MediaCanvasType.CURVE -> "曲线"
+    MediaCanvasType.ARROW -> "箭头"
     MediaCanvasType.TEXT -> "文字"
 }

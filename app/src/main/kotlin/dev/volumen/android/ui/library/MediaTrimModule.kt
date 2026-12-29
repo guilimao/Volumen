@@ -24,7 +24,15 @@ object MediaTrimModule {
         publisher: MediaStorePublisher,
         downloads: DownloadRepository,
         settingsRepository: SettingsRepository,
-    ): MediaTrimRepository = MediaTrimRepository(context, converter, publisher, downloads, settingsRepository)
+        reverseRenderer: NleReverseRenderer,
+    ): MediaTrimRepository = MediaTrimRepository(
+        context,
+        converter,
+        publisher,
+        downloads,
+        settingsRepository,
+        reverseRenderer,
+    )
 }
 
 @EntryPoint

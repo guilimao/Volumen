@@ -510,6 +510,7 @@ private fun TrimInspectorPane(
             state = state,
             enabled = enabled,
             onToolChange = viewModel::setCanvasTool,
+            onShapeChange = viewModel::setCanvasShape,
             onColorChange = viewModel::setCanvasColor,
             onStrokeWidthChange = viewModel::setCanvasStrokeWidth,
             onUndo = viewModel::undoCanvas,

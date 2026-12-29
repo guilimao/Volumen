@@ -7,7 +7,11 @@ import android.graphics.Color
 import android.graphics.PorterDuff
 import androidx.media3.effect.CanvasOverlay
 
-/** Media3 overlay that redraws the active canvas layers for each presentation timestamp. */
+/**
+ * Media3 overlay that redraws the active canvas layers for each presentation timestamp.
+ * [MediaCanvasRenderer.drawActive] resolves keyframed geometry at the timestamp, so exported
+ * frames interpolate between canvas keyframes exactly like the Compose preview.
+ */
 internal class MediaCanvasOverlay(
     private val items: List<MediaCanvasItem>,
 ) : CanvasOverlay(/* useInputFrameSize= */ true) {

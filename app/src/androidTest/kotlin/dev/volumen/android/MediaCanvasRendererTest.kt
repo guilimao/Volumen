@@ -9,12 +9,14 @@ import dev.volumen.android.ui.library.MediaCanvasItem
 import dev.volumen.android.ui.library.MediaCanvasOverlay
 import dev.volumen.android.ui.library.MediaCanvasRenderer
 import dev.volumen.android.ui.library.MediaCanvasType
+import dev.volumen.android.ui.library.NleTransform
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import kotlin.math.roundToInt
 
 @RunWith(AndroidJUnit4::class)
 class MediaCanvasRendererTest {
@@ -202,6 +204,300 @@ class MediaCanvasRendererTest {
         }
     }
 
+    @Test
+    fun mergedStrokeDrawsEverySubPathAndRefreshesCacheWhenPathsChange() {
+        val firstStroke = listOf(CanvasPoint(0.1f, 0.2f), CanvasPoint(0.35f, 0.2f))
+        val secondStroke = listOf(CanvasPoint(0.65f, 0.8f), CanvasPoint(0.9f, 0.8f))
+        val merged = MediaCanvasItem(
+            id = "merged-stroke",
+            type = MediaCanvasType.STROKE,
+            startMs = 0,
+            endMs = 1_000,
+            color = Color.RED,
+            strokeWidth = 0.03f,
+            points = firstStroke,
+            additionalStrokes = listOf(secondStroke),
+        )
+
+        // Bounds cover every sub-path so hit testing and selection can see the merged clip.
+        val bounds = requireNotNull(merged.bounds)
+        assertEquals(0.085f, bounds.left, 0.0001f)
+        assertEquals(0.185f, bounds.top, 0.0001f)
+        assertEquals(0.915f, bounds.right, 0.0001f)
+        assertEquals(0.815f, bounds.bottom, 0.0001f)
+        val videoBounds = requireNotNull(merged.boundsForVideo(width = 200, height = 200))
+        assertEquals(0.085f, videoBounds.left, 0.0001f)
+        assertEquals(0.915f, videoBounds.right, 0.0001f)
+
+        val mergedBitmap = requireNotNull(
+            MediaCanvasRenderer.render(listOf(merged), width = 200, height = 200),
+        )
+        try {
+            assertTrue("first sub-path should draw", hasVisiblePixelNear(mergedBitmap, 0.2f, 0.2f))
+            assertTrue("second sub-path should draw", hasVisiblePixelNear(mergedBitmap, 0.8f, 0.8f))
+            assertFalse(
+                "merged sub-paths must not be joined by a connecting segment",
+                hasVisiblePixelNear(mergedBitmap, 0.5f, 0.5f, radiusPx = 4),
+            )
+        } finally {
+            mergedBitmap.recycle()
+        }
+
+        // The layer cache keys on the whole item, so dropping additionalStrokes must invalidate it.
+        val firstOnly = merged.copy(additionalStrokes = emptyList())
+        val firstBitmap = requireNotNull(
+            MediaCanvasRenderer.render(listOf(firstOnly), width = 200, height = 200),
+        )
+        try {
+            assertTrue(hasVisiblePixelNear(firstBitmap, 0.2f, 0.2f))
+            assertFalse(hasVisiblePixelNear(firstBitmap, 0.8f, 0.8f))
+        } finally {
+            firstBitmap.recycle()
+        }
+        val mergedAgain = requireNotNull(
+            MediaCanvasRenderer.render(listOf(merged), width = 200, height = 200),
+        )
+        try {
+            assertTrue(
+                "cache must redraw restored sub-paths",
+                hasVisiblePixelNear(mergedAgain, 0.8f, 0.8f),
+            )
+        } finally {
+            mergedAgain.recycle()
+        }
+    }
+
+    @Test
+    fun overlayResolvesShapeKeyframesAtPresentationTime() {
+        val base = MediaCanvasItem(
+            id = "animated-rect",
+            type = MediaCanvasType.RECTANGLE,
+            startMs = 0,
+            endMs = 2_000,
+            color = Color.RED,
+            strokeWidth = 0.04f,
+            x = 0.1f,
+            y = 0.1f,
+            width = 0.2f,
+            height = 0.2f,
+        )
+        val animated = base
+            .upsertCanvasKeyframe(0L, base.geometryTransform())
+            .upsertCanvasKeyframe(1_000L, NleTransform(0.6f, 0.6f, 0.3f, 0.3f))
+        val overlay = MediaCanvasOverlay(listOf(animated))
+        val bitmap = Bitmap.createBitmap(200, 200, Bitmap.Config.ARGB_8888)
+        try {
+            // Start keyframe: left edge at x=20px, y 20..60px.
+            overlay.onDraw(Canvas(bitmap), 0L)
+            assertTrue("start frame should draw the base position", hasVisiblePixelNear(bitmap, 0.1f, 0.2f))
+            assertFalse("start frame must not draw the end position", hasVisiblePixelNear(bitmap, 0.6f, 0.75f))
+
+            // Quarter way: smoothstep(0.25)=0.15625 puts the left edge at x~0.178 (35.6px).
+            overlay.onDraw(Canvas(bitmap), 250_000L)
+            assertTrue(
+                "intermediate frame should follow smoothstep interpolation",
+                hasVisiblePixelNear(bitmap, 0.18f, 0.23f, radiusPx = 3),
+            )
+            assertFalse(
+                "intermediate frame must clear the start position",
+                hasVisiblePixelNear(bitmap, 0.1f, 0.2f),
+            )
+
+            // Halfway: smoothstep(0.5)=0.5 moves the rect to x=0.35, y=0.35, w=0.25, h=0.25.
+            overlay.onDraw(Canvas(bitmap), 500_000L)
+            assertTrue(hasVisiblePixelNear(bitmap, 0.35f, 0.45f))
+            assertFalse(hasVisiblePixelNear(bitmap, 0.1f, 0.2f))
+
+            // End keyframe: x=0.6 (120px), y 120..180px.
+            overlay.onDraw(Canvas(bitmap), 1_000_000L)
+            assertTrue("end frame should draw the end position", hasVisiblePixelNear(bitmap, 0.6f, 0.75f))
+            assertFalse("end frame must clear the start position", hasVisiblePixelNear(bitmap, 0.1f, 0.2f))
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    @Test
+    fun curveAndArrowRenderInsideTheirBounds() {
+        val curve = MediaCanvasItem(
+            id = "curve",
+            type = MediaCanvasType.CURVE,
+            startMs = 0,
+            endMs = 1_000,
+            color = Color.RED,
+            strokeWidth = 0.02f,
+            x = 0.2f,
+            y = 0.2f,
+            width = 0.6f,
+            height = 0.6f,
+        )
+        val curveBounds = requireNotNull(
+            MediaCanvasRenderer.visualBounds(curve, width = 200, height = 200),
+        )
+        assertEquals(0.19f, curveBounds.left, 0.0001f)
+        assertEquals(0.19f, curveBounds.top, 0.0001f)
+        assertEquals(0.81f, curveBounds.right, 0.0001f)
+        assertEquals(0.81f, curveBounds.bottom, 0.0001f)
+        val curveBitmap = requireNotNull(
+            MediaCanvasRenderer.render(listOf(curve), width = 200, height = 200),
+        )
+        try {
+            // The S-curve runs from bottom-left to top-right through the center of its bounds.
+            assertTrue(
+                "curve should draw through its center",
+                hasVisiblePixelNear(curveBitmap, 0.5f, 0.5f),
+            )
+            assertFalse(hasVisiblePixelNear(curveBitmap, 0.1f, 0.1f))
+            assertFalse(hasVisiblePixelNear(curveBitmap, 0.9f, 0.9f))
+        } finally {
+            curveBitmap.recycle()
+        }
+
+        val arrow = MediaCanvasItem(
+            id = "arrow",
+            type = MediaCanvasType.ARROW,
+            startMs = 0,
+            endMs = 1_000,
+            color = Color.RED,
+            strokeWidth = 0.02f,
+            x = 0.2f,
+            y = 0.2f,
+            width = 0.6f,
+            height = 0.6f,
+        )
+        val arrowBounds = requireNotNull(
+            MediaCanvasRenderer.visualBounds(arrow, width = 200, height = 200),
+        )
+        assertEquals(0.19f, arrowBounds.left, 0.0001f)
+        assertEquals(0.81f, arrowBounds.right, 0.0001f)
+        val arrowBitmap = requireNotNull(
+            MediaCanvasRenderer.render(listOf(arrow), width = 200, height = 200),
+        )
+        try {
+            // Diagonal shaft plus the two arrowhead wings near the top-right corner.
+            assertTrue(
+                "arrow shaft should cross the center",
+                hasVisiblePixelNear(arrowBitmap, 0.5f, 0.5f),
+            )
+            assertTrue(
+                "arrowhead top wing",
+                hasVisiblePixelNear(arrowBitmap, 0.7f, 0.2f),
+            )
+            assertTrue(
+                "arrowhead right wing",
+                hasVisiblePixelNear(arrowBitmap, 0.8f, 0.3f),
+            )
+            assertFalse(hasVisiblePixelNear(arrowBitmap, 0.1f, 0.1f))
+            assertFalse(hasVisiblePixelNear(arrowBitmap, 0.9f, 0.9f))
+        } finally {
+            arrowBitmap.recycle()
+        }
+    }
+
+    @Test
+    fun arrowKeyframesMoveGeometryAtPresentationTime() {
+        val base = MediaCanvasItem(
+            id = "animated-arrow",
+            type = MediaCanvasType.ARROW,
+            startMs = 0,
+            endMs = 2_000,
+            color = Color.RED,
+            strokeWidth = 0.03f,
+            x = 0.1f,
+            y = 0.1f,
+            width = 0.3f,
+            height = 0.3f,
+        )
+        val animated = base
+            .upsertCanvasKeyframe(0L, base.geometryTransform())
+            .upsertCanvasKeyframe(1_000L, NleTransform(0.5f, 0.5f, 0.4f, 0.4f))
+        val bitmap = Bitmap.createBitmap(200, 200, Bitmap.Config.ARGB_8888)
+        try {
+            MediaCanvasRenderer.drawActive(Canvas(bitmap), listOf(animated), 200, 200, 0L)
+            assertTrue(
+                "start arrow should cross its base center",
+                hasVisiblePixelNear(bitmap, 0.25f, 0.25f),
+            )
+            assertFalse(hasVisiblePixelNear(bitmap, 0.7f, 0.7f))
+
+            bitmap.eraseColor(Color.TRANSPARENT)
+            MediaCanvasRenderer.drawActive(Canvas(bitmap), listOf(animated), 200, 200, 1_000L)
+            assertTrue(
+                "end arrow should cross its keyframed center",
+                hasVisiblePixelNear(bitmap, 0.7f, 0.7f),
+            )
+            assertFalse(
+                "start position should be cleared at the end keyframe",
+                hasVisiblePixelNear(bitmap, 0.25f, 0.25f),
+            )
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    @Test
+    fun strokeKeyframesAnimateEveryMergedSubPathThroughDrawActive() {
+        val stroke = MediaCanvasItem(
+            id = "animated-stroke",
+            type = MediaCanvasType.STROKE,
+            startMs = 0,
+            endMs = 2_000,
+            color = Color.RED,
+            strokeWidth = 0.04f,
+            points = listOf(CanvasPoint(0.1f, 0.2f), CanvasPoint(0.3f, 0.2f)),
+            additionalStrokes = listOf(
+                listOf(CanvasPoint(0.1f, 0.6f), CanvasPoint(0.3f, 0.6f)),
+            ),
+        )
+        val animated = stroke
+            .upsertCanvasKeyframe(0L, stroke.geometryTransform())
+            .upsertCanvasKeyframe(1_000L, NleTransform(0.4f, 0.4f, 0.5f, 0.5f))
+
+        val resolved = MediaCanvasRenderer.resolvedActiveItems(
+            items = listOf(animated),
+            timelinePositionMs = 1_000L,
+        )
+        assertEquals(1, resolved.size)
+        val resolvedStroke = resolved.single()
+        assertEquals(2, resolvedStroke.strokePaths.size)
+        assertTrue(resolvedStroke.keyframes.isEmpty())
+        assertEquals(0.4f, resolvedStroke.points.first().x, 0.001f)
+        assertEquals(0.9f, resolvedStroke.points.last().x, 0.001f)
+        assertEquals(0.9f, resolvedStroke.additionalStrokes.single().first().y, 0.001f)
+        assertTrue(
+            MediaCanvasRenderer.resolvedActiveItems(
+                items = listOf(animated),
+                timelinePositionMs = 2_000L,
+            ).isEmpty(),
+        )
+
+        val bitmap = Bitmap.createBitmap(200, 200, Bitmap.Config.ARGB_8888)
+        try {
+            MediaCanvasRenderer.drawActive(Canvas(bitmap), listOf(animated), 200, 200, 0L)
+            assertTrue("first sub-path at base geometry", hasVisiblePixelNear(bitmap, 0.2f, 0.2f))
+            assertTrue("second sub-path at base geometry", hasVisiblePixelNear(bitmap, 0.2f, 0.6f))
+            assertFalse(hasVisiblePixelNear(bitmap, 0.65f, 0.4f))
+
+            bitmap.eraseColor(Color.TRANSPARENT)
+            MediaCanvasRenderer.drawActive(Canvas(bitmap), listOf(animated), 200, 200, 1_000L)
+            // End keyframe (0.4, 0.4, 0.5, 0.5) maps both sub-paths into the scaled target rect.
+            assertTrue(
+                "first sub-path should move to the keyframe",
+                hasVisiblePixelNear(bitmap, 0.65f, 0.4f),
+            )
+            assertTrue(
+                "second sub-path should move to the keyframe",
+                hasVisiblePixelNear(bitmap, 0.65f, 0.9f),
+            )
+            assertFalse(
+                "base geometry should be cleared at the end keyframe",
+                hasVisiblePixelNear(bitmap, 0.2f, 0.2f),
+            )
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
     private fun magentaCount(bitmap: Bitmap): Int {
         val pixels = IntArray(bitmap.width * bitmap.height)
         bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
@@ -299,5 +595,24 @@ class MediaCanvasRendererTest {
         val pixels = IntArray(bitmap.width * bitmap.height)
         bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
         return pixels.count { Color.alpha(it) != 0 }
+    }
+
+    private fun hasVisiblePixelNear(
+        bitmap: Bitmap,
+        normalizedX: Float,
+        normalizedY: Float,
+        radiusPx: Int = 2,
+    ): Boolean {
+        val centerX = (normalizedX * bitmap.width).roundToInt()
+        val centerY = (normalizedY * bitmap.height).roundToInt()
+        for (dy in -radiusPx..radiusPx) {
+            for (dx in -radiusPx..radiusPx) {
+                val x = centerX + dx
+                val y = centerY + dy
+                if (x !in 0 until bitmap.width || y !in 0 until bitmap.height) continue
+                if (Color.alpha(bitmap.getPixel(x, y)) != 0) return true
+            }
+        }
+        return false
     }
 }
