@@ -1,5 +1,7 @@
 package dev.volumen.android.ui.library
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -42,6 +44,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -55,8 +58,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
@@ -152,6 +157,18 @@ private data class NleCanvasDragSession(
     val downContentY: Float,
     val pointerDeltaPx: Float = 0f,
     val scrollDeltaPx: Float = 0f,
+)
+
+private class NleScrollTracker {
+    var pixelsPerMs: Float = 0f
+    var viewportWidthPx: Int = 0
+    var scrollPx: Float = 0f
+    var initialCenterApplied: Boolean = true
+}
+
+private data class NleResolvedScroll(
+    val scrollPx: Float,
+    val centerRestored: Boolean,
 )
 
 /** Timeline edit callbacks grouped so the composable keeps a small, verifier-friendly signature. */
@@ -294,11 +311,8 @@ internal fun NleTimeline(
     val trackHeightPx = with(density) { trackHeight.toPx() }
     val scrollOffsetState = rememberSaveable { mutableStateOf(0f) }
     val playheadContentPx = state.playheadTimelineMs * pixelsPerMs * density.density
-    val playheadViewportXPx = playheadContentPx - scrollOffsetState.value
     var viewportWidthPx by remember { mutableStateOf(0) }
-    var previousViewportWidthPx by remember { mutableStateOf(0) }
-    var previousPixelsPerMs by remember { mutableStateOf(pixelsPerMs) }
-    var initialCenterApplied by remember { mutableStateOf(!restore.restoreCenter) }
+    var viewportHeightPx by remember { mutableStateOf(0) }
     val viewportWidthState = rememberUpdatedState(viewportWidthPx)
     val currentOnViewportWidthChanged by rememberUpdatedState(onViewportWidthChanged)
     val currentOnCenterChanged by rememberUpdatedState(onCenterChanged)
@@ -338,9 +352,51 @@ internal fun NleTimeline(
     val currentPixelsPerMs by rememberUpdatedState(pixelsPerMs)
     val currentPlayheadMs by rememberUpdatedState(state.playheadTimelineMs)
     val maxScrollPx = (contentWidthPx - viewportWidthPx).coerceAtLeast(0f)
-    val visibleStartMs = (scrollOffsetState.value / density.density / pixelsPerMs).toLong()
-    val visibleEndMs = ((scrollOffsetState.value + viewportWidthPx) / density.density / pixelsPerMs)
+    val initialPixelsPerMs = pixelsPerMs
+    val initialScrollPx = scrollOffsetState.value
+    val initialRestoreCenter = restore.restoreCenter
+    val scrollTracker = remember {
+        NleScrollTracker().apply {
+            this.pixelsPerMs = initialPixelsPerMs
+            scrollPx = initialScrollPx
+            initialCenterApplied = !initialRestoreCenter
+        }
+    }
+    val resolvedScroll = resolveNleScrollOffset(
+        tracker = scrollTracker,
+        stateScrollPx = scrollOffsetState.value,
+        pixelsPerMs = pixelsPerMs,
+        viewportWidthPx = viewportWidthPx,
+        contentDurationMs = contentDurationMs,
+        restore = restore,
+        zoomMin = zoomMin,
+        zoomMax = zoomMax,
+        playheadMs = state.playheadTimelineMs,
+        density = density.density,
+    )
+    val scrollOffsetPx = resolvedScroll.scrollPx
+    val playheadViewportXPx = playheadContentPx - scrollOffsetPx
+    val visibleStartMs = (scrollOffsetPx / density.density / pixelsPerMs).toLong()
+    val visibleEndMs = ((scrollOffsetPx + viewportWidthPx) / density.density / pixelsPerMs)
         .toLong()
+    SideEffect {
+        scrollTracker.pixelsPerMs = pixelsPerMs
+        scrollTracker.viewportWidthPx = viewportWidthPx
+        scrollTracker.scrollPx = scrollOffsetPx
+        if (resolvedScroll.centerRestored) {
+            scrollTracker.initialCenterApplied = true
+        }
+        if (scrollOffsetState.value != scrollOffsetPx) {
+            scrollOffsetState.value = scrollOffsetPx
+        }
+        if (viewportWidthPx > 0 && pixelsPerMs > 0f) {
+            val centerMs = (
+                (scrollOffsetPx + viewportWidthPx / 2f) /
+                    (density.density * pixelsPerMs)
+                ).roundToLong().coerceIn(0L, contentDurationMs)
+            currentOnCenterChanged(centerMs)
+        }
+    }
 
     LaunchedEffect(project.clips) {
         val session = dragSessionState.value ?: return@LaunchedEffect
@@ -417,69 +473,6 @@ internal fun NleTimeline(
                 }
             }
             delay(16)
-        }
-    }
-
-    LaunchedEffect(
-        pixelsPerMs,
-        viewportWidthPx,
-        contentDurationMs,
-        restore,
-    ) {
-        val width = viewportWidthPx
-        if (width <= 0) return@LaunchedEffect
-        val oldPixels = previousPixelsPerMs
-        val oldWidth = previousViewportWidthPx
-        val currentScroll = scrollOffsetState.value
-        val canRestoreCenter = restore.restoreCenter &&
-            !initialCenterApplied &&
-            restore.zoomRangeReady &&
-            pixelsPerMs in zoomMin..zoomMax
-        val target = when {
-            canRestoreCenter -> {
-                val centerPx = restore.centerMs * pixelsPerMs * density.density
-                (centerPx - width / 2f).coerceIn(0f, maxScrollPx)
-            }
-            oldWidth > 0 && oldWidth != width -> nleScrollForViewportResize(
-                oldScrollOffsetPx = currentScroll,
-                oldViewportWidthPx = oldWidth,
-                newViewportWidthPx = width,
-                oldPixelsPerMs = oldPixels,
-                newPixelsPerMs = pixelsPerMs,
-                contentDurationMs = contentDurationMs,
-                density = density.density,
-            )
-            oldPixels > 0f && oldPixels != pixelsPerMs -> nleScrollForZoom(
-                oldPixelsPerMs = oldPixels,
-                newPixelsPerMs = pixelsPerMs,
-                scrollOffsetPx = currentScroll,
-                viewportWidthPx = width,
-                playheadMs = state.playheadTimelineMs,
-                contentDurationMs = contentDurationMs,
-                density = density.density,
-            )
-            else -> currentScroll
-        }
-        scrollOffsetState.value = target.coerceIn(0f, maxScrollPx)
-        previousPixelsPerMs = pixelsPerMs
-        previousViewportWidthPx = width
-        if (canRestoreCenter || !restore.restoreCenter) {
-            initialCenterApplied = true
-        }
-    }
-
-    LaunchedEffect(
-        scrollOffsetState.value,
-        viewportWidthPx,
-        pixelsPerMs,
-        contentDurationMs,
-    ) {
-        if (viewportWidthPx > 0 && pixelsPerMs > 0f) {
-            val centerMs = (
-                (scrollOffsetState.value + viewportWidthPx / 2f) /
-                    (density.density * pixelsPerMs)
-                ).roundToLong().coerceIn(0L, contentDurationMs)
-            currentOnCenterChanged(centerMs)
         }
     }
 
@@ -819,6 +812,7 @@ internal fun NleTimeline(
                         .clipToBounds()
                         .onSizeChanged {
                             viewportWidthPx = it.width
+                            viewportHeightPx = it.height
                             currentOnViewportWidthChanged((it.width / density.density).dp)
                         },
                 ) {
@@ -834,7 +828,7 @@ internal fun NleTimeline(
                             NleRuler(
                                 durationMs = contentDurationMs,
                                 pixelsPerMs = pixelsPerMs,
-                                scrollOffsetPx = scrollOffsetState.value,
+                                scrollOffsetPx = scrollOffsetPx,
                                 viewportWidthPx = viewportWidthPx,
                             )
                         }
@@ -854,7 +848,7 @@ internal fun NleTimeline(
                                     visibleStartMs = visibleStartMs,
                                     visibleEndMs = visibleEndMs,
                                     viewportWidthPx = viewportWidthPx,
-                                    scrollOffsetPx = scrollOffsetState.value,
+                                    scrollOffsetPx = scrollOffsetPx,
                                     onScrollBy = { delta ->
                                         scrollOffsetState.value = (
                                             scrollOffsetState.value + delta
@@ -963,7 +957,7 @@ internal fun NleTimeline(
                                     visibleStartMs = visibleStartMs,
                                     visibleEndMs = visibleEndMs,
                                     viewportWidthPx = viewportWidthPx,
-                                    scrollOffsetPx = scrollOffsetState.value,
+                                    scrollOffsetPx = scrollOffsetPx,
                                     onScrollBy = { delta ->
                                         scrollOffsetState.value = (
                                             scrollOffsetState.value + delta
@@ -1074,14 +1068,15 @@ internal fun NleTimeline(
                     }
 
                     if (rows.isNotEmpty()) {
+                        val isItemDragging = dragSession != null || canvasDragSession != null
                         val dragGuideX = when {
                             dragSession != null -> (
                                 dragSession.downContentX + dragSession.pointerDeltaPx -
-                                    scrollOffsetState.value
+                                    scrollOffsetPx
                                 )
                             canvasDragSession != null -> (
                                 canvasDragSession.downContentX + canvasDragSession.pointerDeltaPx -
-                                    scrollOffsetState.value
+                                    scrollOffsetPx
                                 )
                             else -> null
                         }
@@ -1110,6 +1105,29 @@ internal fun NleTimeline(
                                 )
                             }
                         }
+                        val ghostSession = dragSession?.takeIf {
+                            it.mode == NleClipDragMode.MOVE
+                        }
+                        val ghostClip = ghostSession?.let { project.clip(it.clipId) }
+                        if (
+                            ghostSession != null &&
+                            ghostClip != null &&
+                            viewportWidthPx > 0 &&
+                            viewportHeightPx > 0
+                        ) {
+                            NleDragGhost(
+                                session = ghostSession,
+                                clip = ghostClip,
+                                project = project,
+                                pixelsPerMs = pixelsPerMs,
+                                clipHeight = clipHeight,
+                                viewportWidthPx = viewportWidthPx,
+                                viewportHeightPx = viewportHeightPx,
+                                scrollOffsetPx = scrollOffsetPx,
+                                verticalScrollPx = verticalScrollState.value,
+                                dragTargetTrackId = dragTargetTrackId,
+                            )
+                        }
                         val playheadHalfWidthPx = with(density) { 14.dp.toPx() }
                         Box(
                             modifier = Modifier
@@ -1121,37 +1139,153 @@ internal fun NleTimeline(
                                     )
                                 }
                                 .width(28.dp)
-                                .fillMaxHeight()
+                                // The parent Box is measured with unbounded height inside the
+                                // vertical scroll, so fillMaxHeight would collapse to the handle
+                                // height and hide the playhead line. Match the known content height
+                                // explicitly so the line spans every track.
+                                .height(contentHeight)
                                 .zIndex(6f)
                                 .testTag("nle-playhead")
-                                .then(playheadDragModifier()),
                         ) {
                             Box(
                                 modifier = Modifier
                                     .align(Alignment.TopCenter)
                                     .width(2.dp)
                                     .fillMaxHeight()
-                                    .background(NlePlayheadColor),
+                                    // When idle the playhead line itself is the yellow guide; while
+                                    // dragging, the guide follows the finger and the playhead turns
+                                    // cyan so both references stay visible.
+                                    .background(
+                                        if (isItemDragging) NlePlayheadColor else NleDragGuideColor,
+                                    ),
                             )
                             Box(
                                 modifier = Modifier
                                     .align(Alignment.TopCenter)
-                                    .width(16.dp)
-                                    .height(20.dp)
-                                    .clip(RoundedCornerShape(bottomStart = 5.dp, bottomEnd = 5.dp))
-                                    .background(NlePlayheadColor),
-                                contentAlignment = Alignment.Center,
+                                    .width(28.dp)
+                                    .height(rulerHeight)
+                                    .then(playheadDragModifier()),
+                                contentAlignment = Alignment.TopCenter,
                             ) {
                                 Box(
                                     modifier = Modifier
-                                        .width(6.dp)
-                                        .height(2.dp)
-                                        .background(Color(0xFF06232B)),
-                                )
+                                        .width(16.dp)
+                                        .height(20.dp)
+                                        .clip(
+                                            RoundedCornerShape(
+                                                bottomStart = 5.dp,
+                                                bottomEnd = 5.dp,
+                                            ),
+                                        )
+                                        .background(NlePlayheadColor),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .width(6.dp)
+                                            .height(2.dp)
+                                            .background(Color(0xFF06232B)),
+                                    )
+                                }
                             }
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+/**
+ * Floating proxy that follows the finger while a clip is being moved. Keeping the actual block
+ * in place avoids row relayout during the drag while still making cross-track drops obvious.
+ */
+@Composable
+private fun NleDragGhost(
+    session: NleDragSession,
+    clip: NleClip,
+    project: NleProject,
+    pixelsPerMs: Float,
+    clipHeight: Dp,
+    viewportWidthPx: Int,
+    viewportHeightPx: Int,
+    scrollOffsetPx: Float,
+    verticalScrollPx: Int,
+    dragTargetTrackId: String?,
+) {
+    val density = LocalDensity.current
+    val pointerX = session.downContentX + session.pointerDeltaPx - scrollOffsetPx
+    val pointerY = session.pointerContentY - verticalScrollPx
+    val minGhostWidthPx = with(density) { 72.dp.toPx() }
+    val maxGhostWidthPx = (viewportWidthPx * 0.72f)
+        .coerceAtLeast(minGhostWidthPx)
+        .coerceAtMost(
+            (viewportWidthPx - with(density) { 16.dp.toPx() }).coerceAtLeast(minGhostWidthPx),
+        )
+    val ghostWidthPx = (clip.outputDurationMs * pixelsPerMs * density.density)
+        .coerceIn(minGhostWidthPx, maxGhostWidthPx)
+    val ghostHeightPx = with(density) { clipHeight.toPx() }
+    val ghostX = (pointerX - ghostWidthPx / 2f)
+        .coerceIn(0f, (viewportWidthPx - ghostWidthPx).coerceAtLeast(0f))
+    val ghostY = (pointerY - ghostHeightPx / 2f)
+        .coerceIn(0f, (viewportHeightPx - ghostHeightPx).coerceAtLeast(0f))
+    val ghostShape = RoundedCornerShape(10.dp)
+    val ghostAudio = project.track(clip.trackId)?.type == NleTrackType.AUDIO
+    val ghostAccent = if (ghostAudio) NleAudioAccent else NleVideoAccent
+    val ghostContainer = if (ghostAudio) NleAudioClipColor else NleVideoClipColor
+    val ghostBorder = if (dragTargetTrackId != null) {
+        MaterialTheme.colorScheme.primary
+    } else {
+        ghostAccent
+    }
+    val targetTrackName = dragTargetTrackId?.let { project.track(it)?.name }
+    val ghostScale = remember { Animatable(0.92f) }
+    LaunchedEffect(Unit) {
+        ghostScale.animateTo(1f, tween(durationMillis = 140))
+    }
+    Box(
+        modifier = Modifier
+            .offset { IntOffset(ghostX.roundToInt(), ghostY.roundToInt()) }
+            .width(with(density) { ghostWidthPx.toDp() })
+            .height(clipHeight)
+            .graphicsLayer {
+                scaleX = ghostScale.value
+                scaleY = ghostScale.value
+            }
+            .shadow(8.dp, ghostShape, clip = false)
+            .clip(ghostShape)
+            .background(ghostContainer.copy(alpha = 0.96f))
+            .border(2.dp, ghostBorder, ghostShape)
+            .zIndex(7f)
+            .testTag("nle-drag-ghost"),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxSize().padding(horizontal = 10.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    project.source(clip.sourceId)?.name.orEmpty().ifBlank { "媒体片段" },
+                    style = MaterialTheme.typography.labelSmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    color = Color.White,
+                )
+                Text(
+                    buildString {
+                        append(formatTrimTime(clip.outputDurationMs))
+                        append(" · ")
+                        append(formatNleTimelineSpeed(clip.speed))
+                        if (targetTrackName != null) {
+                            append(" → ")
+                            append(targetTrackName)
+                        }
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    color = ghostAccent,
+                )
             }
         }
     }
@@ -1527,7 +1661,7 @@ private fun NleClipTrackRow(
     val currentOnScroll by rememberUpdatedState(onScrollBy)
     val currentEnabled by rememberUpdatedState(enabled)
     val rowColor = when {
-        isDropTarget -> MaterialTheme.colorScheme.primary.copy(alpha = 0.22f)
+        isDropTarget -> MaterialTheme.colorScheme.primary.copy(alpha = 0.32f)
         emphasized -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.32f)
         audio -> Color(0xFF162825)
         else -> Color(0xFF241B16)
@@ -1654,6 +1788,7 @@ private fun BoxScope.NleClipBlock(
     val blockStartPx = maxOf(displayStartPx, viewportStartPx)
     val blockEndPx = minOf(displayEndPx, viewportEndPx)
     if (blockEndPx <= blockStartPx) return
+    val blockWidthPx = blockEndPx - blockStartPx
     val blockWidth = ((blockEndPx - blockStartPx) / density.density).coerceAtLeast(2f).dp
     val blockOffset = ((blockStartPx - viewportStartPx) / density.density).dp
     val accent = if (audio) NleAudioAccent else NleVideoAccent
@@ -1674,14 +1809,14 @@ private fun BoxScope.NleClipBlock(
     val handleWidthPx = with(density) { handleWidth.toPx() }
     val currentContentStartPx by rememberUpdatedState(contentStartPx)
     val currentContentTopPx by rememberUpdatedState(contentTopPx)
-    val endHandleOffsetPx = (displayEndPx - handleWidthPx).coerceAtLeast(blockStartPx)
-    val currentEndHandleOffsetPx by rememberUpdatedState(endHandleOffsetPx)
+    val currentSelected by rememberUpdatedState(selected)
+    val currentStartVisible by rememberUpdatedState(startVisible)
+    val currentEndVisible by rememberUpdatedState(endVisible)
+    val currentHandleWidthPx by rememberUpdatedState(handleWidthPx)
+    val currentBlockWidthPx by rememberUpdatedState(blockWidthPx)
 
-    fun gestureModifier(
-        mode: NleClipDragMode,
-    ): Modifier = Modifier.pointerInput(
+    fun itemGestureModifier(): Modifier = Modifier.pointerInput(
         clip.id,
-        mode,
         enabled,
         pixelsPerMs,
         clip.timelineStartMs,
@@ -1689,35 +1824,29 @@ private fun BoxScope.NleClipBlock(
         rowIndex,
     ) {
         if (!enabled) return@pointerInput
-        val start: (Offset) -> Unit = { down ->
-            val handleOffsetPx = if (mode == NleClipDragMode.TRIM_END) {
-                currentEndHandleOffsetPx
-            } else {
-                0f
-            }
-            currentOnDragStart(
-                mode,
-                currentContentStartPx + handleOffsetPx + down.x,
-                currentContentTopPx + down.y,
-            )
-        }
-        if (mode == NleClipDragMode.MOVE) {
-            detectNleClipGestures(
-                onTap = { currentOnTap() },
-                onLongPress = { currentOnLongPress() },
-                onDragStart = start,
-                onDrag = { currentOnDragMove(it) },
-                onDragEnd = { currentOnDragEnd(it) },
-                onDragCancel = { currentOnDragCancel() },
-            )
-        } else {
-            detectNleHorizontalDragGestures(
-                onStart = start,
-                onDrag = { currentOnDragMove(it) },
-                onEnd = { currentOnDragEnd(it) },
-                onCancel = { currentOnDragCancel() },
-            )
-        }
+        detectNleItemGestures(
+            onTap = { currentOnTap() },
+            onLongPress = { currentOnLongPress() },
+            onDragStart = { down, initialDelta ->
+                val mode = resolveNleItemDragMode(
+                    down = down,
+                    initialDelta = initialDelta,
+                    selected = currentSelected,
+                    startVisible = currentStartVisible,
+                    endVisible = currentEndVisible,
+                    handleWidthPx = currentHandleWidthPx,
+                    blockWidthPx = currentBlockWidthPx,
+                )
+                currentOnDragStart(
+                    mode,
+                    currentContentStartPx + down.x,
+                    currentContentTopPx + down.y,
+                )
+            },
+            onDrag = { currentOnDragMove(it) },
+            onDragEnd = { currentOnDragEnd(it) },
+            onDragCancel = { currentOnDragCancel() },
+        )
     }
 
     Box(
@@ -1735,7 +1864,7 @@ private fun BoxScope.NleClipBlock(
                 shape = clipShape,
             )
             .testTag("nle-clip-${clip.id}")
-            .then(gestureModifier(NleClipDragMode.MOVE)),
+            .then(itemGestureModifier()),
     ) {
         Row(modifier = Modifier.fillMaxSize().padding(horizontal = 9.dp, vertical = 4.dp)) {
             Column(
@@ -1770,8 +1899,7 @@ private fun BoxScope.NleClipBlock(
                         .align(Alignment.CenterStart)
                         .width(handleWidth)
                         .fillMaxHeight()
-                        .testTag("nle-clip-trim-start-${clip.id}")
-                        .then(gestureModifier(NleClipDragMode.TRIM_START)),
+                        .testTag("nle-clip-trim-start-${clip.id}"),
                     contentAlignment = Alignment.CenterStart,
                 ) {
                     Box(
@@ -1789,8 +1917,7 @@ private fun BoxScope.NleClipBlock(
                         .align(Alignment.CenterEnd)
                         .width(handleWidth)
                         .fillMaxHeight()
-                        .testTag("nle-clip-trim-end-${clip.id}")
-                        .then(gestureModifier(NleClipDragMode.TRIM_END)),
+                        .testTag("nle-clip-trim-end-${clip.id}"),
                     contentAlignment = Alignment.CenterEnd,
                 ) {
                     Box(
@@ -1991,6 +2118,7 @@ private fun BoxScope.NleCanvasBlock(
     val blockStartPx = maxOf(displayStartPx, viewportStartPx)
     val blockEndPx = minOf(displayEndPx, viewportEndPx)
     if (blockEndPx <= blockStartPx) return
+    val blockWidthPx = blockEndPx - blockStartPx
     val blockWidth = ((blockEndPx - blockStartPx) / density.density).coerceAtLeast(2f).dp
     val blockOffset = ((blockStartPx - viewportStartPx) / density.density).dp
     val corner = 8.dp
@@ -2009,12 +2137,14 @@ private fun BoxScope.NleCanvasBlock(
     val handleWidthPx = with(density) { handleWidth.toPx() }
     val currentContentStartPx by rememberUpdatedState(contentStartPx)
     val currentContentTopPx by rememberUpdatedState(contentTopPx)
-    val endHandleOffsetPx = (displayEndPx - handleWidthPx).coerceAtLeast(blockStartPx)
-    val currentEndHandleOffsetPx by rememberUpdatedState(endHandleOffsetPx)
+    val currentSelected by rememberUpdatedState(selected)
+    val currentStartVisible by rememberUpdatedState(startVisible)
+    val currentEndVisible by rememberUpdatedState(endVisible)
+    val currentHandleWidthPx by rememberUpdatedState(handleWidthPx)
+    val currentBlockWidthPx by rememberUpdatedState(blockWidthPx)
 
-    fun gestureModifier(mode: NleClipDragMode): Modifier = Modifier.pointerInput(
+    fun itemGestureModifier(): Modifier = Modifier.pointerInput(
         item.id,
-        mode,
         enabled,
         pixelsPerMs,
         item.startMs,
@@ -2022,35 +2152,29 @@ private fun BoxScope.NleCanvasBlock(
         rowIndex,
     ) {
         if (!enabled) return@pointerInput
-        val start: (Offset) -> Unit = { down ->
-            val handleOffsetPx = if (mode == NleClipDragMode.TRIM_END) {
-                currentEndHandleOffsetPx
-            } else {
-                0f
-            }
-            currentOnDragStart(
-                mode,
-                currentContentStartPx + handleOffsetPx + down.x,
-                currentContentTopPx + down.y,
-            )
-        }
-        if (mode == NleClipDragMode.MOVE) {
-            detectNleClipGestures(
-                onTap = { currentOnTap() },
-                onLongPress = { currentOnLongPress() },
-                onDragStart = start,
-                onDrag = { currentOnDragMove(it) },
-                onDragEnd = { currentOnDragEnd(it) },
-                onDragCancel = { currentOnDragCancel() },
-            )
-        } else {
-            detectNleHorizontalDragGestures(
-                onStart = start,
-                onDrag = { currentOnDragMove(it) },
-                onEnd = { currentOnDragEnd(it) },
-                onCancel = { currentOnDragCancel() },
-            )
-        }
+        detectNleItemGestures(
+            onTap = { currentOnTap() },
+            onLongPress = { currentOnLongPress() },
+            onDragStart = { down, initialDelta ->
+                val mode = resolveNleItemDragMode(
+                    down = down,
+                    initialDelta = initialDelta,
+                    selected = currentSelected,
+                    startVisible = currentStartVisible,
+                    endVisible = currentEndVisible,
+                    handleWidthPx = currentHandleWidthPx,
+                    blockWidthPx = currentBlockWidthPx,
+                )
+                currentOnDragStart(
+                    mode,
+                    currentContentStartPx + down.x,
+                    currentContentTopPx + down.y,
+                )
+            },
+            onDrag = { currentOnDragMove(it) },
+            onDragEnd = { currentOnDragEnd(it) },
+            onDragCancel = { currentOnDragCancel() },
+        )
     }
 
     Box(
@@ -2068,7 +2192,7 @@ private fun BoxScope.NleCanvasBlock(
                 shape = blockShape,
             )
             .testTag("nle-canvas-${item.id}")
-            .then(gestureModifier(NleClipDragMode.MOVE)),
+            .then(itemGestureModifier()),
     ) {
         Row(
             modifier = Modifier.fillMaxSize().padding(horizontal = 9.dp, vertical = 4.dp),
@@ -2109,8 +2233,7 @@ private fun BoxScope.NleCanvasBlock(
                         .align(Alignment.CenterStart)
                         .width(handleWidth)
                         .fillMaxHeight()
-                        .testTag("nle-canvas-trim-start-${item.id}")
-                        .then(gestureModifier(NleClipDragMode.TRIM_START)),
+                        .testTag("nle-canvas-trim-start-${item.id}"),
                     contentAlignment = Alignment.CenterStart,
                 ) {
                     Box(
@@ -2128,8 +2251,7 @@ private fun BoxScope.NleCanvasBlock(
                         .align(Alignment.CenterEnd)
                         .width(handleWidth)
                         .fillMaxHeight()
-                        .testTag("nle-canvas-trim-end-${item.id}")
-                        .then(gestureModifier(NleClipDragMode.TRIM_END)),
+                        .testTag("nle-canvas-trim-end-${item.id}"),
                     contentAlignment = Alignment.CenterEnd,
                 ) {
                     Box(
@@ -2185,6 +2307,64 @@ private fun BoxScope.NleCanvasBlock(
             )
         }
     }
+}
+
+/**
+ * Resolves the scroll offset synchronously during composition. Updating it only in a
+ * LaunchedEffect made the timeline paint one frame at the new zoom with the old scroll offset,
+ * which showed up as playhead/clip flicker while dragging the zoom slider.
+ */
+private fun resolveNleScrollOffset(
+    tracker: NleScrollTracker,
+    stateScrollPx: Float,
+    pixelsPerMs: Float,
+    viewportWidthPx: Int,
+    contentDurationMs: Long,
+    restore: NleTimelineRestore,
+    zoomMin: Float,
+    zoomMax: Float,
+    playheadMs: Long,
+    density: Float,
+): NleResolvedScroll {
+    if (viewportWidthPx <= 0 || pixelsPerMs <= 0f || density <= 0f) {
+        return NleResolvedScroll(stateScrollPx, centerRestored = !restore.restoreCenter)
+    }
+    val maxScroll = (
+        contentDurationMs.coerceAtLeast(1L) * pixelsPerMs * density - viewportWidthPx
+        ).coerceAtLeast(0f)
+    val restoreCenterNow = restore.restoreCenter &&
+        !tracker.initialCenterApplied &&
+        restore.zoomRangeReady &&
+        pixelsPerMs in zoomMin..zoomMax
+    val target = when {
+        restoreCenterNow -> (
+            restore.centerMs * pixelsPerMs * density - viewportWidthPx / 2f
+            ).coerceIn(0f, maxScroll)
+        tracker.viewportWidthPx > 0 && tracker.viewportWidthPx != viewportWidthPx ->
+            nleScrollForViewportResize(
+                oldScrollOffsetPx = tracker.scrollPx,
+                oldViewportWidthPx = tracker.viewportWidthPx,
+                newViewportWidthPx = viewportWidthPx,
+                oldPixelsPerMs = tracker.pixelsPerMs,
+                newPixelsPerMs = pixelsPerMs,
+                contentDurationMs = contentDurationMs,
+                density = density,
+            )
+        tracker.pixelsPerMs > 0f && tracker.pixelsPerMs != pixelsPerMs -> nleScrollForZoom(
+            oldPixelsPerMs = tracker.pixelsPerMs,
+            newPixelsPerMs = pixelsPerMs,
+            scrollOffsetPx = tracker.scrollPx,
+            viewportWidthPx = viewportWidthPx,
+            playheadMs = playheadMs,
+            contentDurationMs = contentDurationMs,
+            density = density,
+        )
+        else -> stateScrollPx
+    }
+    return NleResolvedScroll(
+        scrollPx = target.coerceIn(0f, maxScroll),
+        centerRestored = restoreCenterNow || !restore.restoreCenter,
+    )
 }
 
 private fun previewCanvasDraft(
@@ -2333,10 +2513,10 @@ private fun formatNleTimelineSpeed(speed: Float): String {
  * Keeping all three in one gesture loop avoids clickable/drag detectors fighting over the same
  * pointer stream.
  */
-private suspend fun PointerInputScope.detectNleClipGestures(
+private suspend fun PointerInputScope.detectNleItemGestures(
     onTap: () -> Unit,
     onLongPress: () -> Unit,
-    onDragStart: (Offset) -> Unit,
+    onDragStart: (down: Offset, initialDelta: Offset) -> Unit,
     onDrag: (Offset) -> Unit,
     onDragEnd: (Offset) -> Unit,
     onDragCancel: () -> Unit,
@@ -2345,6 +2525,9 @@ private suspend fun PointerInputScope.detectNleClipGestures(
         val down = awaitFirstDown(requireUnconsumed = true)
         val pointerId = down.id
         val slop = viewConfiguration.touchSlop
+        // Start dragging a little earlier than the long-press slop so slow cross-track drags do
+        // not lose the race against the long-press timeout and open the context menu instead.
+        val dragStartSlop = slop * 0.65f
         var total = Offset.Zero
         var last = down.position
         val result = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
@@ -2359,7 +2542,7 @@ private suspend fun PointerInputScope.detectNleClipGestures(
                 val delta = change.position - last
                 last = change.position
                 total += delta
-                if (total.getDistance() > slop) {
+                if (total.getDistance() > dragStartSlop) {
                     change.consume()
                     return@withTimeoutOrNull 1
                 }
@@ -2379,7 +2562,7 @@ private suspend fun PointerInputScope.detectNleClipGestures(
             }
             0 -> onTap()
             1 -> {
-                onDragStart(down.position)
+                onDragStart(down.position, total)
                 onDrag(total)
                 var completed = false
                 try {
@@ -2406,33 +2589,25 @@ private suspend fun PointerInputScope.detectNleClipGestures(
     }
 }
 
-private suspend fun PointerInputScope.detectNleHorizontalDragGestures(
-    onStart: (Offset) -> Unit,
-    onDrag: (Offset) -> Unit,
-    onEnd: (Offset) -> Unit,
-    onCancel: () -> Unit,
-) {
-    awaitEachGesture {
-        val down = awaitFirstDown(requireUnconsumed = false)
-        down.consume()
-        val drag = awaitHorizontalTouchSlopOrCancellation(down.id) { change, _ ->
-            change.consume()
-        } ?: return@awaitEachGesture
-        var total = drag.position - down.position
-        onStart(down.position)
-        onDrag(total)
-        var completed = false
-        try {
-            horizontalDrag(drag.id) { change ->
-                total += change.positionChange()
-                onDrag(total)
-                change.consume()
-            }
-            completed = true
-        } finally {
-            if (completed) onEnd(total) else onCancel()
-        }
-    }
+/**
+ * Chooses move vs. trim at drag start. The whole block owns the pointer gesture so trim handles
+ * never swallow taps or long presses. A vertical drag from an edge still moves the clip so it can
+ * be dropped on another track; only a horizontal drag starting in a visible handle trims.
+ */
+private fun resolveNleItemDragMode(
+    down: Offset,
+    initialDelta: Offset,
+    selected: Boolean,
+    startVisible: Boolean,
+    endVisible: Boolean,
+    handleWidthPx: Float,
+    blockWidthPx: Float,
+): NleClipDragMode {
+    if (!selected) return NleClipDragMode.MOVE
+    if (abs(initialDelta.x) < abs(initialDelta.y)) return NleClipDragMode.MOVE
+    if (startVisible && down.x <= handleWidthPx) return NleClipDragMode.TRIM_START
+    if (endVisible && down.x >= blockWidthPx - handleWidthPx) return NleClipDragMode.TRIM_END
+    return NleClipDragMode.MOVE
 }
 
 /**

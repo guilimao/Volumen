@@ -1002,7 +1002,12 @@ private fun NlePreview(
                 state.source?.kind != MediaKind.GIF
             ) {
                 CircularProgressIndicator(
-                    modifier = Modifier.align(Alignment.Center),
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(8.dp)
+                        .size(18.dp)
+                        .testTag("nle-preview-loading"),
+                    strokeWidth = 2.dp,
                     color = NlePrimary,
                 )
             }

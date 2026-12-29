@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalDensity
@@ -18,6 +19,7 @@ import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipe
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.height
 import androidx.compose.ui.unit.width
 import dev.volumen.android.ui.library.MediaCanvasItem
 import dev.volumen.android.ui.library.MediaCanvasType
@@ -27,6 +29,8 @@ import dev.volumen.android.ui.library.NleTimeline
 import dev.volumen.android.ui.library.NleTimelineActions
 import dev.volumen.android.ui.library.NleTimelineRestore
 import dev.volumen.android.ui.library.NleEditorMode
+import dev.volumen.android.ui.library.NleTrack
+import dev.volumen.android.ui.library.NleTrackType
 import dev.volumen.android.ui.library.nleProjectForSource
 import dev.volumen.android.ui.library.nleProjectForSourceWithAudio
 import kotlin.math.abs
@@ -141,6 +145,17 @@ class NleTimelineUiTest {
     }
 
     @Test
+    fun playheadLineSpansAllTracks() {
+        setTimeline(pixelsPerMs = 0.02f)
+
+        val playhead = compose.onNodeWithTag("nle-playhead").getUnclippedBoundsInRoot()
+
+        // Regression guard: fillMaxHeight inside the vertically scrolling row collapsed the
+        // playhead/guide line to the handle height, making the guide invisible outside drags.
+        assertTrue("Playhead height was ${playhead.height}", playhead.height >= 120.dp)
+    }
+
+    @Test
     fun restoringTimelineCenterPutsThatTimeAtTheViewportCenter() {
         var reportedCenterMs = -1L
         setTimeline(
@@ -171,6 +186,109 @@ class NleTimelineUiTest {
         setTimeline(selectedClipIds = setOf("clip-source"), pixelsPerMs = 0.02f)
         compose.onNodeWithTag("nle-clip-trim-start-clip-source").assertExists()
         compose.onNodeWithTag("nle-clip-trim-end-clip-source").assertExists()
+    }
+
+    @Test
+    fun tappingASelectedClipHandleStillTogglesSelection() {
+        var toggledId: String? = null
+        setTimeline(
+            onSelectClip = { toggledId = it },
+            selectedClipIds = setOf("clip-source"),
+            pixelsPerMs = 0.02f,
+        )
+
+        compose.onNodeWithTag("nle-clip-trim-start-clip-source").performTouchInput { click() }
+
+        compose.runOnIdle { assertEquals("clip-source", toggledId) }
+    }
+
+    @Test
+    fun longPressingASelectedClipHandleStillOpensMenu() {
+        setTimeline(selectedClipIds = setOf("clip-source"), pixelsPerMs = 0.02f)
+
+        compose.onNodeWithTag("nle-clip-trim-start-clip-source").performTouchInput {
+            swipe(start = center, end = center, durationMillis = 800)
+        }
+
+        compose.onNodeWithText("已选 1 项").assertExists()
+        compose.onNodeWithText("复制").assertExists()
+    }
+
+    @Test
+    fun verticalDragFromClipEdgeMovesToAnotherTrack() {
+        var movedId: String? = null
+        var targetTrackId: String? = null
+        setTimeline(
+            twoVideoTracks = true,
+            onMoveClips = { _, primary, _, target ->
+                movedId = primary
+                targetTrackId = target
+            },
+        )
+
+        compose.onNodeWithTag("nle-clip-trim-start-clip-source").performTouchInput {
+            swipe(
+                start = center,
+                end = center + Offset(0f, 200f),
+                durationMillis = 300,
+            )
+        }
+
+        compose.runOnIdle {
+            assertEquals("clip-source", movedId)
+            assertEquals("track-video-2", targetTrackId)
+        }
+    }
+
+    @Test
+    fun zoomingKeepsPlayheadStableInTheViewport() {
+        val source = NleMediaSource(
+            id = "source",
+            name = "sample.mp4",
+            uri = "file:///sample.mp4",
+            mime = "video/mp4",
+            durationMs = 10_000,
+            width = 320,
+            height = 180,
+            hasVideo = true,
+            hasAudio = false,
+        )
+        val project = nleProjectForSource(source)
+        val state = MediaTrimEditorState(
+            ready = true,
+            project = project,
+            selectedClipIds = setOf(project.clips.single().id),
+            playheadTimelineMs = 400L,
+            width = 320,
+            height = 180,
+        )
+        val pixelsPerMs = mutableStateOf(0.5f)
+        compose.setContent {
+            MaterialTheme {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    NleTimeline(
+                        state = state,
+                        enabled = true,
+                        snappingEnabled = false,
+                        pixelsPerMs = pixelsPerMs.value,
+                        actions = NleTimelineActions(),
+                        restore = NleTimelineRestore(),
+                    )
+                }
+            }
+        }
+
+        val before = compose.onNodeWithTag("nle-playhead").getUnclippedBoundsInRoot()
+            .let { it.left + it.width / 2 }
+        compose.runOnIdle { pixelsPerMs.value = 0.8f }
+        compose.waitForIdle()
+        val after = compose.onNodeWithTag("nle-playhead").getUnclippedBoundsInRoot()
+            .let { it.left + it.width / 2 }
+
+        assertTrue(
+            "Playhead moved from $before to $after while zooming",
+            abs((after - before).value) < 1.5f,
+        )
     }
 
     @Test
@@ -310,6 +428,7 @@ class NleTimelineUiTest {
         initialCenterMs: Long = 0L,
         restoreCenter: Boolean = false,
         onCenterChanged: (Long) -> Unit = {},
+        twoVideoTracks: Boolean = false,
     ) {
         val source = NleMediaSource(
             id = "source",
@@ -322,12 +441,23 @@ class NleTimelineUiTest {
             hasVideo = true,
             hasAudio = false,
         )
-        val project = nleProjectForSource(source)
+        val baseProject = nleProjectForSource(source)
+        val project = if (twoVideoTracks) {
+            baseProject.copy(
+                tracks = baseProject.tracks + NleTrack(
+                    id = "track-video-2",
+                    type = NleTrackType.VIDEO,
+                    name = "Video 2",
+                ),
+            )
+        } else {
+            baseProject
+        }
         val state = MediaTrimEditorState(
             ready = true,
             project = project,
             selectedClipIds = selectedClipIds ?: setOf(project.clips.single().id),
-            selectedTrackId = project.tracks.single().id,
+            selectedTrackId = project.tracks.first().id,
             playheadTimelineMs = playheadMs,
             width = 320,
             height = 180,
