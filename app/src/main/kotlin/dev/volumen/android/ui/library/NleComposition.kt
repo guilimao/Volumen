@@ -9,10 +9,13 @@ import android.net.Uri
 import androidx.media3.common.C
 import androidx.media3.common.Effect
 import androidx.media3.common.MediaItem
+import androidx.media3.common.OverlaySettings
 import androidx.media3.common.SpeedParameters
+import androidx.media3.common.VideoCompositorSettings
 import androidx.media3.common.audio.ChannelMixingAudioProcessor
 import androidx.media3.common.audio.ChannelMixingMatrix
 import androidx.media3.common.audio.SpeedProvider
+import androidx.media3.common.util.Size
 import androidx.media3.effect.OverlayEffect
 import androidx.media3.effect.Presentation
 import androidx.media3.transformer.Composition
@@ -27,6 +30,9 @@ internal object NleCompositionBuilder {
         canvasItems: List<MediaCanvasItem> = project.canvasItems,
         maximumFrameRate: Int = 60,
     ): Composition {
+        project.strictTrackIssue()?.let { issue ->
+            require(false) { issue }
+        }
         val hasVisibleVideo = project.clips.any { clip ->
             val track = project.track(clip.trackId) ?: return@any false
             val source = project.source(clip.sourceId) ?: return@any false
@@ -34,8 +40,9 @@ internal object NleCompositionBuilder {
         }
         require(hasVisibleVideo) { "A multi-track Composition needs at least one visible video clip" }
 
+        var compositionCompositorSettings: NleVideoCompositorSettings? = null
         val sequences = buildList {
-            var paddedFirstVideoSequence = false
+            val videoClipRanges = mutableMapOf<Int, List<NleTimeRange>>()
             for (track in project.tracks) {
                 // Muted audio tracks and hidden video tracks are omitted entirely. Their items would
                 // otherwise remove both audio and video, which Media3 rejects.
@@ -85,19 +92,53 @@ internal object NleCompositionBuilder {
                     itemCount++
                 }
                 if (itemCount == 0) continue
-                if (track.type == NleTrackType.VIDEO && !paddedFirstVideoSequence &&
-                    cursorMs < project.durationMs
-                ) {
+                // Every video track is padded to the project duration. Besides keeping sequence
+                // timelines aligned, this makes a track that ends early emit explicit gap frames
+                // (made transparent by NleVideoCompositorSettings) instead of holding its last
+                // frame over the layers below.
+                if (track.type == NleTrackType.VIDEO && cursorMs < project.durationMs) {
                     sequenceBuilder.addGap((project.durationMs - cursorMs) * 1_000L)
                 }
+                if (hasVideo) {
+                    val sequenceIndex = size
+                    videoClipRanges[sequenceIndex] = clipEntries
+                        .filter { it.second.video }
+                        .map { (clip, _) ->
+                            val source = project.source(clip.sourceId)
+                            NleTimeRange(
+                                startUs = clip.timelineStartMs * 1_000L,
+                                endUs = clip.timelineEndMs * 1_000L,
+                                overlaySettings = NleVisibleOverlaySettings(
+                                    fitScale(
+                                        projectWidth = project.width,
+                                        projectHeight = project.height,
+                                        sourceWidth = source?.width ?: 0,
+                                        sourceHeight = source?.height ?: 0,
+                                    ),
+                                ),
+                            )
+                        }
+                        .sortedBy(NleTimeRange::startUs)
+                }
                 add(sequenceBuilder.build())
-                if (track.type == NleTrackType.VIDEO) paddedFirstVideoSequence = true
+            }
+            if (videoClipRanges.size > 1) {
+                // Multiple video sequences are composited as layers. Media3's gap frames are
+                // opaque black, so the compositor must make a track transparent wherever that
+                // track has no clip; otherwise a gap on the top track would hide every lower
+                // track instead of showing what the timeline actually contains there.
+                compositionCompositorSettings = NleVideoCompositorSettings(
+                    outputWidth = project.width,
+                    outputHeight = project.height,
+                    clipRangesByInput = videoClipRanges,
+                )
             }
         }
         require(sequences.isNotEmpty()) { "A Composition needs at least one non-empty track" }
 
         val compositionBuilder = Composition.Builder(sequences)
             .setHdrMode(Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL)
+        compositionCompositorSettings?.let(compositionBuilder::setVideoCompositorSettings)
         val compositionVideoEffects = buildList<Effect> {
             if (project.width > 0 && project.height > 0) {
                 add(
@@ -184,4 +225,79 @@ internal object NleCompositionBuilder {
         }
         return builder.build()
     }
+}
+
+internal data class NleTimeRange(
+    val startUs: Long,
+    val endUs: Long,
+    val overlaySettings: OverlaySettings = NleVisibleOverlaySettings(),
+)
+
+internal class NleVisibleOverlaySettings(
+    private val scale: Float = 1f,
+) : OverlaySettings {
+    override fun getScale(): android.util.Pair<Float, Float> = android.util.Pair(scale, scale)
+}
+
+internal object NleTransparentOverlaySettings : OverlaySettings {
+    override fun getAlphaScale(): Float = 0f
+}
+
+/**
+ * Compositor settings for projects with more than one video track.
+ *
+ * Media3 inserts opaque black frames for gaps. When several video sequences are layered, a gap
+ * on the top track would therefore hide every lower track. This makes a track transparent at
+ * times where it has no clip, so the compositor shows the lower layers (or black when no layer
+ * has video), matching the sparse timeline.
+ */
+internal class NleVideoCompositorSettings(
+    private val outputWidth: Int,
+    private val outputHeight: Int,
+    private val clipRangesByInput: Map<Int, List<NleTimeRange>>,
+) : VideoCompositorSettings {
+    override fun getOutputSize(inputSizes: List<Size>): Size {
+        if (outputWidth > 0 && outputHeight > 0) return Size(outputWidth, outputHeight)
+        return inputSizes.firstOrNull() ?: Size.UNKNOWN
+    }
+
+    override fun getOverlaySettings(inputId: Int, presentationTimeUs: Long): OverlaySettings {
+        val ranges = clipRangesByInput[inputId] ?: return NleVisibleOverlaySettings()
+        return ranges.findAt(presentationTimeUs)?.overlaySettings ?: NleTransparentOverlaySettings
+    }
+}
+
+private fun List<NleTimeRange>.findAt(timeUs: Long): NleTimeRange? {
+    var low = 0
+    var high = size - 1
+    while (low <= high) {
+        val mid = (low + high) ushr 1
+        val range = this[mid]
+        when {
+            timeUs < range.startUs -> high = mid - 1
+            timeUs >= range.endUs -> low = mid + 1
+            else -> return range
+        }
+    }
+    return null
+}
+
+/**
+ * Scales a video layer to fit the project frame while preserving its aspect ratio. The
+ * compositor's default overlay scale is one source pixel per output pixel, which would draw a
+ * small imported clip as a tiny rectangle in the middle of a full-size project.
+ */
+private fun fitScale(
+    projectWidth: Int,
+    projectHeight: Int,
+    sourceWidth: Int,
+    sourceHeight: Int,
+): Float {
+    if (projectWidth <= 0 || projectHeight <= 0 || sourceWidth <= 0 || sourceHeight <= 0) {
+        return 1f
+    }
+    return minOf(
+        projectWidth.toFloat() / sourceWidth,
+        projectHeight.toFloat() / sourceHeight,
+    )
 }

@@ -1,5 +1,6 @@
 package dev.volumen.android.ui
 
+import android.net.Uri
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -27,6 +28,7 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.ScaffoldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
@@ -48,9 +50,23 @@ import dev.volumen.android.ui.common.LocalAppContentWidth
 import dev.volumen.android.ui.download.DownloadScreen
 import dev.volumen.android.ui.download.DownloadViewModel
 import dev.volumen.android.ui.library.LibraryScreen
+import dev.volumen.android.ui.library.MediaTrimEditorRoute
 import dev.volumen.android.ui.settings.SettingsScreen
+import dev.volumen.model.MediaKind
 
 private const val DOWNLOAD_ROUTE = "download"
+private const val EDITOR_ROUTE =
+    "editor?taskId={taskId}&outputName={outputName}&outputUri={outputUri}&mediaKind={mediaKind}"
+
+private fun editorRoute(
+    taskId: String,
+    outputName: String,
+    outputUri: String,
+    kind: MediaKind,
+): String = "editor?taskId=${Uri.encode(taskId)}" +
+    "&outputName=${Uri.encode(outputName)}" +
+    "&outputUri=${Uri.encode(outputUri)}" +
+    "&mediaKind=${Uri.encode(kind.name)}"
 
 private data class Destination(
     val route: String,
@@ -74,6 +90,7 @@ fun VolumenApp(
     val navController: NavHostController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route?.substringBefore('?') ?: "download"
+    val isEditor = currentRoute == "editor"
 
     val navigateTo: (Destination) -> Unit = { destination ->
         if (destination.route == DOWNLOAD_ROUTE) {
@@ -102,33 +119,41 @@ fun VolumenApp(
             windowInsets = WindowInsets.statusBars,
         )
     }
+    val noBar: @Composable () -> Unit = {}
+    val editorWindowInsets = WindowInsets(0, 0, 0, 0)
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val useRail = maxWidth >= 840.dp
         if (useRail) {
             Row(modifier = Modifier.fillMaxSize()) {
-                NavigationRail {
-                    destinations.forEach { destination ->
-                        val selected = currentRoute == destination.route
-                        NavigationRailItem(
-                            selected = selected,
-                            onClick = { navigateTo(destination) },
-                            icon = {
-                                Icon(
-                                    if (selected) destination.selectedIcon else destination.icon,
-                                    contentDescription = null,
-                                )
-                            },
-                            label = { Text(destination.label) },
-                        )
+                if (!isEditor) {
+                    NavigationRail {
+                        destinations.forEach { destination ->
+                            val selected = currentRoute == destination.route
+                            NavigationRailItem(
+                                selected = selected,
+                                onClick = { navigateTo(destination) },
+                                icon = {
+                                    Icon(
+                                        if (selected) destination.selectedIcon else destination.icon,
+                                        contentDescription = null,
+                                    )
+                                },
+                                label = { Text(destination.label) },
+                            )
+                        }
                     }
                 }
                 Scaffold(
                     modifier = Modifier.weight(1f),
-                    topBar = railTopBar,
-                    contentWindowInsets = WindowInsets.systemBars
-                        .union(WindowInsets.displayCutout.only(WindowInsetsSides.Right))
-                        .union(WindowInsets.waterfall),
+                    topBar = if (isEditor) noBar else railTopBar,
+                    contentWindowInsets = if (isEditor) {
+                        editorWindowInsets
+                    } else {
+                        WindowInsets.systemBars
+                            .union(WindowInsets.displayCutout.only(WindowInsetsSides.Right))
+                            .union(WindowInsets.waterfall)
+                    },
                 ) { innerPadding ->
                     VolumenNavHost(
                         navController = navController,
@@ -142,24 +167,33 @@ fun VolumenApp(
             }
         } else {
             Scaffold(
-                topBar = phoneTopBar,
-                bottomBar = {
-                    NavigationBar {
-                        destinations.forEach { destination ->
-                            val selected = currentRoute == destination.route
-                            NavigationBarItem(
-                                selected = selected,
-                                onClick = { navigateTo(destination) },
-                                icon = {
-                                    Icon(
-                                        if (selected) destination.selectedIcon else destination.icon,
-                                        contentDescription = null,
-                                    )
-                                },
-                                label = { Text(destination.label) },
-                            )
+                topBar = if (isEditor) noBar else phoneTopBar,
+                bottomBar = if (isEditor) {
+                    noBar
+                } else {
+                    {
+                        NavigationBar {
+                            destinations.forEach { destination ->
+                                val selected = currentRoute == destination.route
+                                NavigationBarItem(
+                                    selected = selected,
+                                    onClick = { navigateTo(destination) },
+                                    icon = {
+                                        Icon(
+                                            if (selected) destination.selectedIcon else destination.icon,
+                                            contentDescription = null,
+                                        )
+                                    },
+                                    label = { Text(destination.label) },
+                                )
+                            }
                         }
                     }
+                },
+                contentWindowInsets = if (isEditor) {
+                    editorWindowInsets
+                } else {
+                    ScaffoldDefaults.contentWindowInsets
                 },
             ) { innerPadding ->
                 VolumenNavHost(
@@ -210,7 +244,51 @@ private fun VolumenNavHost(
                         defaultValue = null
                     }),
                 ) { entry ->
-                    LibraryScreen(initialTaskId = entry.arguments?.getString("taskId"))
+                    LibraryScreen(
+                        initialTaskId = entry.arguments?.getString("taskId"),
+                        onOpenEditor = { taskId, outputName, outputUri, kind ->
+                            navController.navigate(
+                                editorRoute(taskId, outputName, outputUri, kind),
+                            ) {
+                                launchSingleTop = true
+                            }
+                        },
+                    )
+                }
+                composable(
+                    route = EDITOR_ROUTE,
+                    arguments = listOf(
+                        navArgument("taskId") { type = NavType.StringType },
+                        navArgument("outputName") {
+                            type = NavType.StringType
+                            defaultValue = ""
+                        },
+                        navArgument("outputUri") {
+                            type = NavType.StringType
+                            defaultValue = ""
+                        },
+                        navArgument("mediaKind") {
+                            type = NavType.StringType
+                            defaultValue = MediaKind.VIDEO.name
+                        },
+                    ),
+                ) { entry ->
+                    val arguments = entry.arguments
+                    val taskId = arguments?.getString("taskId").orEmpty()
+                    val outputName = arguments?.getString("outputName").orEmpty()
+                    val outputUri = arguments?.getString("outputUri").orEmpty()
+                    val kind = arguments?.getString("mediaKind")
+                        ?.let { name ->
+                            runCatching { MediaKind.valueOf(name) }.getOrNull()
+                        }
+                        ?: MediaKind.VIDEO
+                    MediaTrimEditorRoute(
+                        taskId = taskId,
+                        outputName = outputName,
+                        outputUri = outputUri,
+                        mediaKind = kind,
+                        onDismiss = { navController.popBackStack() },
+                    )
                 }
                 composable("settings") {
                     SettingsScreen()

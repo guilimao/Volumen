@@ -8,7 +8,7 @@ plugins {
 
 android {
     namespace = "dev.volumen.android"
-    compileSdk = 36
+    compileSdk = 37
 
     defaultConfig {
         applicationId = "dev.volumen.android"
@@ -93,6 +93,7 @@ dependencies {
     implementation(libs.androidx.hilt.navigation.compose)
     implementation(libs.coil.compose)
     implementation(libs.coil.gif)
+    implementation(libs.coil.video)
     implementation(libs.media3.common)
     implementation(libs.media3.effect)
     implementation(libs.media3.exoplayer)

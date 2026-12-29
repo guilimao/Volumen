@@ -8,6 +8,7 @@ import coil.ImageLoader
 import coil.ImageLoaderFactory
 import coil.decode.GifDecoder
 import coil.decode.ImageDecoderDecoder
+import coil.decode.VideoFrameDecoder
 import dagger.hilt.android.HiltAndroidApp
 import dev.volumen.android.update.RuntimeUpdateEntryPoint
 import dev.volumen.android.update.RuntimeUpdateWorker
@@ -33,6 +34,7 @@ class VolumenApplication : Application(), ImageLoaderFactory, Configuration.Prov
                 } else {
                     add(GifDecoder.Factory())
                 }
+                add(VideoFrameDecoder.Factory())
             }
             .build()
 

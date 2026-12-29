@@ -7,6 +7,7 @@ package dev.volumen.android.ui.library
 
 import android.content.Context
 import android.net.Uri
+import android.os.Build
 import android.os.SystemClock
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -14,10 +15,13 @@ import androidx.media3.common.AudioAttributes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
+import androidx.media3.effect.MultipleInputVideoGraph
+import androidx.media3.effect.DefaultGlFrameProcessor
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.CompositionPlayer
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import dev.volumen.data.downloads.DownloadRepository
 import dev.volumen.model.DownloadOutput
 import dev.volumen.model.DownloadTask
 import dev.volumen.model.MediaKind
@@ -122,6 +126,7 @@ data class MediaTrimEditorState(
 class MediaTrimViewModel @Inject constructor(
     @ApplicationContext private val context: Context,
     private val repository: MediaTrimRepository,
+    private val downloads: DownloadRepository,
 ) : ViewModel() {
     private val mutableState = MutableStateFlow(MediaTrimEditorState())
     val state = mutableState.asStateFlow()
@@ -136,6 +141,7 @@ class MediaTrimViewModel @Inject constructor(
     private var loadedKey: String? = null
     private var lastExportRequest: MediaTrimRequest? = null
     private var attached = false
+    private var playerUsesMultiVideoPipeline = false
     private val canvasUndoStack = ArrayDeque<List<MediaCanvasItem>>()
     private val canvasRedoStack = ArrayDeque<List<MediaCanvasItem>>()
     private var canvasEditSnapshot: List<MediaCanvasItem>? = null
@@ -151,9 +157,9 @@ class MediaTrimViewModel @Inject constructor(
     private fun isGif(): Boolean =
         mutableState.value.source?.kind == MediaKind.GIF
 
-    fun load(task: DownloadTask, output: DownloadOutput) {
+    fun load(taskId: String, outputName: String, outputUri: String) {
         attached = true
-        val key = "${task.id}\n${output.name}\n${output.uri}"
+        val key = "$taskId\n$outputName\n$outputUri"
         if (key == loadedKey) {
             val current = mutableState.value
             if (current.loading || current.ready) {
@@ -177,17 +183,33 @@ class MediaTrimViewModel @Inject constructor(
         projectUndoStack.clear()
         projectRedoStack.clear()
         lastExportRequest = null
-        sourceTask = task
+        sourceTask = null
         repository.clearResult()
         mutableState.value = MediaTrimEditorState()
         loadJob = viewModelScope.launch {
             try {
+                val task = downloads.getTask(taskId)?.withLegacyOutput()
+                    ?: throw MediaTrimException("下载记录不存在或已删除")
+                val output = task.outputs.firstOrNull {
+                    it.name == outputName && (outputUri.isBlank() || it.uri == outputUri)
+                } ?: task.outputs.firstOrNull { it.name == outputName }
+                    ?: outputUri.takeIf { it.isNotBlank() }?.let { uri ->
+                        DownloadOutput(
+                            name = outputName.ifBlank {
+                                task.outputs.firstOrNull()?.name ?: task.request.title
+                            },
+                            uri = uri,
+                        )
+                    }
+                    ?: throw MediaTrimException("找不到要编辑的媒体文件")
+                sourceTask = task
                 // Cleanup can delete imported NLE sources, so never run it while an export is
                 // reading them; also keep file IO off the main thread.
                 if (!repository.state.value.running) {
                     withContext(Dispatchers.IO) { MediaClipImporter.cleanup(context) }
                 }
                 val source = repository.inspectSource(task, output)
+                if (loadedKey != key) return@launch
                 val durationMs = source.durationMs
                     ?: throw MediaTrimException("无法读取媒体时长")
                 if (durationMs < MEDIA_TRIM_MIN_SEGMENT_MS) {
@@ -200,7 +222,7 @@ class MediaTrimViewModel @Inject constructor(
                 )
                 val project = if (source.kind == MediaKind.VIDEO || source.kind == MediaKind.GIF) {
                     val isGif = source.kind == MediaKind.GIF
-                    nleProjectForSource(
+                    nleProjectForSourceWithAudio(
                         NleMediaSource(
                             id = "base",
                             name = output.name,
@@ -232,7 +254,9 @@ class MediaTrimViewModel @Inject constructor(
                     height = source.height,
                     fps = source.fps,
                     project = project,
-                    selectedClipIds = project?.clips?.firstOrNull()?.id?.let(::setOf) ?: emptySet(),
+                    selectedClipIds = project?.clips
+                        ?.mapTo(mutableSetOf(), NleClip::id)
+                        ?: emptySet(),
                     selectedTrackId = project?.tracks?.firstOrNull()?.id,
                     canvasItems = project?.canvasItems.orEmpty(),
                     composition = if (source.kind == MediaKind.VIDEO) {
@@ -247,6 +271,7 @@ class MediaTrimViewModel @Inject constructor(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Throwable) {
+                if (loadedKey != key) return@launch
                 mutableState.value = mutableState.value.copy(
                     loading = false,
                     error = error.message ?: "无法读取媒体",
@@ -354,24 +379,27 @@ class MediaTrimViewModel @Inject constructor(
                 // asynchronous import; mutators are locked while importing.
                 var project = mutableState.value.project ?: return@launch
                 val before = project
-                var lastClipId: String? = null
+                var lastSourceId: String? = null
+                var lastStartMs = -1L
                 for (source in imported) {
-                    val selectedTrack = project.track(importTrackId.orEmpty())
-                    val trackType = if (source.hasVideo) NleTrackType.VIDEO else NleTrackType.AUDIO
-                    var targetTrack = selectedTrack?.takeIf { it.type == trackType }
-                        ?: project.tracks.firstOrNull { it.type == trackType }
-                    if (targetTrack == null) {
-                        project = project.addTrack(trackType)
-                        targetTrack = project.tracks.last()
+                    val beforeCount = project.clips.size
+                    project = project.addSourceMedia(source, importTrackId, importPlayheadMs)
+                    val added = project.clips.drop(beforeCount)
+                    if (added.isNotEmpty()) {
+                        lastSourceId = source.id
+                        lastStartMs = added.first().timelineStartMs
                     }
-                    project = project.addSourceClip(source, targetTrack.id, importPlayheadMs)
-                    lastClipId = project.clips.lastOrNull { it.sourceId == source.id }?.id
                 }
                 commitProject(project, historySnapshot = before)
+                val lastClips = project.clips.filter {
+                    it.sourceId == lastSourceId && it.timelineStartMs == lastStartMs
+                }
                 mutableState.update {
                     it.copy(
-                        selectedClipIds = lastClipId?.let(::setOf) ?: emptySet(),
-                        selectedTrackId = lastClipId?.let { id -> project.clip(id)?.trackId } ?: it.selectedTrackId,
+                        selectedClipIds = lastClips.mapTo(mutableSetOf(), NleClip::id),
+                        selectedTrackId = lastClips.firstOrNull { clip -> clip.videoEnabled }?.trackId
+                            ?: lastClips.firstOrNull()?.trackId
+                            ?: it.selectedTrackId,
                         notice = "已导入 ${imported.size} 个片段",
                     )
                 }
@@ -620,40 +648,6 @@ class MediaTrimViewModel @Inject constructor(
         if (updated == project) return
         updateProject(updated)
         mutableState.update { it.copy(selectedClipIds = emptySet()) }
-    }
-
-    fun separateSelectedClipAudioVideo() {
-        if (editingLocked()) return
-        if (isGif()) {
-            mutableState.update { it.copy(notice = "GIF 没有音轨，无法分离音视频") }
-            return
-        }
-        val current = mutableState.value
-        val project = current.project ?: return
-        val groups = project.selectedClipGroups(current.selectedClipIds)
-        if (groups.isEmpty()) return
-        val eligible = groups.all { group ->
-            group.size == 1 && project.canSeparateClipAudioVideo(group.single().id)
-        }
-        if (!eligible) {
-            mutableState.update { it.copy(notice = "只有同时包含音视频的片段可以分离") }
-            return
-        }
-        val updated = project.separateClipsAudioVideo(current.selectedClipIds)
-        if (updated == project) {
-            mutableState.update {
-                it.copy(notice = "音频轨数量将达到上限，请先删除空闲音频轨")
-            }
-            return
-        }
-        val selectedAfter = updated.expandClipSelection(current.selectedClipIds)
-        updateProject(updated)
-        mutableState.update {
-            it.copy(
-                selectedClipIds = selectedAfter,
-                notice = "已分离为视频轨和音频轨",
-            )
-        }
     }
 
     fun unlinkSelectedClips() {
@@ -1330,13 +1324,30 @@ class MediaTrimViewModel @Inject constructor(
 
     private fun prepareVideo(source: MediaTrimSource) {
         val composition = mutableState.value.composition ?: return
-        val newPlayer = CompositionPlayer.Builder(context)
+        val project = mutableState.value.project
+        val videoSequences = project?.tracks?.count { track ->
+            track.type == NleTrackType.VIDEO && project.clips.any { it.trackId == track.id }
+        } ?: 0
+        playerUsesMultiVideoPipeline = videoSequences > 1
+        val playerBuilder = CompositionPlayer.Builder(context)
             .setAudioAttributes(AudioAttributes.DEFAULT, /* handleAudioFocus= */ true)
             .experimentalSetEnableReplayableCache(true)
-            .build()
+        if (playerUsesMultiVideoPipeline && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            // MultipleInputVideoGraph does not support seeking; Media3's FrameProcessor path is
+            // the supported multi-sequence preview pipeline (API 28+).
+            playerBuilder.setFrameProcessorFactory(
+                DefaultGlFrameProcessor.Factory.Builder(context).build(),
+            )
+        } else if (playerUsesMultiVideoPipeline) {
+            playerBuilder.setVideoGraphFactory(MultipleInputVideoGraph.Factory())
+        }
+        val newPlayer = playerBuilder.build()
         player = newPlayer
         newPlayer.addListener(object : Player.Listener {
+            private fun isCurrentPlayer(): Boolean = player === newPlayer
+
             override fun onPlaybackStateChanged(playbackState: Int) {
+                if (!isCurrentPlayer()) return
                 when (playbackState) {
                     Player.STATE_READY -> mutableState.update { it.copy(previewReady = true) }
                     Player.STATE_ENDED -> mutableState.update {
@@ -1347,17 +1358,20 @@ class MediaTrimViewModel @Inject constructor(
             }
 
             override fun onVideoSizeChanged(videoSize: VideoSize) {
+                if (!isCurrentPlayer()) return
                 if (videoSize.width > 0 && videoSize.height > 0) {
                     mutableState.update { it.copy(width = videoSize.width, height = videoSize.height) }
                 }
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
+                if (!isCurrentPlayer()) return
                 mutableState.update { it.copy(playing = isPlaying) }
                 if (isPlaying) startPreviewMonitor() else previewJob?.cancel()
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                if (!isCurrentPlayer()) return
                 previewJob?.cancel()
                 mutableState.update {
                     it.copy(
@@ -1622,6 +1636,21 @@ class MediaTrimViewModel @Inject constructor(
                         ?: buildComposition(source, current.segments)
                 }
                 mutableState.update { it.copy(composition = composition, previewReady = false) }
+                // A player created for one video sequence uses SingleInputVideoGraph, which
+                // rejects a second video sequence. Recreate the player whenever the number of
+                // populated video tracks crosses that boundary.
+                val needsMultipleVideoGraph = current.project?.let { project ->
+                    project.tracks.count { track ->
+                        track.type == NleTrackType.VIDEO &&
+                            project.clips.any { clip -> clip.trackId == track.id }
+                    } > 1
+                } ?: false
+                if (needsMultipleVideoGraph != playerUsesMultiVideoPipeline) {
+                    releasePlayer()
+                    prepareVideo(source)
+                    onReady()
+                    return@launch
+                }
                 currentPlayer.setComposition(
                     composition,
                     mutableState.value.playheadTimelineMs.coerceIn(0L, mutableState.value.timelineDurationMs),
@@ -1680,8 +1709,10 @@ class MediaTrimViewModel @Inject constructor(
     }
 
     private fun releasePlayer() {
-        player?.release()
+        val oldPlayer = player
         player = null
+        playerUsesMultiVideoPipeline = false
+        oldPlayer?.release()
     }
 
     private companion object {

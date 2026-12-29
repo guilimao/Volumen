@@ -32,7 +32,9 @@ class NleTimelineUiTest {
 
         compose.onNodeWithTag("nle-ruler").performTouchInput { click(center) }
 
-        compose.runOnIdle { assertTrue("Unexpected seek: $soughtMs", soughtMs in 4_000..6_000) }
+        // The virtualized ruler spans the viewport, so its center maps to the middle of the
+        // visible 10s range rather than the middle of the old content-width ruler.
+        compose.runOnIdle { assertTrue("Unexpected seek: $soughtMs", soughtMs in 7_000..8_500) }
     }
 
     @Test
@@ -138,7 +140,6 @@ class NleTimelineUiTest {
                         onToggleTrackHidden = {},
                         onClearClipSelection = {},
                         onDuplicateSelected = {},
-                        onSeparateSelected = {},
                         onUnlinkSelected = {},
                         onDeleteSelected = {},
                         onRequestSpeedPanel = {},

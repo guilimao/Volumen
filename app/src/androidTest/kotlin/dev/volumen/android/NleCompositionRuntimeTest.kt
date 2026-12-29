@@ -77,7 +77,16 @@ class NleCompositionRuntimeTest {
             tracks = listOf(videoTrack, audioTrack),
             clips = listOf(
                 NleClip("v", videoSource.id, videoTrack.id, 0, 0, 2_000),
-                NleClip("a", audioSource.id, audioTrack.id, 0, 0, 2_000, videoEnabled = false),
+                NleClip(
+                    "a",
+                    audioSource.id,
+                    audioTrack.id,
+                    0,
+                    0,
+                    2_000,
+                    videoEnabled = false,
+                    audioEnabled = true,
+                ),
             ),
         )
         val composition = NleCompositionBuilder.build(

@@ -52,7 +52,7 @@ class NleTimelineTest {
     }
 
     @Test
-    fun sourceFactoryCreatesOneIntegratedVideoTrackClipAndLookups() {
+    fun sourceFactoryCreatesSingleComponentTrackClipAndLookups() {
         val source = mediaSource(width = 1920, height = 1080)
         val project = nleProjectForSource(source)
 
@@ -65,9 +65,10 @@ class NleTimelineTest {
             assertEquals(0L, sourceStartMs)
             assertEquals(source.durationMs, sourceEndMs)
             assertTrue(videoEnabled)
-            assertTrue(audioEnabled)
+            assertFalse(audioEnabled)
             assertNull(linkGroupId)
         }
+        assertNull(project.strictTrackIssue())
         assertEquals(1_920, project.width)
         assertEquals(1_080, project.height)
         assertEquals(source, project.source(source.id))
@@ -76,6 +77,52 @@ class NleTimelineTest {
         assertNull(project.source("missing"))
         assertNull(project.track("missing"))
         assertNull(project.clip("missing"))
+
+        val audioOnly = nleProjectForSource(
+            mediaSource(id = "audio", hasVideo = false, hasAudio = true),
+        )
+        assertEquals(NleTrackType.AUDIO, audioOnly.tracks.single().type)
+        assertFalse(audioOnly.clips.single().videoEnabled)
+        assertTrue(audioOnly.clips.single().audioEnabled)
+        assertNull(audioOnly.strictTrackIssue())
+    }
+
+    @Test
+    fun projectForSourceWithAudioSplitsIntoLinkedVideoOnlyAndAudioOnlyClips() {
+        val source = mediaSource(durationMs = 2_000L)
+        val project = nleProjectForSourceWithAudio(source)
+
+        assertEquals(2, project.tracks.size)
+        assertEquals(NleTrackType.VIDEO, project.tracks[0].type)
+        assertEquals(NleTrackType.AUDIO, project.tracks[1].type)
+        assertEquals(2, project.clips.size)
+        val video = project.clips.single { it.videoEnabled }
+        val audio = project.clips.single { it.audioEnabled }
+        assertEquals(project.tracks[0].id, video.trackId)
+        assertEquals(project.tracks[1].id, audio.trackId)
+        assertFalse(video.audioEnabled)
+        assertFalse(audio.videoEnabled)
+        assertEquals(video.timelineStartMs, audio.timelineStartMs)
+        assertEquals(video.sourceStartMs, audio.sourceStartMs)
+        assertEquals(video.sourceEndMs, audio.sourceEndMs)
+        assertNotNull(video.linkGroupId)
+        assertEquals(video.linkGroupId, audio.linkGroupId)
+        assertNull(project.strictTrackIssue())
+
+        val videoOnly = nleProjectForSourceWithAudio(mediaSource(hasAudio = false))
+        assertEquals(1, videoOnly.tracks.size)
+        assertEquals(1, videoOnly.clips.size)
+        assertNull(videoOnly.clips.single().linkGroupId)
+        assertNull(videoOnly.strictTrackIssue())
+
+        val audioOnly = nleProjectForSourceWithAudio(
+            mediaSource(id = "audio", hasVideo = false, hasAudio = true),
+        )
+        assertEquals(1, audioOnly.tracks.size)
+        assertEquals(NleTrackType.AUDIO, audioOnly.tracks.single().type)
+        assertTrue(audioOnly.clips.single().audioEnabled)
+        assertNull(audioOnly.clips.single().linkGroupId)
+        assertNull(audioOnly.strictTrackIssue())
     }
 
     @Test
@@ -89,7 +136,16 @@ class NleTimelineTest {
             tracks = listOf(visibleVideo, mutedAudio, hiddenVideo),
             clips = listOf(
                 NleClip("video", source.id, visibleVideo.id, 0L, 0L, 1_000L, audioEnabled = false),
-                NleClip("audio", source.id, mutedAudio.id, 0L, 0L, 2_000L, videoEnabled = false),
+                NleClip(
+                    "audio",
+                    source.id,
+                    mutedAudio.id,
+                    0L,
+                    0L,
+                    2_000L,
+                    videoEnabled = false,
+                    audioEnabled = true,
+                ),
                 NleClip("hidden", source.id, hiddenVideo.id, 0L, 0L, 9_000L),
             ),
         )
@@ -117,7 +173,7 @@ class NleTimelineTest {
         assertEquals(2, appended.clips.size)
         assertEquals(1_000L, appended.clips.last().timelineStartMs)
         assertTrue(appended.clips.last().videoEnabled)
-        assertTrue(appended.clips.last().audioEnabled)
+        assertFalse(appended.clips.last().audioEnabled)
         assertSame(project, project.addSourceClip(second, "missing", 0L))
         assertSame(project, project.addSourceClip(second, "track-video", -1L))
 
@@ -144,54 +200,50 @@ class NleTimelineTest {
         val moved = project.moveClip(first.id, 2_000L)
         assertEquals(2_000L, moved.clip(first.id)?.timelineStartMs)
 
-        val separated = nleProjectForSource(mediaSource()).separateClipAudioVideo("clip-source")
+        val separated = nleProjectForSourceWithAudio(mediaSource())
         val videoClip = separated.clips.single { it.videoEnabled }
+        val audioClip = separated.clips.single { it.audioEnabled }
         assertSame(separated, separated.moveClip(videoClip.id, 0L, separated.tracks.last().id))
+        assertSame(separated, separated.moveClip(audioClip.id, 0L, "track-video"))
         val movedOnSameTrack = separated.moveClip(videoClip.id, 500L)
         assertTrue(requireNotNull(movedOnSameTrack.clip(videoClip.id)).videoEnabled)
         assertFalse(requireNotNull(movedOnSameTrack.clip(videoClip.id)).audioEnabled)
     }
 
     @Test
-    fun moveClipNormalizesEnabledFlagsForTheDestinationTrack() {
-        val integrated = nleProjectForSource(mediaSource()).addTrack(NleTrackType.AUDIO)
-        val audioTrackId = integrated.tracks.last().id
-        val movedToAudio = integrated.moveClip("clip-source", 0L, audioTrackId)
-        val audioClip = requireNotNull(movedToAudio.clip("clip-source"))
-        assertEquals(audioTrackId, audioClip.trackId)
-        assertFalse(audioClip.videoEnabled)
-        assertTrue(audioClip.audioEnabled)
+    fun moveClipRejectsCrossTypeTrackMovesAndKeepsComponentsStrict() {
+        val project = nleProjectForSourceWithAudio(mediaSource())
+        val videoTrackId = project.tracks.first { it.type == NleTrackType.VIDEO }.id
+        val audioTrackId = project.tracks.first { it.type == NleTrackType.AUDIO }.id
+        val video = project.clips.single { it.videoEnabled }
+        val audio = project.clips.single { it.audioEnabled }
 
-        val audioDisabled = nleProjectForSource(mediaSource()).let { project ->
-            project.copy(clips = project.clips.map { it.copy(audioEnabled = false) })
-        }
-        val movedOnVideo = audioDisabled.moveClip("clip-source", 100L)
-        assertTrue(requireNotNull(movedOnVideo.clip("clip-source")).videoEnabled)
-        assertFalse(requireNotNull(movedOnVideo.clip("clip-source")).audioEnabled)
-
-        val audioDisabledWithTrack = audioDisabled.addTrack(NleTrackType.AUDIO)
-        val movedDisabledAudioToAudioTrack = audioDisabledWithTrack.moveClip(
-            "clip-source",
-            0L,
-            audioDisabledWithTrack.tracks.last().id,
-        )
-        assertFalse(requireNotNull(movedDisabledAudioToAudioTrack.clip("clip-source")).videoEnabled)
-        assertFalse(requireNotNull(movedDisabledAudioToAudioTrack.clip("clip-source")).audioEnabled)
-
-        val movedBackToVideo = movedToAudio.moveClip("clip-source", 100L, "track-video")
-        assertFalse(requireNotNull(movedBackToVideo.clip("clip-source")).videoEnabled)
-        assertTrue(requireNotNull(movedBackToVideo.clip("clip-source")).audioEnabled)
+        assertSame(project, project.moveClip(video.id, 100L, audioTrackId))
+        assertSame(project, project.moveClip(audio.id, 100L, videoTrackId))
+        val movedVideo = project.moveClip(video.id, 100L, videoTrackId)
+        assertEquals(100L, movedVideo.clip(video.id)?.timelineStartMs)
+        assertTrue(requireNotNull(movedVideo.clip(video.id)).videoEnabled)
+        assertFalse(requireNotNull(movedVideo.clip(video.id)).audioEnabled)
+        val movedAudio = project.moveClip(audio.id, 100L, audioTrackId)
+        assertEquals(100L, movedAudio.clip(audio.id)?.timelineStartMs)
+        assertFalse(requireNotNull(movedAudio.clip(audio.id)).videoEnabled)
+        assertTrue(requireNotNull(movedAudio.clip(audio.id)).audioEnabled)
 
         val videoOnly = nleProjectForSource(mediaSource(hasAudio = false)).addTrack(NleTrackType.AUDIO)
         assertSame(videoOnly, videoOnly.moveClip("clip-source", 0L, videoOnly.tracks.last().id))
         val audioOnly = nleProjectForSource(mediaSource(hasVideo = false))
-        assertSame(audioOnly, audioOnly.moveClip("clip-source", 100L))
+        assertEquals(100L, audioOnly.moveClip("clip-source", 100L).clip("clip-source")?.timelineStartMs)
+        val audioOnlyWithVideo = audioOnly.addTrack(NleTrackType.VIDEO)
+        assertSame(
+            audioOnlyWithVideo,
+            audioOnlyWithVideo.moveClip("clip-source", 100L, audioOnlyWithVideo.tracks.last().id),
+        )
+        assertNull(audioOnly.moveClip("clip-source", 100L, "track-audio").strictTrackIssue())
     }
 
     @Test
     fun linkedGroupMovesAndTrimsAtomicallyWhilePreservingRelativeOffset() {
-        val separated = nleProjectForSource(mediaSource(durationMs = 2_000L))
-            .separateClipAudioVideo("clip-source")
+        val separated = nleProjectForSourceWithAudio(mediaSource(durationMs = 2_000L))
         val video = separated.clips.single { it.videoEnabled }
         val audio = separated.clips.single { it.audioEnabled }
         val audioTrackId = separated.tracks.last().id
@@ -297,10 +349,10 @@ class NleTimelineTest {
 
     @Test
     fun splitClipSynchronizesLinkedAudioAndVideoAndPairsTheNewGroups() {
-        val separated = nleProjectForSource(mediaSource(durationMs = 2_000L))
-            .separateClipAudioVideo("clip-source")
+        val separated = nleProjectForSourceWithAudio(mediaSource(durationMs = 2_000L))
         val originalGroupId = requireNotNull(separated.clips.first().linkGroupId)
-        val split = separated.splitClipAt("clip-source", 500L)
+        val video = separated.clips.single { it.videoEnabled }
+        val split = separated.splitClipAt(video.id, 500L)
 
         assertEquals(4, split.clips.size)
         for (trackId in listOf("track-video", split.tracks.last().id)) {
@@ -320,28 +372,6 @@ class NleTimelineTest {
     }
 
     @Test
-    fun separateClipCreatesLinkedVideoOnlyAndAudioOnlyClips() {
-        val project = nleProjectForSource(mediaSource())
-        val separated = project.separateClipAudioVideo("clip-source")
-
-        assertEquals(2, separated.tracks.size)
-        assertEquals(NleTrackType.AUDIO, separated.tracks.last().type)
-        assertEquals(2, separated.clips.size)
-        val video = separated.clips.single { it.trackId == "track-video" }
-        val audio = separated.clips.single { it.trackId == separated.tracks.last().id }
-        assertTrue(video.videoEnabled)
-        assertFalse(video.audioEnabled)
-        assertFalse(audio.videoEnabled)
-        assertTrue(audio.audioEnabled)
-        assertEquals(video.timelineStartMs, audio.timelineStartMs)
-        assertEquals(video.sourceStartMs, audio.sourceStartMs)
-        assertEquals(video.sourceEndMs, audio.sourceEndMs)
-        assertNotNull(video.linkGroupId)
-        assertEquals(video.linkGroupId, audio.linkGroupId)
-        assertSame(separated, separated.separateClipAudioVideo(video.id))
-    }
-
-    @Test
     fun duplicatePrefersOriginalEndButFallsBackToTrackTail() {
         val project = nleProjectForSource(mediaSource())
         val duplicated = project.duplicateClip("clip-source")
@@ -356,8 +386,7 @@ class NleTimelineTest {
 
     @Test
     fun duplicateCopiesWholeLinkedGroupWithFreshGroupIdAndSafePlacement() {
-        val separated = nleProjectForSource(mediaSource(durationMs = 2_000L))
-            .separateClipAudioVideo("clip-source")
+        val separated = nleProjectForSourceWithAudio(mediaSource(durationMs = 2_000L))
         val video = separated.clips.single { it.videoEnabled }
         val audio = separated.clips.single { it.audioEnabled }
         val audioTrackId = separated.tracks.last().id
@@ -424,8 +453,7 @@ class NleTimelineTest {
         assertFalse(fast.canSplitClipAt("clip-source", 25L))
         assertTrue(fast.canSplitClipAt("clip-source", 100L))
 
-        val separated = nleProjectForSource(mediaSource(durationMs = 2_000L))
-            .separateClipAudioVideo("clip-source")
+        val separated = nleProjectForSourceWithAudio(mediaSource(durationMs = 2_000L))
         val video = separated.clips.single { it.videoEnabled }
         val audio = separated.clips.single { it.audioEnabled }
         val offset = separated.copy(
@@ -448,8 +476,7 @@ class NleTimelineTest {
 
     @Test
     fun selectedLinkGroupsMoveDeleteAndDuplicateAtomically() {
-        val separated = nleProjectForSource(mediaSource(durationMs = 2_000L))
-            .separateClipAudioVideo("clip-source")
+        val separated = nleProjectForSourceWithAudio(mediaSource(durationMs = 2_000L))
         val video = separated.clips.single { it.videoEnabled }
         val audio = separated.clips.single { it.audioEnabled }
 
@@ -474,8 +501,7 @@ class NleTimelineTest {
             .clip("clip-source")?.outputDurationMs)
         assertSame(project, project.setClipsSpeed(setOf("clip-source"), 0.5f))
 
-        val separated = nleProjectForSource(mediaSource(durationMs = 2_000L))
-            .separateClipAudioVideo("clip-source")
+        val separated = nleProjectForSourceWithAudio(mediaSource(durationMs = 2_000L))
         val audioTrack = separated.tracks.single { it.type == NleTrackType.AUDIO }
         val removed = separated.deleteTrack(audioTrack.id)
         assertNull(removed.track(audioTrack.id))
@@ -486,28 +512,76 @@ class NleTimelineTest {
     }
 
     @Test
-    fun batchSeparationReusesOneAudioTrackForNonOverlappingClips() {
-        val project = nleProjectForSource(mediaSource(durationMs = 1_000L))
-            .addSourceClip(mediaSource(id = "second", durationMs = 1_000L), "track-video", 1_000L)
-        assertEquals("Video 2", project.addTrack(NleTrackType.VIDEO).tracks.last().name)
-        val selected = project.clips.mapTo(mutableSetOf(), NleClip::id)
-        val separated = project.separateClipsAudioVideo(selected)
-        assertEquals(1, separated.tracks.count { it.type == NleTrackType.AUDIO })
-        assertEquals(4, separated.clips.size)
-        assertEquals(2, separated.clips.count { it.audioEnabled && !it.videoEnabled })
-        assertEquals(2, separated.clips.count { it.videoEnabled && !it.audioEnabled })
+    fun addSourceMediaSplitsOnImportReusesTracksAndKeepsLinkedPairsAligned() {
+        val project = nleProjectForSourceWithAudio(mediaSource(durationMs = 1_000L))
+        val second = mediaSource(id = "second", durationMs = 1_000L)
+        val imported = project.addSourceMedia(second, preferredTrackId = null, timelineStartMs = 1_000L)
+
+        assertEquals(2, imported.tracks.size)
+        assertEquals(4, imported.clips.size)
+        assertEquals(2, imported.clips.count { it.videoEnabled && !it.audioEnabled })
+        assertEquals(2, imported.clips.count { it.audioEnabled && !it.videoEnabled })
+        val secondGroup = imported.clips.filter { it.sourceId == "second" }
+        assertEquals(2, secondGroup.size)
+        assertEquals(1_000L, secondGroup.single { it.videoEnabled }.timelineStartMs)
+        assertEquals(1_000L, secondGroup.single { it.audioEnabled }.timelineStartMs)
+        assertEquals(1, secondGroup.mapNotNull { it.linkGroupId }.distinct().size)
+        assertNull(imported.strictTrackIssue())
+
+        // Importing into an occupied position moves the whole pair behind both track tails.
+        val third = mediaSource(id = "third", durationMs = 800L)
+        val aligned = imported.addSourceMedia(
+            third,
+            preferredTrackId = imported.tracks.last { it.type == NleTrackType.AUDIO }.id,
+            timelineStartMs = 500L,
+        )
+        val thirdGroup = aligned.clips.filter { it.sourceId == "third" }
+        assertEquals(2, thirdGroup.size)
+        assertEquals(2_000L, thirdGroup.single { it.videoEnabled }.timelineStartMs)
+        assertEquals(2_000L, thirdGroup.single { it.audioEnabled }.timelineStartMs)
+        assertEquals(2, aligned.tracks.size)
+        assertNull(aligned.strictTrackIssue())
+
+        // A source with only one component is placed only on its matching track.
+        val audioOnly = mediaSource(id = "audio-only", hasVideo = false, hasAudio = true)
+        val audioOnlyImported = aligned.addSourceMedia(audioOnly, null, 0L)
+        assertEquals(1, audioOnlyImported.clips.count { it.sourceId == "audio-only" })
+        val audioClip = audioOnlyImported.clips.single { it.sourceId == "audio-only" }
+        assertFalse(audioClip.videoEnabled)
+        assertTrue(audioClip.audioEnabled)
+        assertNull(audioClip.linkGroupId)
+        assertNull(audioOnlyImported.strictTrackIssue())
+
+        val videoOnly = mediaSource(id = "video-only", hasAudio = false)
+        val videoOnlyImported = audioOnlyImported.addSourceMedia(videoOnly, null, 0L)
+        val videoClip = videoOnlyImported.clips.single { it.sourceId == "video-only" }
+        assertTrue(videoClip.videoEnabled)
+        assertFalse(videoClip.audioEnabled)
+        assertNull(videoClip.linkGroupId)
+        assertNull(videoOnlyImported.strictTrackIssue())
+
+        assertSame(project, project.addSourceMedia(second, null, -1L))
+        assertSame(project, project.addSourceMedia(mediaSource(hasVideo = false, hasAudio = false), null, 0L))
     }
 
     @Test
-    fun zoomRangeFitsWholeTimelineAndCapsTheWidestLayout() {
+    fun zoomRangeFitsWholeTimelineAndCapsScrollableContent() {
         val short = nleZoomRange(viewportWidthDp = 360f, durationMs = 10_000L)
         assertEquals(360f / 10_000f, short.min, 0.000001f)
         assertEquals(NLE_MAX_ZOOM_DP_PER_MS, short.max, 0.000001f)
 
-        val long = nleZoomRange(viewportWidthDp = 360f, durationMs = 7_200_000L)
+        val long = nleZoomRange(viewportWidthDp = 360f, durationMs = 7_200_000L, density = 2.625f)
         assertEquals(360f / 7_200_000f, long.min, 0.0000001f)
-        assertTrue(long.max * 7_200_000f <= NLE_MAX_CONTENT_WIDTH_DP + 1f)
+        assertTrue(long.max * 7_200_000f * 2.625f <= NLE_MAX_CONTENT_WIDTH_PX + 1f)
         assertTrue(long.min < long.max)
+
+        val extremelyLong = nleZoomRange(
+            viewportWidthDp = 360f,
+            durationMs = 10_000_000_000L,
+            density = 2.625f,
+        )
+        assertTrue(extremelyLong.max * 10_000_000_000f * 2.625f <= NLE_MAX_CONTENT_WIDTH_PX + 1f)
+        assertTrue(extremelyLong.min < extremelyLong.max)
     }
 
     private fun mediaSource(

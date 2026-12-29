@@ -136,7 +136,6 @@ class NleWorkspaceLayoutTest {
                                 onToggleTrackHidden = {},
                                 onClearClipSelection = {},
                                 onDuplicateSelected = {},
-                                onSeparateSelected = {},
                                 onUnlinkSelected = {},
                                 onDeleteSelected = {},
                                 onRequestSpeedPanel = {},

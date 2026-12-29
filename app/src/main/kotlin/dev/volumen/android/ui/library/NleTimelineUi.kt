@@ -11,7 +11,6 @@ import androidx.compose.foundation.gestures.awaitHorizontalTouchSlopOrCancellati
 import androidx.compose.foundation.gestures.awaitTouchSlopOrCancellation
 import androidx.compose.foundation.gestures.drag
 import androidx.compose.foundation.gestures.horizontalDrag
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -42,6 +41,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -148,7 +148,6 @@ internal fun NleTimeline(
     onToggleTrackHidden: (String) -> Unit,
     onClearClipSelection: () -> Unit,
     onDuplicateSelected: () -> Unit,
-    onSeparateSelected: () -> Unit,
     onUnlinkSelected: () -> Unit,
     onDeleteSelected: () -> Unit,
     onRequestSpeedPanel: () -> Unit,
@@ -187,11 +186,10 @@ internal fun NleTimeline(
         }
         video + NleTimelineRow(key = NLE_CANVAS_ROW_KEY, canvas = true) + audio
     }
-    val horizontalScrollState = rememberScrollState()
     val verticalScrollState = rememberScrollState()
     val density = LocalDensity.current
     val contentDurationMs = maxOf(state.timelineDurationMs, 10_000L)
-    val contentWidth = (contentDurationMs * pixelsPerMs).coerceAtLeast(1f).dp
+    val contentWidthPx = contentDurationMs * pixelsPerMs * density.density
     val rulerHeight = (if (compact) {
         NLE_TIMELINE_COMPACT_RULER_HEIGHT_DP
     } else {
@@ -215,8 +213,9 @@ internal fun NleTimeline(
     val contentHeight = rulerHeight + trackHeight * rows.size
     val rulerHeightPx = with(density) { rulerHeight.toPx() }
     val trackHeightPx = with(density) { trackHeight.toPx() }
-    val playheadXPx = state.playheadTimelineMs * pixelsPerMs * density.density
-    val currentPlayheadXPx by rememberUpdatedState(playheadXPx)
+    val scrollOffsetState = rememberSaveable { mutableStateOf(0f) }
+    val playheadContentPx = state.playheadTimelineMs * pixelsPerMs * density.density
+    val playheadViewportXPx = playheadContentPx - scrollOffsetState.value
     var viewportWidthPx by remember { mutableStateOf(0) }
     val viewportWidthState = rememberUpdatedState(viewportWidthPx)
     val currentOnViewportWidthChanged by rememberUpdatedState(onViewportWidthChanged)
@@ -239,6 +238,15 @@ internal fun NleTimeline(
     val currentOnScrubbingChanged by rememberUpdatedState(onScrubbingChanged)
     val currentContentDurationMs by rememberUpdatedState(contentDurationMs)
     val currentPixelsPerMs by rememberUpdatedState(pixelsPerMs)
+    val currentPlayheadMs by rememberUpdatedState(state.playheadTimelineMs)
+    val maxScrollPx = (contentWidthPx - viewportWidthPx).coerceAtLeast(0f)
+    val visibleStartMs = (scrollOffsetState.value / density.density / pixelsPerMs).toLong()
+    val visibleEndMs = ((scrollOffsetState.value + viewportWidthPx) / density.density / pixelsPerMs)
+        .toLong()
+
+    LaunchedEffect(contentWidthPx, viewportWidthPx) {
+        scrollOffsetState.value = scrollOffsetState.value.coerceIn(0f, maxScrollPx)
+    }
 
     LaunchedEffect(project.clips) {
         val session = dragSessionState.value ?: return@LaunchedEffect
@@ -258,7 +266,7 @@ internal fun NleTimeline(
             if (width > 0) {
                 val pointerX = session.downContentX +
                     session.pointerDeltaPx -
-                    horizontalScrollState.value
+                    scrollOffsetState.value
                 val leftDistance = pointerX
                 val rightDistance = width - pointerX
                 val step = when {
@@ -269,8 +277,10 @@ internal fun NleTimeline(
                     else -> 0f
                 }
                 if (step != 0f) {
-                    val consumed = horizontalScrollState.scrollBy(step)
+                    val target = (scrollOffsetState.value + step).coerceIn(0f, maxScrollPx)
+                    val consumed = target - scrollOffsetState.value
                     if (consumed != 0f) {
+                        scrollOffsetState.value = target
                         dragSessionState.value = session.copy(
                             scrollDeltaPx = session.scrollDeltaPx + consumed,
                         )
@@ -291,10 +301,11 @@ internal fun NleTimeline(
         val oldWidth = contentDurationMs * old * density.density
         val newWidth = contentDurationMs * pixelsPerMs * density.density
         if (oldWidth <= 0f) return@LaunchedEffect
-        val center = horizontalScrollState.value + width / 2f
+        val center = scrollOffsetState.value + width / 2f
         val ratio = (center / oldWidth).coerceIn(0f, 1f)
-        val target = (ratio * newWidth - width / 2f).roundToInt().coerceAtLeast(0)
-        horizontalScrollState.scrollTo(target)
+        val target = (ratio * newWidth - width / 2f)
+            .coerceIn(0f, (newWidth - width).coerceAtLeast(0f))
+        scrollOffsetState.value = target
     }
 
     fun primaryDraftFor(session: NleDragSession): NleClipDraft? {
@@ -371,9 +382,6 @@ internal fun NleTimeline(
     val selectedGroups = project.selectedClipGroups(state.selectedClipIds)
     val videoTrackCount = project.tracks.count { it.type == NleTrackType.VIDEO }
     val audioTrackCount = project.tracks.count { it.type == NleTrackType.AUDIO }
-    val canSeparate = selectedGroups.isNotEmpty() && selectedGroups.all { group ->
-        group.size == 1 && project.canSeparateClipAudioVideo(group.single().id)
-    }
     val canUnlink = project.clips.any { it.id in state.selectedClipIds && it.linkGroupId != null }
     val isGif = state.source?.kind == MediaKind.GIF
     val sortedClips = project.clips.sortedBy { it.timelineStartMs }
@@ -416,13 +424,6 @@ internal fun NleTimeline(
                 ),
             )
         } else {
-            add(
-                NleMenuAction(
-                    label = "分离音视频",
-                    enabled = canSeparate,
-                    onClick = onSeparateSelected,
-                ),
-            )
             add(
                 NleMenuAction(
                     label = "取消链接",
@@ -495,6 +496,37 @@ internal fun NleTimeline(
             } finally {
                 currentOnScrubbingChanged(false)
                 if (!completed) currentOnSeek(positionAt(lastX))
+            }
+        }
+    }
+
+    fun playheadDragModifier(): Modifier = Modifier.pointerInput(enabled) {
+        if (!enabled) return@pointerInput
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = true)
+            down.consume()
+            val startMs = currentPlayheadMs
+            val drag = awaitHorizontalTouchSlopOrCancellation(down.id) { change, _ ->
+                change.consume()
+            } ?: return@awaitEachGesture
+            var totalPx = drag.position.x - down.position.x
+            fun positionAt(deltaPx: Float): Long =
+                (startMs + deltaPx / density.density / currentPixelsPerMs)
+                    .roundToLong()
+                    .coerceIn(0L, currentContentDurationMs.coerceAtLeast(1L))
+            currentOnScrubbingChanged(true)
+            currentOnSeek(positionAt(totalPx))
+            var completed = false
+            try {
+                horizontalDrag(drag.id) { change ->
+                    totalPx += change.positionChange().x
+                    currentOnSeek(positionAt(totalPx))
+                    change.consume()
+                }
+                completed = true
+            } finally {
+                currentOnScrubbingChanged(false)
+                if (!completed) currentOnSeek(positionAt(totalPx))
             }
         }
     }
@@ -632,22 +664,21 @@ internal fun NleTimeline(
                         .onSizeChanged {
                             viewportWidthPx = it.width
                             currentOnViewportWidthChanged((it.width / density.density).dp)
-                        }
-                        .horizontalScroll(horizontalScrollState),
+                        },
                 ) {
-                    Column(modifier = Modifier.width(contentWidth).height(contentHeight)) {
+                    Column(modifier = Modifier.fillMaxWidth().height(contentHeight)) {
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(rulerHeight)
                                 .background(MaterialTheme.colorScheme.surfaceContainerHighest)
                                 .testTag("nle-ruler")
-                                .then(scrubModifier { 0f }),
+                                .then(scrubModifier { scrollOffsetState.value }),
                         ) {
                             NleRuler(
                                 durationMs = contentDurationMs,
                                 pixelsPerMs = pixelsPerMs,
-                                scrollState = horizontalScrollState,
+                                scrollOffsetPx = scrollOffsetState.value,
                                 viewportWidthPx = viewportWidthPx,
                             )
                         }
@@ -660,6 +691,14 @@ internal fun NleTimeline(
                                     pixelsPerMs = pixelsPerMs,
                                     onSelectItem = onSelectCanvasItem,
                                     onClearClipSelection = onClearClipSelection,
+                                    visibleStartMs = visibleStartMs,
+                                    visibleEndMs = visibleEndMs,
+                                    scrollOffsetPx = scrollOffsetState.value,
+                                    onScrollBy = { delta ->
+                                        scrollOffsetState.value = (
+                                            scrollOffsetState.value + delta
+                                            ).coerceIn(0f, maxScrollPx)
+                                    },
                                     itemHeight = canvasItemHeight,
                                     modifier = Modifier.height(trackHeight),
                                 )
@@ -681,6 +720,14 @@ internal fun NleTimeline(
                                     rowIndex = rowIndex,
                                     rulerHeightPx = rulerHeightPx,
                                     rowHeightPx = trackHeightPx,
+                                    visibleStartMs = visibleStartMs,
+                                    visibleEndMs = visibleEndMs,
+                                    scrollOffsetPx = scrollOffsetState.value,
+                                    onScrollBy = { delta ->
+                                        scrollOffsetState.value = (
+                                            scrollOffsetState.value + delta
+                                            ).coerceIn(0f, maxScrollPx)
+                                    },
                                     onClipTap = { clip -> onSelectClip(clip.id) },
                                     onClipLongPress = { clip ->
                                         if (clip.id !in state.selectedClipIds) {
@@ -786,18 +833,30 @@ internal fun NleTimeline(
                     }
 
                     if (rows.isNotEmpty()) {
+                        val dragGuideX = dragSession?.let { session ->
+                            (session.downContentX + session.pointerDeltaPx) -
+                                scrollOffsetState.value
+                        }
+                        if (dragGuideX != null) {
+                            Canvas(modifier = Modifier.fillMaxSize().zIndex(3f)) {
+                                drawLine(
+                                    color = Color(0xFF8BD3FF),
+                                    start = Offset(dragGuideX, 0f),
+                                    end = Offset(dragGuideX, size.height),
+                                    strokeWidth = 2f,
+                                )
+                            }
+                        }
                         Box(
                             modifier = Modifier
-                                .offset { IntOffset(playheadXPx.roundToInt() - 14, 0) }
+                                .offset {
+                                    IntOffset(playheadViewportXPx.roundToInt() - 14, 0)
+                                }
                                 .width(28.dp)
                                 .fillMaxHeight()
                                 .zIndex(4f)
                                 .testTag("nle-playhead")
-                                .then(
-                                    scrubModifier {
-                                        currentPlayheadXPx - with(density) { 14.dp.toPx() }
-                                    },
-                                ),
+                                .then(playheadDragModifier()),
                         ) {
                             Box(
                                 modifier = Modifier
@@ -834,7 +893,7 @@ internal fun NleTimeline(
 private fun NleRuler(
     durationMs: Long,
     pixelsPerMs: Float,
-    scrollState: androidx.compose.foundation.ScrollState,
+    scrollOffsetPx: Float,
     viewportWidthPx: Int,
 ) {
     val density = LocalDensity.current
@@ -858,7 +917,7 @@ private fun NleRuler(
         val majorEvery = if (tickIntervalMs < 1_000L) 5 else 1
         val tickCount = (durationMs / tickIntervalMs).toInt().coerceAtLeast(1)
         val pxPerTick = tickIntervalMs * pixelsPerMs * density.density
-        val visibleStartPx = scrollState.value.toFloat()
+        val visibleStartPx = scrollOffsetPx
         val visibleEndPx = visibleStartPx + viewportWidthPx.toFloat()
         val firstIndex = if (pxPerTick > 0f) {
             (visibleStartPx / pxPerTick).toInt().coerceAtLeast(0)
@@ -872,7 +931,8 @@ private fun NleRuler(
         }
         for (index in firstIndex..lastIndex) {
             val timeMs = index.toLong() * tickIntervalMs
-            val x = timeMs * pixelsPerMs * density.density
+            val x = timeMs * pixelsPerMs * density.density - scrollOffsetPx
+            if (x < -200f || x > size.width + 200f) continue
             val major = index % majorEvery == 0
             drawLine(
                 color = Color(lineColor),
@@ -1031,6 +1091,10 @@ private fun NleClipTrackRow(
     rowIndex: Int,
     rulerHeightPx: Float,
     rowHeightPx: Float,
+    visibleStartMs: Long,
+    visibleEndMs: Long,
+    scrollOffsetPx: Float,
+    onScrollBy: (Float) -> Unit,
     onClipTap: (NleClip) -> Unit,
     onClipLongPress: (NleClip) -> Unit,
     onMenuDismiss: () -> Unit,
@@ -1043,6 +1107,8 @@ private fun NleClipTrackRow(
 ) {
     val audio = track.type == NleTrackType.AUDIO
     val isDropTarget = targetTrackId == track.id
+    val currentOnClear by rememberUpdatedState(onClearClipSelection)
+    val currentOnScroll by rememberUpdatedState(onScrollBy)
     val rowColor = when {
         isDropTarget -> MaterialTheme.colorScheme.primary.copy(alpha = 0.22f)
         emphasized -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.32f)
@@ -1052,8 +1118,11 @@ private fun NleClipTrackRow(
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .pointerInput(onClearClipSelection) {
-                detectNleBackgroundTap(onTap = onClearClipSelection)
+            .pointerInput(Unit) {
+                detectNleBackgroundGestures(
+                    onTap = { currentOnClear() },
+                    onScroll = { currentOnScroll(it) },
+                )
             }
             .background(rowColor)
             .border(
@@ -1073,7 +1142,12 @@ private fun NleClipTrackRow(
                 modifier = Modifier.align(Alignment.CenterStart).padding(start = 10.dp),
             )
         }
-        clips.forEach { clip ->
+        val visibleClips = clips.filter { clip ->
+            (clip.timelineEndMs >= visibleStartMs - 1_000L &&
+                clip.timelineStartMs <= visibleEndMs + 1_000L) ||
+                clip.id in drafts
+        }
+        visibleClips.forEach { clip ->
             key(clip.id) {
                 val clipDraft = drafts[clip.id]
                 NleClipBlock(
@@ -1094,6 +1168,9 @@ private fun NleClipTrackRow(
                     rowIndex = rowIndex,
                     rulerHeightPx = rulerHeightPx,
                     rowHeightPx = rowHeightPx,
+                    visibleStartMs = visibleStartMs,
+                    visibleEndMs = visibleEndMs,
+                    scrollOffsetPx = scrollOffsetPx,
                     onTap = { onClipTap(clip) },
                     onLongPress = { onClipLongPress(clip) },
                     onDragStart = { mode, contentX, contentY ->
@@ -1127,6 +1204,9 @@ private fun BoxScope.NleClipBlock(
     rowIndex: Int,
     rulerHeightPx: Float,
     rowHeightPx: Float,
+    visibleStartMs: Long,
+    visibleEndMs: Long,
+    scrollOffsetPx: Float,
     onTap: () -> Unit,
     onLongPress: () -> Unit,
     onDragStart: (NleClipDragMode, Float, Float) -> Unit,
@@ -1143,21 +1223,30 @@ private fun BoxScope.NleClipBlock(
     val currentOnDragEnd by rememberUpdatedState(onDragEnd)
     val currentOnDragCancel by rememberUpdatedState(onDragCancel)
     val durationMs = (displayEndMs - displayStartMs).coerceAtLeast(1L)
-    val blockWidth = (durationMs * pixelsPerMs).coerceAtLeast(28f).dp
+    val blockStartMs = maxOf(displayStartMs, visibleStartMs - 500L)
+    val blockEndMs = minOf(displayEndMs, visibleEndMs + 500L)
+    if (blockEndMs <= blockStartMs) return
+    val visibleDurationMs = blockEndMs - blockStartMs
+    val blockWidth = (visibleDurationMs * pixelsPerMs).coerceAtLeast(28f).dp
+    val blockOffset = (blockStartMs * pixelsPerMs - scrollOffsetPx / density.density).dp
     val accent = if (audio) NleAudioAccent else NleVideoAccent
     val container = if (audio) NleAudioClipColor else NleVideoClipColor
-    val blockWidthPx = with(density) { blockWidth.toPx() }
     val clipHeightPx = with(density) { clipHeight.toPx() }
-    val contentStartPx = clip.timelineStartMs * pixelsPerMs * density.density
+    val contentStartPx = blockStartMs * pixelsPerMs * density.density
     val contentTopPx = rulerHeightPx +
         rowIndex * rowHeightPx +
         (rowHeightPx - clipHeightPx) / 2f
     val handleWidth = if (blockWidth >= 72.dp) 20.dp else 14.dp
     val handleWidthPx = with(density) { handleWidth.toPx() }
+    val currentContentStartPx by rememberUpdatedState(contentStartPx)
+    val currentContentTopPx by rememberUpdatedState(contentTopPx)
+    val endHandleOffsetPx = (
+        (displayEndMs - blockStartMs) * pixelsPerMs * density.density - handleWidthPx
+        ).coerceAtLeast(0f)
+    val currentEndHandleOffsetPx by rememberUpdatedState(endHandleOffsetPx)
 
     fun gestureModifier(
         mode: NleClipDragMode,
-        handleOffsetPx: Float = 0f,
     ): Modifier = Modifier.pointerInput(
         clip.id,
         mode,
@@ -1165,15 +1254,19 @@ private fun BoxScope.NleClipBlock(
         pixelsPerMs,
         clip.timelineStartMs,
         clip.timelineEndMs,
-        handleOffsetPx,
         rowIndex,
     ) {
         if (!enabled) return@pointerInput
         val start: (Offset) -> Unit = { down ->
+            val handleOffsetPx = if (mode == NleClipDragMode.TRIM_END) {
+                currentEndHandleOffsetPx
+            } else {
+                0f
+            }
             currentOnDragStart(
                 mode,
-                contentStartPx + handleOffsetPx + down.x,
-                contentTopPx + down.y,
+                currentContentStartPx + handleOffsetPx + down.x,
+                currentContentTopPx + down.y,
             )
         }
         if (mode == NleClipDragMode.MOVE) {
@@ -1198,7 +1291,7 @@ private fun BoxScope.NleClipBlock(
     Box(
         modifier = Modifier
             .align(Alignment.CenterStart)
-            .offset(x = (displayStartMs * pixelsPerMs).dp)
+            .offset(x = blockOffset)
             .width(blockWidth)
             .height(clipHeight)
             .alpha(if (dimmed) 0.52f else 1f)
@@ -1246,46 +1339,45 @@ private fun BoxScope.NleClipBlock(
             }
         }
         if (blockWidth >= 36.dp) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.CenterStart)
-                    .width(handleWidth)
-                    .fillMaxHeight()
-                    .then(gestureModifier(NleClipDragMode.TRIM_START)),
-                contentAlignment = Alignment.Center,
-            ) {
+            if (displayStartMs >= blockStartMs) {
                 Box(
                     modifier = Modifier
-                        .width(2.dp)
-                        .height(18.dp)
-                        .background(
-                            if (selected) MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.75f)
-                            else accent.copy(alpha = 0.8f),
-                        ),
-                )
+                        .align(Alignment.CenterStart)
+                        .width(handleWidth)
+                        .fillMaxHeight()
+                        .then(gestureModifier(NleClipDragMode.TRIM_START)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(2.dp)
+                            .height(18.dp)
+                            .background(
+                                if (selected) MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.75f)
+                                else accent.copy(alpha = 0.8f),
+                            ),
+                    )
+                }
             }
-            Box(
-                modifier = Modifier
-                    .align(Alignment.CenterEnd)
-                    .width(handleWidth)
-                    .fillMaxHeight()
-                    .then(
-                        gestureModifier(
-                            NleClipDragMode.TRIM_END,
-                            handleOffsetPx = (blockWidthPx - handleWidthPx).coerceAtLeast(0f),
-                        ),
-                    ),
-                contentAlignment = Alignment.Center,
-            ) {
+            if (displayEndMs <= blockEndMs) {
                 Box(
                     modifier = Modifier
-                        .width(2.dp)
-                        .height(18.dp)
-                        .background(
-                            if (selected) MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.75f)
-                            else accent.copy(alpha = 0.8f),
-                        ),
-                )
+                        .align(Alignment.CenterEnd)
+                        .width(handleWidth)
+                        .fillMaxHeight()
+                        .then(gestureModifier(NleClipDragMode.TRIM_END)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(2.dp)
+                            .height(18.dp)
+                            .background(
+                                if (selected) MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.75f)
+                                else accent.copy(alpha = 0.8f),
+                            ),
+                    )
+                }
             }
         }
         DropdownMenu(
@@ -1330,16 +1422,25 @@ private fun NleCanvasTrackRow(
     pixelsPerMs: Float,
     onSelectItem: (String) -> Unit,
     onClearClipSelection: () -> Unit,
+    visibleStartMs: Long,
+    visibleEndMs: Long,
+    scrollOffsetPx: Float,
+    onScrollBy: (Float) -> Unit,
     itemHeight: Dp,
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
     val detailLineHeight = (32f * density.fontScale).dp
+    val currentOnClear by rememberUpdatedState(onClearClipSelection)
+    val currentOnScroll by rememberUpdatedState(onScrollBy)
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .pointerInput(onClearClipSelection) {
-                detectNleBackgroundTap(onTap = onClearClipSelection)
+            .pointerInput(Unit) {
+                detectNleBackgroundGestures(
+                    onTap = { currentOnClear() },
+                    onScroll = { currentOnScroll(it) },
+                )
             }
             .background(
                 if (emphasized) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.2f)
@@ -1359,14 +1460,23 @@ private fun NleCanvasTrackRow(
                 modifier = Modifier.align(Alignment.CenterStart).padding(start = 10.dp),
             )
         }
-        items.forEach { item ->
+        val visibleItems = items.filter { item ->
+            item.endMs >= visibleStartMs - 1_000L && item.startMs <= visibleEndMs + 1_000L
+        }
+        visibleItems.forEach { item ->
             key(item.id) {
                 val selected = item.id == selectedItemId
-                val width = ((item.endMs - item.startMs) * pixelsPerMs).coerceAtLeast(42f).dp
+                val displayStartMs = maxOf(item.startMs, visibleStartMs - 500L)
+                val displayEndMs = minOf(item.endMs, visibleEndMs + 500L)
+                val width = ((displayEndMs - displayStartMs) * pixelsPerMs)
+                    .coerceAtLeast(42f)
+                    .dp
                 Box(
                     modifier = Modifier
                         .align(Alignment.CenterStart)
-                        .offset(x = (item.startMs * pixelsPerMs).dp)
+                        .offset(
+                            x = (displayStartMs * pixelsPerMs - scrollOffsetPx / density.density).dp,
+                        )
                         .width(width)
                         .height(itemHeight),
                 ) {
@@ -1628,27 +1738,43 @@ private suspend fun PointerInputScope.detectNleHorizontalDragGestures(
 }
 
 /**
- * Clears selection only when a tap reaches the row without being consumed by a clip or trim
- * handle. This observer never consumes events, so it cannot steal drags from children.
+ * Handles taps on empty track space and horizontal panning. Events consumed by a clip or trim
+ * handle are ignored, so child gestures keep priority.
  */
-private suspend fun PointerInputScope.detectNleBackgroundTap(onTap: () -> Unit) {
+private suspend fun PointerInputScope.detectNleBackgroundGestures(
+    onTap: () -> Unit,
+    onScroll: (Float) -> Unit,
+) {
     awaitEachGesture {
         val down = awaitFirstDown(requireUnconsumed = false)
         if (down.isConsumed) return@awaitEachGesture
         var last = down.position
-        var travel = 0f
+        var total = Offset.Zero
+        var dragging = false
         var completedTap = false
         while (true) {
             val event = awaitPointerEvent()
             val change = event.changes.firstOrNull { it.id == down.id } ?: break
             if (!change.pressed) {
-                completedTap = !change.isConsumed
+                completedTap = !dragging && !change.isConsumed
                 break
             }
             val delta = change.position - last
             last = change.position
-            travel += delta.getDistance()
-            if (change.isConsumed || travel > viewConfiguration.touchSlop) break
+            total += delta
+            if (change.isConsumed) break
+            if (!dragging &&
+                abs(total.x) > viewConfiguration.touchSlop &&
+                abs(total.x) > abs(total.y)
+            ) {
+                dragging = true
+            }
+            if (dragging) {
+                onScroll(-delta.x)
+                change.consume()
+            } else if (abs(total.y) > viewConfiguration.touchSlop) {
+                break
+            }
         }
         if (completedTap) onTap()
     }

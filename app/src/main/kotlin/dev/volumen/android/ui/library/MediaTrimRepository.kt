@@ -6,6 +6,7 @@
 package dev.volumen.android.ui.library
 
 import android.content.Context
+import android.media.metrics.LogSessionId
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
@@ -19,8 +20,11 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.SpeedParameters
 import androidx.media3.common.audio.SpeedProvider
 import androidx.media3.common.Effect
+import androidx.media3.common.Format
 import androidx.media3.effect.OverlayEffect
+import androidx.media3.transformer.Codec
 import androidx.media3.transformer.Composition
+import androidx.media3.transformer.DefaultEncoderFactory
 import androidx.media3.transformer.EditedMediaItem
 import androidx.media3.transformer.EditedMediaItemSequence
 import androidx.media3.transformer.Effects
@@ -46,7 +50,6 @@ import java.io.InputStream
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.ConcurrentHashMap
-import kotlin.math.roundToLong
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -70,7 +73,6 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
-import pl.droidsonroids.gif.GifDrawable
 
 enum class MediaTrimPhase {
     IDLE,
@@ -141,67 +143,43 @@ class MediaTrimRepository(
             return inspectVideo(inspected.output)
         }
 
-        val probeDirectory = File(context.cacheDir, "media-trim-probe/${UUID.randomUUID()}")
-        val (metadata, frameCount) = withContext(Dispatchers.IO) {
-            try {
-                val input = copyInput(
-                    inspected.output,
-                    probeDirectory,
-                    "gif",
-                    maxBytes = GifFrameExporter.MAX_INPUT_BYTES,
-                )
-                val probe = converter.probeMetadata(input)
-                    ?: throw MediaTrimException("无法探测 GIF 元数据，请确认文件有效且 FFmpeg 可用")
-                validateGifHeader(input)
-                val gif = try {
-                    GifDrawable(input)
-                } catch (error: IOException) {
-                    throw MediaTrimException("无法解码 GIF 动画：${error.message ?: "文件无效"}")
-                } catch (error: IllegalArgumentException) {
-                    throw MediaTrimException("无法解码 GIF 动画：${error.message ?: "文件无效"}")
-                } catch (error: OutOfMemoryError) {
-                    throw MediaTrimException("GIF 过大，内存不足，请先压缩后再试")
-                } catch (error: UnsatisfiedLinkError) {
-                    throw MediaTrimException("当前设备无法加载 GIF 解码器")
-                }
-                try {
-                    probe to gif.numberOfFrames
-                } finally {
-                    runCatching { gif.recycle() }
-                }
+        // GIF metadata comes from GifDrawable directly; the source is never copied into the cache.
+        val gifSource = GifSource.from(context, inspected.output)
+            ?: throw MediaTrimException("不支持的 GIF 源地址")
+        val info = withContext(Dispatchers.IO) {
+            val inspectedGif = try {
+                inspectGif(gifSource)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: MediaTrimException) {
                 throw error
             } catch (error: ConversionException) {
                 throw error
+            } catch (error: SecurityException) {
+                throw MediaTrimException("没有读取 GIF 文件的权限")
             } catch (error: OutOfMemoryError) {
                 throw MediaTrimException("GIF 过大，内存不足，请先压缩后再试")
             } catch (error: Exception) {
                 throw MediaTrimException("无法读取 GIF 元数据：${error.message ?: "文件无效"}")
-            } finally {
-                probeDirectory.deleteRecursively()
             }
+            inspectedGif ?: throw MediaTrimException("无法解码 GIF 动画：文件无效")
         }
-        if (metadata.isStillImage) throw MediaTrimException("这是静态图片，不是可裁剪的 GIF 动图")
-        if (frameCount <= 1) throw MediaTrimException("这是单帧 GIF，不是可裁剪的动画")
-        if (frameCount > GifFrameExporter.MAX_SOURCE_FRAMES) {
+        if (info.frameCount <= 1) throw MediaTrimException("这是单帧 GIF，不是可裁剪的动画")
+        if (info.frameCount > GifFrameExporter.MAX_SOURCE_FRAMES) {
             throw MediaTrimException("GIF 帧数过多，请先压缩后再剪辑")
         }
-        val durationMs = metadata.durationSeconds
-            ?.takeIf { it.isFinite() && it > 0 }
-            ?.let { (it * 1_000).roundToLong() }
-            ?: throw MediaTrimException("无法读取 GIF 动画时长")
-        if (metadata.width <= 0 || metadata.height <= 0) {
+        if (info.durationMs <= 0L) throw MediaTrimException("无法读取 GIF 动画时长")
+        if (info.header.width <= 0 || info.header.height <= 0) {
             throw MediaTrimException("无法读取 GIF 原生尺寸")
         }
+        val averageFps = info.frameCount * 1_000.0 / info.durationMs
         return MediaTrimSource(
             output = inspected.output,
             kind = MediaKind.GIF,
-            durationMs = durationMs,
-            width = metadata.width,
-            height = metadata.height,
-            fps = metadata.fps,
+            durationMs = info.durationMs,
+            width = info.header.width,
+            height = info.header.height,
+            fps = averageFps.takeIf { it.isFinite() && it > 0.0 },
             hasAudio = false,
         )
     }
@@ -386,9 +364,14 @@ class MediaTrimRepository(
         var publishedUri: Uri? = null
         var createdTaskId: String? = null
         return try {
-            val input = if (request.project == null) {
+            val input = if (request.project == null && kind != MediaKind.GIF) {
                 withContext(Dispatchers.IO) {
-                    copyInput(source, workDirectory, if (kind == MediaKind.GIF) "gif" else null)
+                    copyInput(
+                        output = source,
+                        directory = workDirectory,
+                        forcedExtension = null,
+                        cancellation = active.conversionCancellation,
+                    )
                 }
             } else {
                 null
@@ -413,7 +396,8 @@ class MediaTrimRepository(
                 )
                 kind == MediaKind.GIF -> exportGif(
                     active = active,
-                    input = requireNotNull(input),
+                    source = GifSource.from(context, source)
+                        ?: throw MediaTrimException("不支持的 GIF 源地址"),
                     outputDirectory = outputDirectory,
                     segments = request.segments,
                     canvasItems = request.canvasItems,
@@ -544,6 +528,7 @@ class MediaTrimRepository(
                     output = DownloadOutput(source.name, source.uri),
                     directory = File(workDirectory, "sources/$index"),
                     forcedExtension = null,
+                    cancellation = active.conversionCancellation,
                 )
                 source.id to Uri.fromFile(copied)
             }.toMap()
@@ -554,14 +539,20 @@ class MediaTrimRepository(
             sourceUris = sourceUris,
             canvasItems = project.canvasItems,
         )
-        exportWithTransformer(active = active, composition = composition, output = output)
+        exportWithTransformer(
+            active = active,
+            composition = composition,
+            output = output,
+            targetWidth = project.width,
+            targetHeight = project.height,
+        )
         if (!output.isFile || output.length() <= 0) throw MediaTrimException("Media3 未生成有效输出")
         return output
     }
 
     private suspend fun exportGif(
         active: ActiveTrim,
-        input: File,
+        source: GifSource,
         outputDirectory: File,
         segments: List<TrimSegment>,
         canvasItems: List<MediaCanvasItem>,
@@ -574,7 +565,7 @@ class MediaTrimRepository(
         )
         val frameDirectory = File(outputDirectory, "frames").apply { mkdirs() }
         val extracted = GifFrameExporter.extract(
-            input = input,
+            input = source,
             outputDirectory = frameDirectory,
             segments = segments,
             canvasItems = canvasItems,
@@ -607,6 +598,8 @@ class MediaTrimRepository(
         active: ActiveTrim,
         composition: Composition,
         output: File,
+        targetWidth: Int = 0,
+        targetHeight: Int = 0,
     ): ExportResult = coroutineScope {
         val progressJob = launch(Dispatchers.Main.immediate) {
             val holder = ProgressHolder()
@@ -639,7 +632,20 @@ class MediaTrimRepository(
         }
         try {
             suspendCancellableCoroutine { continuation ->
-                val transformer = Transformer.Builder(context)
+                val transformerBuilder = Transformer.Builder(context)
+                if (targetWidth > 0 && targetHeight > 0) {
+                    // Project exports are H.264 MP4 like the single-track editor export. Keeping
+                    // the codec explicit avoids HEVC fallbacks that can silently change the size.
+                    transformerBuilder.setVideoMimeType("video/avc")
+                    transformerBuilder.setEncoderFactory(
+                        ProjectSizeEncoderFactory(
+                            delegate = DefaultEncoderFactory.Builder(context).build(),
+                            width = targetWidth,
+                            height = targetHeight,
+                        ),
+                    )
+                }
+                val transformer = transformerBuilder
                     .addListener(object : Transformer.Listener {
                         override fun onCompleted(composition: Composition, result: ExportResult) {
                             if (continuation.isActive) continuation.resume(result)
@@ -704,6 +710,7 @@ class MediaTrimRepository(
         directory: File,
         forcedExtension: String?,
         maxBytes: Long = MAX_COPY_BYTES,
+        cancellation: ConversionCancellation? = null,
     ): File {
         if (!directory.exists() && !directory.mkdirs()) throw MediaTrimException("无法创建裁剪临时目录")
         val extension = forcedExtension ?: output.name.substringAfterLast('.', "")
@@ -720,7 +727,9 @@ class MediaTrimRepository(
                     val length = source.length()
                     if (length > maxBytes) throw MediaTrimException("源文件过大，无法裁剪")
                     ensureCopySpace(directory, length)
-                    source.inputStream().use { input -> copyCancellable(input, destination, maxBytes) }
+                    source.inputStream().use { input ->
+                        copyCancellable(input, destination, maxBytes, cancellation)
+                    }
                 }
                 "content" -> {
                     val knownSize = queryContentSize(uri)
@@ -729,7 +738,7 @@ class MediaTrimRepository(
                     }
                     ensureCopySpace(directory, knownSize ?: 0L)
                     context.contentResolver.openInputStream(uri)?.use { input ->
-                        copyCancellable(input, destination, maxBytes)
+                        copyCancellable(input, destination, maxBytes, cancellation)
                     } ?: throw MediaTrimException("无法读取源文件")
                 }
                 else -> throw MediaTrimException("不支持的源文件地址")
@@ -738,7 +747,12 @@ class MediaTrimRepository(
             throw error
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (error: ConversionException) {
+            throw error
         } catch (error: Exception) {
+            if (cancellation?.isCancelled == true) {
+                throw ConversionException(ConversionException.Kind.CANCELLED, "裁剪已取消", error)
+            }
             throw MediaTrimException("无法读取源文件：${error.message ?: "未知错误"}")
         }
         if (!destination.isFile || destination.length() <= 0L) {
@@ -751,18 +765,33 @@ class MediaTrimRepository(
         input: InputStream,
         destination: File,
         maxBytes: Long = MAX_COPY_BYTES,
+        cancellation: ConversionCancellation? = null,
     ) {
         var totalBytes = 0L
-        destination.outputStream().use { output ->
-            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-            while (true) {
-                currentCoroutineContext().ensureActive()
-                val read = input.read(buffer)
-                if (read < 0) break
-                totalBytes += read
-                if (totalBytes > maxBytes) throw MediaTrimException("源文件过大，无法裁剪")
-                output.write(buffer, 0, read)
+        try {
+            destination.outputStream().use { output ->
+                val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    if (cancellation?.isCancelled == true) {
+                        throw ConversionException(ConversionException.Kind.CANCELLED, "裁剪已取消")
+                    }
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    totalBytes += read
+                    if (totalBytes > maxBytes) throw MediaTrimException("源文件过大，无法裁剪")
+                    output.write(buffer, 0, read)
+                }
             }
+        } catch (error: ConversionException) {
+            throw error
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            if (cancellation?.isCancelled == true) {
+                throw ConversionException(ConversionException.Kind.CANCELLED, "裁剪已取消", error)
+            }
+            throw error
         }
     }
 
@@ -960,4 +989,37 @@ internal fun mediaTrimComposition(
         )
     }
     return compositionBuilder.build()
+}
+
+/**
+ * Forces the exported video encoder to the project frame size.
+ *
+ * For a multi-track composition whose first sequence starts with a gap, Media3 derives the
+ * encoder's initial format from the first real clip (which may be a small imported clip) before the
+ * composition's Presentation effect is applied, and the encoder is not resized afterwards. The
+ * project size is the actual output contract, so keep it fixed here while delegating codec
+ * selection and fallback to Media3's default encoder factory.
+ */
+private class ProjectSizeEncoderFactory(
+    private val delegate: Codec.EncoderFactory,
+    private val width: Int,
+    private val height: Int,
+) : Codec.EncoderFactory {
+    private fun sized(format: Format): Format = format.buildUpon()
+        .setWidth(width)
+        .setHeight(height)
+        .build()
+
+    override fun createForAudioEncoding(format: Format, logSessionId: LogSessionId?): Codec =
+        delegate.createForAudioEncoding(format, logSessionId)
+
+    override fun createForVideoEncoding(format: Format, logSessionId: LogSessionId?): Codec =
+        delegate.createForVideoEncoding(sized(format), logSessionId)
+
+    override fun isVideoFormatSupported(format: Format): Boolean =
+        delegate.isVideoFormatSupported(sized(format))
+
+    override fun audioNeedsEncoding(): Boolean = delegate.audioNeedsEncoding()
+
+    override fun videoNeedsEncoding(): Boolean = delegate.videoNeedsEncoding()
 }

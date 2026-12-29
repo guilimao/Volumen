@@ -57,14 +57,17 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.Dp
 import androidx.core.app.ActivityCompat
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import coil.compose.AsyncImage
+import coil.compose.SubcomposeAsyncImage
 import dev.volumen.android.ui.common.formatBytes
 import dev.volumen.android.ui.common.formatDate
 import dev.volumen.android.ui.common.listHorizontalPadding
@@ -72,6 +75,7 @@ import dev.volumen.android.ui.common.openDownload
 import dev.volumen.android.ui.common.shareDownload
 import dev.volumen.converter.MediaMetadata
 import dev.volumen.model.DownloadOutput
+import dev.volumen.model.DownloadTask
 import dev.volumen.model.MediaKind
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -89,11 +93,10 @@ private fun LibraryOutputRow(
         val stacked = maxWidth < 240.dp
         if (stacked) {
             Column(modifier = Modifier.fillMaxWidth()) {
-                Text(
-                    output.name,
+                FileNameText(
+                    name = output.name,
                     style = MaterialTheme.typography.bodySmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                    color = MaterialTheme.colorScheme.onSurface,
                     modifier = Modifier.fillMaxWidth().clickable(onClick = onSelect),
                 )
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -120,11 +123,10 @@ private fun LibraryOutputRow(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    output.name,
+                FileNameText(
+                    name = output.name,
                     style = MaterialTheme.typography.bodySmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                    color = MaterialTheme.colorScheme.onSurface,
                     modifier = Modifier.weight(1f).clickable(onClick = onSelect),
                 )
                 IconButton(onClick = onOpen) {
@@ -148,7 +150,11 @@ private fun LibraryOutputRow(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun LibraryScreen(viewModel: LibraryViewModel = hiltViewModel(), initialTaskId: String? = null) {
+fun LibraryScreen(
+    viewModel: LibraryViewModel = hiltViewModel(),
+    initialTaskId: String? = null,
+    onOpenEditor: (taskId: String, outputName: String, outputUri: String, kind: MediaKind) -> Unit = { _, _, _, _ -> },
+) {
     val completed by viewModel.completed.collectAsStateWithLifecycle()
     val conversionState by viewModel.conversionState.collectAsStateWithLifecycle()
     val scanState by viewModel.scanState.collectAsStateWithLifecycle()
@@ -195,14 +201,11 @@ fun LibraryScreen(viewModel: LibraryViewModel = hiltViewModel(), initialTaskId: 
         permissionPermanentlyDenied && !canAskForPermissions -> "前往设置授权"
         else -> "授权并扫描"
     }
-    var deleteTargetId by remember { mutableStateOf<String?>(null) }
-    var selectedTaskId by remember { mutableStateOf<String?>(null) }
-    var selectedOutputName by remember { mutableStateOf<String?>(null) }
-    var selectedOutputUri by remember { mutableStateOf<String?>(null) }
-    var selectedAction by remember { mutableStateOf<ConversionAction?>(null) }
-    var trimTaskId by rememberSaveable { mutableStateOf<String?>(null) }
-    var trimOutputName by rememberSaveable { mutableStateOf<String?>(null) }
-    var trimOutputUri by rememberSaveable { mutableStateOf<String?>(null) }
+    var deleteTargetId by rememberSaveable { mutableStateOf<String?>(null) }
+    var selectedTaskId by rememberSaveable { mutableStateOf<String?>(null) }
+    var selectedOutputName by rememberSaveable { mutableStateOf<String?>(null) }
+    var selectedOutputUri by rememberSaveable { mutableStateOf<String?>(null) }
+    var selectedAction by rememberSaveable { mutableStateOf<ConversionAction?>(null) }
     val listState = rememberLazyListState()
     var highlight by remember { mutableStateOf<Pair<String, Long>?>(null) }
     var highlightCounter by remember { mutableStateOf(0L) }
@@ -280,12 +283,6 @@ fun LibraryScreen(viewModel: LibraryViewModel = hiltViewModel(), initialTaskId: 
         gifMetadata = viewModel.probeGifMetadata(output)
         gifProbeRequested = false
     }
-
-    val trimTask = completed.firstOrNull { it.id == trimTaskId }
-    val trimOutput = trimTask?.outputs?.firstOrNull {
-        it.name == trimOutputName && (trimOutputUri == null || it.uri == trimOutputUri)
-    } ?: trimTask?.outputs?.firstOrNull { it.name == trimOutputName }
-        ?: trimTask?.outputs?.firstOrNull()
 
     LazyColumn(
         state = listState,
@@ -402,59 +399,47 @@ fun LibraryScreen(viewModel: LibraryViewModel = hiltViewModel(), initialTaskId: 
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            val thumbnail = task.request.thumbnail
-                            if (thumbnail != null) {
-                                AsyncImage(
-                                    model = thumbnail,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(thumbnailSize).clip(RoundedCornerShape(10.dp)),
-                                    contentScale = ContentScale.Crop,
-                                )
-                            } else {
-                                Surface(
-                                    modifier = Modifier.size(thumbnailSize),
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = MaterialTheme.colorScheme.surfaceVariant,
-                                ) {
-                                    Box(
-                                        modifier = Modifier.fillMaxSize(),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        Icon(
-                                            if (
-                                                task.request.mediaKind == MediaKind.IMAGE ||
-                                                task.request.mediaKind == MediaKind.GIF ||
-                                                task.request.mediaKind == MediaKind.GALLERY
-                                            ) {
-                                                Icons.Outlined.Image
-                                            } else {
-                                                Icons.Outlined.VideoLibrary
-                                            },
-                                            contentDescription = null,
-                                            modifier = Modifier.size(28.dp),
-                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    }
-                                }
-                            }
+                            LibraryThumbnail(task = task, size = thumbnailSize)
                             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text(
-                                    task.request.title,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    listOfNotNull(
-                                        task.outputName?.takeIf { it != task.request.title },
-                                        task.progress.totalBytes?.let(::formatBytes),
-                                        formatDate(task.completedAtEpochMs ?: task.createdAtEpochMs),
-                                    ).joinToString(" · "),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                                val titleIsFileName = task.outputName == null ||
+                                    task.outputName == task.request.title
+                                if (titleIsFileName) {
+                                    FileNameText(
+                                        name = task.request.title,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 2,
+                                    )
+                                } else {
+                                    Text(
+                                        task.request.title,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                val metadata = listOfNotNull(
+                                    task.progress.totalBytes?.let(::formatBytes),
+                                    formatDate(task.completedAtEpochMs ?: task.createdAtEpochMs),
+                                ).joinToString(" · ")
+                                val outputName = task.outputName
+                                if (!titleIsFileName && !outputName.isNullOrBlank()) {
+                                    FileNameText(
+                                        name = outputName,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
+                                if (metadata.isNotEmpty()) {
+                                    Text(
+                                        metadata,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                                 FlowRow(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -535,9 +520,13 @@ fun LibraryScreen(viewModel: LibraryViewModel = hiltViewModel(), initialTaskId: 
                     selectedTaskId = null
                     selectedOutputName = null
                     selectedOutputUri = null
-                    trimTaskId = task.id
-                    trimOutputName = resolvedOutput.name
-                    trimOutputUri = resolvedOutput.uri
+                    selectedAction = null
+                    onOpenEditor(
+                        task.id,
+                        resolvedOutput.name,
+                        resolvedOutput.uri,
+                        LibraryMediaResolver.mediaKind(context, task, resolvedOutput),
+                    )
                 },
                 sourceMetadata = gifMetadata,
                 onStartGif = { config, outputs ->
@@ -555,20 +544,6 @@ fun LibraryScreen(viewModel: LibraryViewModel = hiltViewModel(), initialTaskId: 
                 },
                 onGifSettingsOpened = { gifProbeRequested = true },
                 conversionRunning = conversionState.running,
-            )
-        }
-    }
-
-    trimTask?.let { task ->
-        trimOutput?.let { output ->
-            MediaTrimEditorDialog(
-                task = task,
-                output = output,
-                onDismiss = {
-                    trimTaskId = null
-                    trimOutputName = null
-                    trimOutputUri = null
-                },
             )
         }
     }
@@ -612,6 +587,86 @@ fun LibraryScreen(viewModel: LibraryViewModel = hiltViewModel(), initialTaskId: 
             },
         )
     }
+}
+
+@Composable
+private fun LibraryThumbnail(task: DownloadTask, size: Dp) {
+    val localUri = task.outputs.firstOrNull()?.uri
+    val remote = task.request.thumbnail?.takeIf { it.isNotBlank() }
+    val primary = remote ?: localUri
+    if (primary.isNullOrBlank()) {
+        LibraryThumbnailPlaceholder(task = task, size = size)
+        return
+    }
+    SubcomposeAsyncImage(
+        model = primary,
+        contentDescription = null,
+        modifier = Modifier.size(size).clip(RoundedCornerShape(10.dp)),
+        contentScale = ContentScale.Crop,
+        loading = { LibraryThumbnailPlaceholder(task = task, size = size) },
+        error = {
+            if (remote != null && !localUri.isNullOrBlank() && localUri != primary) {
+                SubcomposeAsyncImage(
+                    model = localUri,
+                    contentDescription = null,
+                    modifier = Modifier.size(size).clip(RoundedCornerShape(10.dp)),
+                    contentScale = ContentScale.Crop,
+                    error = { LibraryThumbnailPlaceholder(task = task, size = size) },
+                )
+            } else {
+                LibraryThumbnailPlaceholder(task = task, size = size)
+            }
+        },
+    )
+}
+
+@Composable
+private fun LibraryThumbnailPlaceholder(task: DownloadTask, size: Dp) {
+    Surface(
+        modifier = Modifier.size(size),
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant,
+    ) {
+        Box(
+            modifier = Modifier.fillMaxSize(),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                if (
+                    task.request.mediaKind == MediaKind.IMAGE ||
+                    task.request.mediaKind == MediaKind.GIF ||
+                    task.request.mediaKind == MediaKind.GALLERY
+                ) {
+                    Icons.Outlined.Image
+                } else {
+                    Icons.Outlined.VideoLibrary
+                },
+                contentDescription = null,
+                modifier = Modifier.size(28.dp),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@Composable
+private fun FileNameText(
+    name: String,
+    style: TextStyle,
+    color: Color,
+    modifier: Modifier = Modifier,
+    maxLines: Int = 1,
+) {
+    // Middle ellipsis keeps both the leading characters and the extension visible, and unlike a
+    // split body/extension layout the full filename stays one semantic text node.
+    Text(
+        text = name,
+        style = style,
+        color = color,
+        maxLines = maxLines,
+        overflow = TextOverflow.MiddleEllipsis,
+        modifier = modifier,
+    )
 }
 
 private tailrec fun Context.findActivity(): Activity? = when (this) {

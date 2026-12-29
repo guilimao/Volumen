@@ -5,21 +5,28 @@ import kotlin.math.roundToLong
 internal const val NLE_MIN_CLIP_SPEED = 0.25f
 internal const val NLE_MAX_CLIP_SPEED = 4f
 internal const val NLE_MAX_ZOOM_DP_PER_MS = 0.24f
-internal const val NLE_MAX_CONTENT_WIDTH_DP = 1_200_000f
+internal const val NLE_MAX_CONTENT_WIDTH_PX = 100_000_000f
 
 internal data class NleZoomRange(val min: Float, val max: Float)
 
 /**
- * Fits the whole timeline at [min] and caps the widest layout at [NLE_MAX_CONTENT_WIDTH_DP] so a
- * long project cannot grow an unbounded Compose row while zooming.
+ * Fits the whole timeline at [min]. The upper bound is only a scroll-range guard; the timeline
+ * itself is virtualized, so this is not a Compose layout width.
  */
-internal fun nleZoomRange(viewportWidthDp: Float, durationMs: Long): NleZoomRange {
+internal fun nleZoomRange(
+    viewportWidthDp: Float,
+    durationMs: Long,
+    density: Float = 1f,
+): NleZoomRange {
     val duration = maxOf(durationMs, 10_000L).toFloat()
     val viewport = viewportWidthDp.takeIf { it > 0f } ?: 360f
     val fit = (viewport / duration).coerceAtLeast(0.00001f)
     val max = maxOf(
         fit,
-        minOf(NLE_MAX_ZOOM_DP_PER_MS, NLE_MAX_CONTENT_WIDTH_DP / duration),
+        minOf(
+            NLE_MAX_ZOOM_DP_PER_MS,
+            NLE_MAX_CONTENT_WIDTH_PX / (density.coerceAtLeast(0.5f) * duration),
+        ),
     )
     return NleZoomRange(min = minOf(fit, max).coerceAtLeast(0.00001f), max = max)
 }
@@ -59,7 +66,7 @@ data class NleClip(
     val sourceEndMs: Long,
     val speed: Float = 1f,
     val videoEnabled: Boolean = true,
-    val audioEnabled: Boolean = true,
+    val audioEnabled: Boolean = false,
     val linkGroupId: String? = null,
 ) {
     init {
@@ -69,6 +76,9 @@ data class NleClip(
         }
         require(speed.isFinite() && speed in NLE_MIN_CLIP_SPEED..NLE_MAX_CLIP_SPEED) {
             "Clip speed must be between $NLE_MIN_CLIP_SPEED and $NLE_MAX_CLIP_SPEED"
+        }
+        require(videoEnabled != audioEnabled) {
+            "A clip must carry exactly one media component (video or audio)"
         }
     }
 
@@ -107,10 +117,12 @@ data class NleProject(
 
 /** Creates the initial one-video-track project used when media is first added to the editor. */
 fun nleProjectForSource(source: NleMediaSource): NleProject {
+    require(source.hasVideo || source.hasAudio) { "A source needs at least one media component" }
+    val trackType = if (source.hasVideo) NleTrackType.VIDEO else NleTrackType.AUDIO
     val track = NleTrack(
-        id = "track-video",
-        type = NleTrackType.VIDEO,
-        name = "Video",
+        id = if (trackType == NleTrackType.VIDEO) "track-video" else "track-audio",
+        type = trackType,
+        name = if (trackType == NleTrackType.VIDEO) "Video" else "Audio",
     )
     val clip = NleClip(
         id = "clip-${source.id}",
@@ -120,7 +132,7 @@ fun nleProjectForSource(source: NleMediaSource): NleProject {
         sourceStartMs = 0L,
         sourceEndMs = source.durationMs,
         videoEnabled = source.hasVideo,
-        audioEnabled = source.hasAudio,
+        audioEnabled = !source.hasVideo && source.hasAudio,
     )
     return NleProject(
         sources = listOf(source),
@@ -159,7 +171,7 @@ internal fun nleClipOutputFlags(
     source: NleMediaSource,
 ): NleClipOutputFlags = NleClipOutputFlags(
     video = track.type == NleTrackType.VIDEO && !track.hidden && clip.videoEnabled && source.hasVideo,
-    audio = !track.muted && clip.audioEnabled && source.hasAudio,
+    audio = track.type == NleTrackType.AUDIO && !track.muted && clip.audioEnabled && source.hasAudio,
 )
 
 /** Hidden video tracks and muted audio tracks are omitted from the Media3 composition. */

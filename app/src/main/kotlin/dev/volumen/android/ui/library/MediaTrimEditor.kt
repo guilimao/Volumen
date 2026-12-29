@@ -95,19 +95,15 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.zIndex
+import androidx.activity.compose.BackHandler
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import androidx.media3.transformer.CompositionPlayer
 import coil.compose.AsyncImage
-import dev.volumen.model.DownloadOutput
-import dev.volumen.model.DownloadTask
 import dev.volumen.model.MediaKind
-import java.io.File
 import java.io.IOException
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
@@ -128,11 +124,17 @@ import pl.droidsonroids.gif.GifDrawable
 
 private const val MAX_GIF_PREVIEW_BYTES = 256L * 1024 * 1024
 
-/** Full-screen non-linear media editor. The caller owns the selected task/output pair. */
+/**
+ * Full-screen non-linear media editor hosted as a navigation destination. The route arguments
+ * identify the edited task/output, so the session survives configuration changes and process
+ * recreation; [MediaTrimViewModel] is scoped to this destination's back stack entry.
+ */
 @Composable
-fun MediaTrimEditorDialog(
-    task: DownloadTask,
-    output: DownloadOutput,
+fun MediaTrimEditorRoute(
+    taskId: String,
+    outputName: String,
+    outputUri: String,
+    mediaKind: MediaKind,
     onDismiss: () -> Unit,
     viewModel: MediaTrimViewModel = hiltViewModel(),
 ) {
@@ -143,12 +145,8 @@ fun MediaTrimEditorDialog(
     var textTarget by remember { mutableStateOf<CanvasTextTarget?>(null) }
     val speedTarget = state.segments.firstOrNull { it.id == speedTargetId }
 
-    LaunchedEffect(task.id, output.name, output.uri) {
-        viewModel.load(task, output)
-    }
-
-    DisposableEffect(viewModel) {
-        onDispose { viewModel.close() }
+    LaunchedEffect(taskId, outputName, outputUri) {
+        viewModel.load(taskId, outputName, outputUri)
     }
 
     val closeEditor: () -> Unit = {
@@ -157,161 +155,97 @@ fun MediaTrimEditorDialog(
         viewModel.close()
         onDismiss()
     }
+    BackHandler(onBack = closeEditor)
 
-    if (task.request.mediaKind == MediaKind.VIDEO || task.request.mediaKind == MediaKind.GIF) {
-        Dialog(
-            onDismissRequest = closeEditor,
-            properties = DialogProperties(
-                usePlatformDefaultWidth = false,
-                decorFitsSystemWindows = false,
-            ),
-        ) {
-            Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-                NleEditorScreen(
-                    state = state,
-                    export = export,
-                    player = viewModel.previewPlayer,
-                    viewModel = viewModel,
-                    onDismiss = closeEditor,
-                )
-            }
+    val kind = state.source?.kind ?: mediaKind
+    if (kind == MediaKind.VIDEO || kind == MediaKind.GIF) {
+        Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+            NleEditorScreen(
+                state = state,
+                export = export,
+                player = viewModel.previewPlayer,
+                viewModel = viewModel,
+                onDismiss = closeEditor,
+            )
         }
         return
     }
 
-    Dialog(
-        onDismissRequest = closeEditor,
-        properties = DialogProperties(
-            usePlatformDefaultWidth = false,
-            decorFitsSystemWindows = false,
-        ),
-    ) {
-        EditorSystemBars(darkBackground = false)
-        Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-            Scaffold(
-                contentWindowInsets = WindowInsets.systemBars
-                    .union(WindowInsets.displayCutout)
-                    .union(WindowInsets.waterfall),
-            ) { innerPadding ->
-                BoxWithConstraints(
-                    modifier = Modifier.fillMaxSize().padding(innerPadding),
-                ) {
-                    val landscape = maxWidth > maxHeight
-                    when {
-                        state.loading -> Box(
-                            modifier = Modifier.fillMaxSize(),
-                            contentAlignment = Alignment.Center,
+    EditorSystemBars(darkBackground = false)
+    Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+        Scaffold(
+            contentWindowInsets = WindowInsets.systemBars
+                .union(WindowInsets.displayCutout)
+                .union(WindowInsets.waterfall),
+        ) { innerPadding ->
+            BoxWithConstraints(
+                modifier = Modifier.fillMaxSize().padding(innerPadding),
+            ) {
+                val landscape = maxWidth > maxHeight
+                when {
+                    state.loading -> Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                CircularProgressIndicator()
-                                Text("正在读取媒体…")
-                                TextButton(onClick = closeEditor) { Text("关闭") }
-                            }
+                            CircularProgressIndicator()
+                            Text("正在读取媒体…")
+                            TextButton(onClick = closeEditor) { Text("关闭") }
                         }
-                        state.error != null -> Box(
-                            modifier = Modifier.fillMaxSize().padding(16.dp),
-                            contentAlignment = Alignment.Center,
+                    }
+                    state.error != null -> Box(
+                        modifier = Modifier.fillMaxSize().padding(16.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            TrimMessageCard(
+                                title = "无法打开媒体",
+                                message = state.error.orEmpty(),
+                                error = true,
+                            )
+                            Button(onClick = { viewModel.load(taskId, outputName, outputUri) }) {
+                                Text("重新加载")
+                            }
+                            TextButton(onClick = closeEditor) { Text("关闭") }
+                        }
+                    }
+                    else -> {
+                        val enabled = state.ready && !export.running
+                        if (landscape) {
+                            Row(
+                                modifier = Modifier.fillMaxSize().padding(8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
-                                TrimMessageCard(
-                                    title = "无法打开媒体",
-                                    message = state.error.orEmpty(),
-                                    error = true,
+                                TrimPreviewPane(
+                                    state = state,
+                                    player = viewModel.previewPlayer,
+                                    enabled = enabled,
+                                    viewModel = viewModel,
+                                    onRequestTextTarget = { textTarget = it },
+                                    modifier = Modifier.weight(0.42f).fillMaxHeight(),
                                 )
-                                Button(onClick = { viewModel.load(task, output) }) {
-                                    Text("重新加载")
-                                }
-                                TextButton(onClick = closeEditor) { Text("关闭") }
-                            }
-                        }
-                        else -> {
-                            val enabled = state.ready && !export.running
-                            if (landscape) {
-                                Row(
-                                    modifier = Modifier.fillMaxSize().padding(8.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                Column(
+                                    modifier = Modifier.weight(0.58f).fillMaxHeight(),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
-                                    TrimPreviewPane(
+                                    TrimCompactPlaybackBar(
                                         state = state,
-                                        player = viewModel.previewPlayer,
                                         enabled = enabled,
                                         viewModel = viewModel,
-                                        onRequestTextTarget = { textTarget = it },
-                                        modifier = Modifier.weight(0.42f).fillMaxHeight(),
                                     )
-                                    Column(
-                                        modifier = Modifier.weight(0.58f).fillMaxHeight(),
-                                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                                    ) {
-                                        TrimCompactPlaybackBar(
-                                            state = state,
-                                            enabled = enabled,
-                                            viewModel = viewModel,
-                                        )
-                                        Column(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .weight(1f)
-                                                .verticalScroll(rememberScrollState()),
-                                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                                        ) {
-                                            TrimInspectorPane(
-                                                state = state,
-                                                enabled = enabled,
-                                                viewModel = viewModel,
-                                                onSpeed = { speedTargetId = it.id },
-                                                onRequestTextTarget = { textTarget = it },
-                                            )
-                                        }
-                                        TrimExportControls(
-                                            state = state,
-                                            export = export,
-                                            onClose = closeEditor,
-                                            onExport = viewModel::export,
-                                            onRetry = viewModel::retryExport,
-                                            onCancel = viewModel::cancelExport,
-                                            onOpen = { openTrimResult(context, export.outputUri, state.source?.kind) },
-                                            onDone = {
-                                                viewModel.close()
-                                                onDismiss()
-                                            },
-                                        )
-                                    }
-                                }
-                            } else {
-                                val previewHeight = if (maxHeight >= 1000.dp) 360.dp else 260.dp
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                                ) {
                                     Column(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .weight(1f)
                                             .verticalScroll(rememberScrollState()),
-                                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                                        verticalArrangement = Arrangement.spacedBy(10.dp),
                                     ) {
-                                        TrimPreviewPane(
-                                            state = state,
-                                            player = viewModel.previewPlayer,
-                                            enabled = enabled,
-                                            viewModel = viewModel,
-                                            onRequestTextTarget = { textTarget = it },
-                                            modifier = Modifier.fillMaxWidth().height(previewHeight),
-                                        )
-                                        TrimPlaybackControls(
-                                            state = state,
-                                            enabled = enabled,
-                                            viewModel = viewModel,
-                                        )
                                         TrimInspectorPane(
                                             state = state,
                                             enabled = enabled,
@@ -335,9 +269,59 @@ fun MediaTrimEditorDialog(
                                     )
                                 }
                             }
+                        } else {
+                            val previewHeight = if (maxHeight >= 1000.dp) 360.dp else 260.dp
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .weight(1f)
+                                        .verticalScroll(rememberScrollState()),
+                                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                                ) {
+                                    TrimPreviewPane(
+                                        state = state,
+                                        player = viewModel.previewPlayer,
+                                        enabled = enabled,
+                                        viewModel = viewModel,
+                                        onRequestTextTarget = { textTarget = it },
+                                        modifier = Modifier.fillMaxWidth().height(previewHeight),
+                                    )
+                                    TrimPlaybackControls(
+                                        state = state,
+                                        enabled = enabled,
+                                        viewModel = viewModel,
+                                    )
+                                    TrimInspectorPane(
+                                        state = state,
+                                        enabled = enabled,
+                                        viewModel = viewModel,
+                                        onSpeed = { speedTargetId = it.id },
+                                        onRequestTextTarget = { textTarget = it },
+                                    )
+                                }
+                                TrimExportControls(
+                                    state = state,
+                                    export = export,
+                                    onClose = closeEditor,
+                                    onExport = viewModel::export,
+                                    onRetry = viewModel::retryExport,
+                                    onCancel = viewModel::cancelExport,
+                                    onOpen = { openTrimResult(context, export.outputUri, state.source?.kind) },
+                                    onDone = {
+                                        viewModel.close()
+                                        onDismiss()
+                                    },
+                                )
+                            }
                         }
                     }
-                }
+            }
             }
         }
     }
@@ -671,7 +655,6 @@ internal fun GifTrimPreview(state: MediaTrimEditorState) {
     val uri = state.source?.output?.uri.orEmpty()
     var drawable by remember(uri) { mutableStateOf<GifDrawable?>(null) }
     var frameEnds by remember(uri) { mutableStateOf<LongArray?>(null) }
-    var previewFile by remember(uri) { mutableStateOf<File?>(null) }
     var decodeFailed by remember(uri) { mutableStateOf(false) }
     var previewBitmap by remember(uri) { mutableStateOf<Bitmap?>(null) }
     val decodeMutex = remember(uri) { Mutex() }
@@ -680,54 +663,35 @@ internal fun GifTrimPreview(state: MediaTrimEditorState) {
     LaunchedEffect(uri) {
         disposed.set(false)
         decodeFailed = false
-        var createdFile: File? = null
         var createdDrawable: GifDrawable? = null
         try {
             val decoded = withContext(Dispatchers.IO) {
-                val sourceUri = Uri.parse(uri)
-                val file: File = if (sourceUri.scheme == "file") {
-                    val sourceFile = sourceUri.path?.let(::File) ?: throw IOException("无法读取 GIF")
-                    if (!sourceFile.isFile) throw IOException("GIF 文件不存在")
-                    if (sourceFile.length() > MAX_GIF_PREVIEW_BYTES) {
-                        throw IOException("GIF 文件过大，请先压缩后再剪辑")
-                    }
-                    sourceFile
-                } else {
-                    val declaredLength = context.contentResolver
-                        .openAssetFileDescriptor(sourceUri, "r")
-                        ?.use { descriptor -> descriptor.length }
-                    if (declaredLength != null && declaredLength > MAX_GIF_PREVIEW_BYTES) {
-                        throw IOException("GIF 文件过大，请先压缩后再剪辑")
-                    }
-                    val destination = File.createTempFile("gif-trim-preview-", ".gif", context.cacheDir)
-                    createdFile = destination
-                    context.contentResolver.openInputStream(sourceUri)?.use { input ->
-                        destination.outputStream().use { output ->
-                            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-                            var totalBytes = 0L
-                            while (true) {
-                                currentCoroutineContext().ensureActive()
-                                if (disposed.get()) throw CancellationException("GIF preview disposed")
-                                val read = input.read(buffer)
-                                if (read < 0) break
-                                totalBytes += read
-                                if (totalBytes > MAX_GIF_PREVIEW_BYTES) {
-                                    throw IOException("GIF 文件过大，请先压缩后再剪辑")
-                                }
-                                output.write(buffer, 0, read)
-                            }
-                        }
-                    } ?: throw IOException("无法读取 GIF")
-                    destination
+                // Read the GIF straight from its source (file or content URI). GifDrawable opens a
+                // provider file descriptor for content URIs, so no temporary cache copy is needed.
+                val source = GifSource.from(context, uri) ?: throw IOException("无法读取 GIF")
+                if (!source.exists()) throw IOException("GIF 文件不存在")
+                val sizeBytes = source.sizeBytes()
+                if (sizeBytes != null && sizeBytes > MAX_GIF_PREVIEW_BYTES) {
+                    throw IOException("GIF 文件过大，请先压缩后再剪辑")
                 }
                 // Parse the logical screen size before GifDrawable can allocate huge frames.
-                validateGifHeader(file)
+                validateGifHeader(source)
                 val gif = try {
-                    GifDrawable(file)
+                    source.openDrawable()
                 } catch (error: IOException) {
+                    throw IOException("无法解码 GIF：${error.message ?: "文件无效"}")
+                } catch (error: UnsatisfiedLinkError) {
+                    throw IOException("当前设备无法加载 GIF 解码器")
+                } catch (error: IllegalArgumentException) {
                     throw IOException("无法解码 GIF：${error.message ?: "文件无效"}")
                 }
                 createdDrawable = gif
+                // Content providers may not expose a size up front; the decoder knows the real
+                // source length after opening the descriptor or stream.
+                val decodedBytes = runCatching { gif.inputSourceByteCount }.getOrDefault(0L)
+                if (decodedBytes > MAX_GIF_PREVIEW_BYTES) {
+                    throw IOException("GIF 文件过大，请先压缩后再剪辑")
+                }
                 if (gif.numberOfFrames <= 0) throw IOException("GIF 中没有动画帧")
                 if (gif.numberOfFrames > GifFrameExporter.MAX_SOURCE_FRAMES) {
                     throw IOException("GIF 帧数过多，请先压缩后再剪辑")
@@ -741,23 +705,18 @@ internal fun GifTrimPreview(state: MediaTrimEditorState) {
             }
             if (disposed.get()) {
                 runCatching { decoded.first.recycle() }
-                createdFile?.delete()
             } else {
-                previewFile = createdFile
                 drawable = decoded.first
                 frameEnds = decoded.second
                 createdDrawable = null
-                createdFile = null
             }
         } catch (cancelled: CancellationException) {
             createdDrawable?.let { gif -> runCatching { gif.recycle() } }
-            createdFile?.delete()
             throw cancelled
         } catch (error: Throwable) {
             // IOException, oversized headers, IllegalArgumentException and OOM all degrade to the
             // static/Coil fallback instead of crashing the editor.
             createdDrawable?.let { gif -> runCatching { gif.recycle() } }
-            createdFile?.delete()
             decodeFailed = true
         }
     }
@@ -771,7 +730,6 @@ internal fun GifTrimPreview(state: MediaTrimEditorState) {
                     decodeMutex.withLock { runCatching { gif.recycle() } }
                 }
             }
-            runCatching { previewFile?.delete() }
         }
     }
 

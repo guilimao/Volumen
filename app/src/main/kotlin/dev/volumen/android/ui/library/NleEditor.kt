@@ -173,7 +173,11 @@ private fun NleEditorContent(
     var renameTrackId by remember { mutableStateOf<String?>(null) }
     var deleteTrackId by remember { mutableStateOf<String?>(null) }
     val viewportWidthDp = timelineViewportWidthDp.takeIf { it > 0f } ?: 360f
-    val zoomRange = nleZoomRange(viewportWidthDp, state.timelineDurationMs)
+    val zoomRange = nleZoomRange(
+        viewportWidthDp = viewportWidthDp,
+        durationMs = state.timelineDurationMs,
+        density = LocalDensity.current.density,
+    )
     val fitZoom = zoomRange.min
     val minZoom = zoomRange.min
     val maxZoom = zoomRange.max
@@ -514,7 +518,6 @@ private fun NleWorkspace(
                 },
                 onClearClipSelection = viewModel::clearClipSelection,
                 onDuplicateSelected = viewModel::duplicateSelectedClip,
-                onSeparateSelected = viewModel::separateSelectedClipAudioVideo,
                 onUnlinkSelected = viewModel::unlinkSelectedClips,
                 onDeleteSelected = viewModel::deleteSelectedClip,
                 onRequestSpeedPanel = onRequestSpeedPanel,
